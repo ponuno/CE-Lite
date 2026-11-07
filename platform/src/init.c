@@ -80,6 +80,15 @@ int plat_run_c_init(void)
  * (0x00aa2020: the allocator holder DAT_011f6080 that NiMalloc/NiFree read), then touches the std singleton. */
 extern void __fnv_F_00866690(void* self) __attribute__((weak));
 extern void __fnv_F_00aa2020(void) __attribute__((weak));
+
+/* g_osGlobals (exe 0x011dea0c): the exe's WinMain creates the OSGlobals singleton and stores it there; that code is
+ * not part of the decompiled start-up we run, so the pointer stayed null. TESFile::GetParentTESFile reads
+ * OSGlobals::mainThreadID (+0x10) to tell the main thread (return its own TESFile) from a file-reader thread (make a
+ * per-thread copy), and dozens of folded getters dereference fields of this object. Keep a zeroed stand-in with
+ * mainThreadID set to this thread, so the main thread takes the direct path instead of crashing on null. */
+static unsigned char s_os_globals[0x28] __attribute__((aligned(8)));
+extern unsigned char __fnv_D_011dea0c[];
+
 void plat_run_boot(void)
 {
     if (__fnv_F_00866690 && !is_trap((const void*)__fnv_F_00866690))
@@ -94,6 +103,9 @@ void plat_run_boot(void)
     }
     else
         plat_log("boot: nothing to run\n");
+    *(void**)__fnv_D_011dea0c = s_os_globals;
+    *(uint32_t*)(s_os_globals + 0x10) = plat_thread_id();
+    plat_log("boot: g_osGlobals stand-in %p, main thread 0x%x\n", (void*)s_os_globals, plat_thread_id());
     plat_log("boot: done\n");
 }
 

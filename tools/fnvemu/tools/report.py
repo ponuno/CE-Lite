@@ -62,7 +62,9 @@ if st:
     for m2 in re.finditer(r'^(0x[0-9a-f]+)[^:]*:\s*(.*)$', st, re.M):
         base = int(m2.group(1), 16)
         for k, w in enumerate(m2.group(2).split()):
-            v = int(w, 16); s2 = sym(v)
+            try: v = int(w, 16)
+            except ValueError: continue        # "(cannot read stack: ...)" and other gdb prose
+            s2 = sym(v)
             if s2 and v & 3 == 0:
                 out.append('  sp+%#05x: %#x  %s' % (base + 4 * k - int(regs.get('sp', '0'), 16), v, s2)); seen += 1
         if seen > 40: break

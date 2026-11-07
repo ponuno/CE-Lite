@@ -97,6 +97,10 @@ static BaseClassDescriptor* find_target(char* complete, CompleteObjectLocator* c
 void* __RTDynamicCast(void* inptr, int32_t VfDelta, void* SrcType, void* TargetType, BOOL isReference)
 {
     if (!inptr) return NULL;
+    /* A raw form ID (e.g. 0x00134C13) or any other value below the writable image is exe code/rodata, not a C++
+     * object: there is no vtable to walk. Forms created by the loader are in .data/.bss or the game heap. */
+    extern char __data_start[];
+    if ((unsigned long)inptr < 0x10000 || (unsigned long)inptr < (unsigned long)__data_start) return NULL;
     char* complete = complete_object(inptr);
     CompleteObjectLocator* col = col_of(inptr);
     char* src = (char*)inptr - VfDelta;

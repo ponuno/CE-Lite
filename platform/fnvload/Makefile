@@ -84,7 +84,7 @@ named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o libfnvplat.a main.o t
 
 fnvload.elf: main.o objs.txt fnv_data.o tls_own.o named_traps.o libfnvplat.a
 	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,-Map,fnvload.map \
-	    main.o @objs.txt fnv_data.o tls_own.o named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld \
+	    main.o build/shims.o @objs.txt fnv_data.o tls_own.o named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld \
 	    -L$(CTRU)/lib -lctru -lm -o $@
 
 fnvload.3dsx: fnvload.elf

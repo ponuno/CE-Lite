@@ -11,7 +11,11 @@ linker from taking the real function out of the archive. Data (__fnv_D_*) and TL
 """
 import re, argparse, subprocess, sys
 
-RUNTIME_PREFIXES = ('__aeabi_', '__gnu_', '_Unwind_', '__cxa_', '__libc_', '__ctru_', '__tls_', '__tdata')
+RUNTIME_PREFIXES = ('__aeabi_', '__gnu_', '_Unwind_', '__cxa_', '__libc_', '__ctru_', '__tls_', '__tdata',
+                    # array bounds the C runtime iterates over: the default linker script PROVIDEs them, and a weak
+                    # trap would hide that definition (then __libc_start_main walks the trap thunks as an array and
+                    # calls the instruction word 0xe51fc000). Let the linker script define them.
+                    '__init_array', '__preinit_array', '__fini_array')
 RUNTIME = set('''acos asin atan atan2 ceil ceilf cos cosf exp expf fabs floor floorf fmod fmodf log logf pow powf
 rint rintf sin sinf sqrt sqrtf strtod tan tanf memcpy memmove memset memcmp strlen malloc free realloc calloc
 abort exit atexit'''.split())
@@ -49,6 +53,11 @@ def symbols(nm, files):
         (undefined if kind == 'U' else defined).add(name)
     return defined, undefined
 
+def is_data_symbol(n):
+    """True for a MSVC-mangled data symbol (`?name@@3<type>A`, '@' -> '~'). Functions end in Z, data ends in A;
+    an undefined variable otherwise becomes a code thunk, so reads of it return instruction words."""
+    return n.startswith('?') and re.search(r'~~[23].*A$', n) is not None
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--nm', default='arm-none-eabi-nm')
@@ -65,16 +74,24 @@ def main():
     names = sorted(n for n in undefined - defined - provided
                    if not n.startswith('__fnv_D_') and n not in tls and n not in RUNTIME
                    and not n.startswith(RUNTIME_PREFIXES))
+    data = [n for n in names if is_data_symbol(n)]
+    funcs = [n for n in names if not is_data_symbol(n)]
     s = ['.syntax unified', '.arm', '.section .rodata.named_traps,"a"']
-    for i, n in enumerate(names):
+    for i, n in enumerate(funcs):
         s.append('.Ln%d: .asciz "%s"' % (i, n.replace('\\', '\\\\').replace('"', '\\"')))
-    for i, n in enumerate(names):
+    for i, n in enumerate(funcs):
         q = '"%s"' % n
         s += ['.section .text.named_trap_%d,"ax",%%progbits' % i, '.weak %s' % q, '.type %s,%%function' % q,
               '.p2align 2', '%s:' % q, '  ldr ip, =.Ln%d' % i, '  b plat_missing_tramp', '.ltorg']
+    # A missing variable needs storage, not a thunk: zero-initialised, weak so a real definition still wins.
+    # The size is unknown here; 4 KiB per symbol keeps the small structs (locks, counters) and any array in one block.
+    for i, n in enumerate(data):
+        q = '"%s"' % n
+        s += ['.section .bss.named_data_%d,"aw",%%nobits' % i, '.weak %s' % q, '.type %s,%%object' % q,
+              '.balign 16', '%s:' % q, '  .space 4096']
     s.append('.section .note.GNU-stack,"",%progbits')
     open(a.out, 'w').write('\n'.join(s) + '\n')
-    print('named traps: %d -> %s' % (len(names), a.out))
+    print('named traps: %d functions, %d data objects -> %s' % (len(funcs), len(data), a.out))
 
 if __name__ == '__main__':
     sys.exit(main())

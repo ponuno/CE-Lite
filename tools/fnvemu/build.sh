@@ -34,7 +34,7 @@ python3 "$K/tools/gen_named_traps.py" --nm ${P}nm --tls tls_own.txt --provided a
     @objs.txt fnv_data.o tls_own.o build/imports.o libfnvplat.a main.o stubs_emu.o $LIBS > /dev/null
 ${P}as -march=armv6k named_traps.s -o named_traps.o
 echo "linking..."
-$CC -static $ARCH -Wl,--no-warn-mismatch -Wl,-Map,emu.map main.o stubs_emu.o @objs.txt fnv_data.o tls_own.o build/imports.o named_traps.o \
+$CC -static $ARCH -Wl,--no-warn-mismatch -Wl,-Map,emu.map main.o stubs_emu.o build/shims.o @objs.txt fnv_data.o tls_own.o build/imports.o named_traps.o \
     libfnvplat.a fnv_data.ld data_alias.ld aliases.ld -lm -lpthread -o emu.elf 2> link.log || { grep -v warning link.log | head -30; exit 1; }
 grep -v -i warning link.log | head -5 || true
 echo "built $W/emu.elf"

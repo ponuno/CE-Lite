@@ -13,6 +13,12 @@
 #define O_BINARY 0
 #endif
 
+#ifdef FNV_EMU
+/* Emulator-only progress counters: the loader can be silent for minutes while it reads the ESM. */
+volatile unsigned long long fnv_io_read;
+volatile unsigned long long fnv_io_written;
+#endif
+
 #define GENERIC_READ  0x80000000u
 #define GENERIC_WRITE 0x40000000u
 #define CREATE_NEW 1
@@ -66,6 +72,10 @@ HANDLE CreateFileA(const char* name, DWORD access, DWORD share, void* sa, DWORD 
     struct stat st;
     int existed = stat(path, &st) == 0;
     if (existed && S_ISDIR(st.st_mode)) { plat_set_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+#ifdef FNV_EMU
+    if (existed && S_ISREG(st.st_mode) && st.st_size >= (1 << 20))
+        plat_log("IO: open %s (%llu MB)\n", path, (unsigned long long)(st.st_size >> 20));
+#endif
     int fd = open(path, rw | of | O_BINARY, 0666);
     if (fd < 0)
     {
@@ -112,6 +122,15 @@ static BOOL rw_file(HANDLE h, void* buf, DWORD n, DWORD* done, OVERLAPPED* ov, i
         total += (size_t)k;
     }
     os_lock_release(&f->lock);
+#ifdef FNV_EMU
+    if (total)
+    {
+        unsigned long long old = __sync_fetch_and_add(is_write ? &fnv_io_written : &fnv_io_read, total);
+        if ((old >> 24) != ((old + total) >> 24))
+            plat_log("IO: %s %llu MB total (%s)\n", is_write ? "wrote" : "read",
+                     (unsigned long long)((old + total) >> 20), f->path);
+    }
+#endif
     if (done) *done = (DWORD)total;
     if (ov)
     {

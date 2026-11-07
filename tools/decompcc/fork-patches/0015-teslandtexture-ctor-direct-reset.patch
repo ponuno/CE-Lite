@@ -1,0 +1,21 @@
+Fix TESLandTexture's constructor calling past the end of its exe vtable.
+
+In the decompilation `TESLandTexture::ResetFormData` is declared virtual, so the compiler emits a call through
+vtable slot 78 (byte offset 0x138). The exe vtable `??_7TESLandTexture@@6B@` at 0x0102e6c4 has 78 slots (0..77) and
+ResetFormData is slot 5; slot 78 is the first word of the next .rdata object ("MASTERFILE: ..."), i.e. NULL in the
+loaded image. The constructor then jumps to 0.
+
+The patch makes the constructor call the method directly. Virtual calls from the game still reach it through the
+exe vtable (slot 5), because the object's vptr is the exe copy.
+
+Durable fix: apply to the decompilation fork and rebuild the unit with decompcc + stitch.
+
+fp.py form (run from the forkfix directory, with DECOMP pointing at your fork):
+
+    from fp import patch
+    patch('src/teslandtexture.cpp',
+          '    ResetFormData();\n',
+          '    TESLandTexture::ResetFormData();\n')
+
+The drop-in object in this archive (`fnvload/obj/src_teslandtexture.cpp.o`) is the same change applied as a
+relocation (R_ARM_CALL to __fnv_F_00540d80 at section offset 0x38), for builds that do not rerun decompcc yet.

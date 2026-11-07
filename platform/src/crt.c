@@ -212,6 +212,7 @@ void  _free(void* p) { free(p); }
 /* MSVC's memcpy is the same code as memmove (overlap-safe); some callers rely on that */
 void* __fnv_F_00401460(void* d, const void* s, size_t n) { return memmove(d, s, n); }
 void* __fnv_F_00ec44d0(void* d, const void* s, size_t n) { return memmove(d, s, n); }
+void* __fnv_F_00ec7230(void* d, const void* s, size_t n) { return memmove(d, s, n); }
 int   __fnv_F_00ec4835(const void* a, const void* b, size_t n) { return memcmp(a, b, n); }
 void* __fnv_F_00ec61c0(void* d, int c, size_t n) { return memset(d, c, n); }
 void* _memcpy(void* d, const void* s, size_t n) { return memmove(d, s, n); }
@@ -232,6 +233,12 @@ int __fnv_F_004b7580(void* d, size_t dsz, const void* s, size_t n)   /* memcpy_s
     if (e) { if (d) memset(d, 0, dsz); return e; }
     memcpy(d, s, n);
     return 0;
+}
+
+/* Another memcpy_s entry point used by the header units (0x00ec7c66 is the CRT's _memcpy_s). */
+int __fnv_F_00ec7c66(void* d, size_t dsz, const void* s, size_t n)
+{
+    return __fnv_F_004b7580(d, dsz, s, n);
 }
 int __fnv_F_00ec7ce3(void* d, size_t dsz, const void* s, size_t n)   /* memmove_s */
 {
@@ -482,11 +489,45 @@ int __fnv_F_00ecbf05(const char* path, int mode)
 long long _time64(long long* t) { long long v = (long long)time(NULL); if (t) *t = v; return v; }
 
 /* NiFile::FileRead(void* buffer, unsigned bytes): the raw read of the file the NiFile/BSFile holds (m_pFile at +0x24) */
+#ifdef FNV_EMU
+extern volatile unsigned long long fnv_io_read;
+#endif
 unsigned __fnv_F_00aa1750(void* self, void* buf, unsigned n)
 {
     FILE* f = *(FILE**)((char*)self + 0x24);
-    return f ? (unsigned)fread(buf, 1, n, f) : 0;
+    unsigned got = f ? (unsigned)fread(buf, 1, n, f) : 0;
+#ifdef FNV_EMU
+    if (got)
+    {
+        unsigned long long old = __sync_fetch_and_add(&fnv_io_read, got);
+        if ((old >> 24) != ((old + got) >> 24))
+            plat_log("IO: read %llu MB (NiFile)\n", (unsigned long long)((old + got) >> 20));
+    }
+#endif
+    return got;
 }
 /* _byteswap_ulong / _byteswap_ushort */
 unsigned __fnv_F_00ec3bad(unsigned x) { return __builtin_bswap32(x); }
 unsigned short __fnv_F_00ec3bda(unsigned short x) { return __builtin_bswap16(x); }
+
+/* ---------------- MISSING traps reported by the runtime (see docs/missing-triage.md) ----------------
+ * These are CRT helpers whose exe addresses the units call directly; without a definition the trap returns the
+ * incoming r0 (e.g. the string pointer instead of its length / a double instead of an int). */
+double __fnv_F_00ec6cde(double x) { return x < 0.0 ? -x : x; }   /* fabs */
+int    __fnv_F_00ec7d40(int x) { return x < 0 ? -x : x; }        /* abs */
+double __fnv_F_00ec6940(double x) { return floor(x); }           /* floor */
+double __fnv_F_00ec9e10(double x) { return ceil(x); }            /* ceil */
+int    __fnv_F_00404d80(char* d, unsigned int dsz, const char* s) { return __fnv_F_00ec65a6(d, dsz, s); }
+int    __fnv_F_00eca38d(char* out, size_t size, const char* f, ...)   /* sprintf_s */
+{
+    va_list ap;
+    va_start(ap, f);
+    int r = v_sprintf(out, size, f, ap);
+    va_end(ap);
+    return r;
+}
+int    __fnv_F_00ec6cc4(char* out, const char* f, va_list ap)   /* vsprintf */
+{
+    return v_sprintf(out, 0x7fffffff, f, ap);
+}
+void   _delete(void* p, unsigned int size) { (void)size; __fnv_F_00401030(p); }   /* sized operator delete */
