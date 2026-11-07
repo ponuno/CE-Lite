@@ -1,0 +1,230 @@
+diff --git a/src/fallout_shared/pathfinding/navmeshobstaclemanager.cpp b/src/fallout_shared/pathfinding/navmeshobstaclemanager.cpp
+index 5602883..57b6088 100644
+--- a/src/fallout_shared/pathfinding/navmeshobstaclemanager.cpp
++++ b/src/fallout_shared/pathfinding/navmeshobstaclemanager.cpp
+@@ -1,5 +1,6 @@
+ 
+ #include "navmeshobstaclemanager_decls.h"
++extern int DAT_0102f13c;
+ // Locks the manager's lock, appends task to the array at offset 0x14c, then unlocks.
+ // @fnv 0x006c4f70
+ void NavMeshObstacleManager::AddProcessedTask(ObstacleTaskData* task)
+@@ -1327,7 +1328,7 @@ struct FUN_0061f580_shell
+ // @fnv 0x0061f580
+ hkpEntity* FUN_0061f580_shell::FUN_0061f580()
+ {
+-    m_p = "pFU";
++    m_p = (char*)&DAT_0102f13c;
+     return (hkpEntity*)this;
+ }
+ 
+diff --git a/src/fallout_shared/tesform.cpp b/src/fallout_shared/tesform.cpp
+index 782c492..4a873e7 100644
+--- a/src/fallout_shared/tesform.cpp
++++ b/src/fallout_shared/tesform.cpp
+@@ -444,18 +444,20 @@ int* __fastcall FUN_00486930(int* self, FUN_00486930_arg aArg)
+     return self;
+ }
+ 
++extern int DAT_0101cab8;
++
+ struct S00486ab0
+ {
+-    const char* p;
++    const void* p;
+     void FUN_00486ee0(unsigned int, bool);
+     S00486ab0* Construct(unsigned int n, bool b);
+ };
+-// Calls FUN_00486ee0 with n and b, sets p to "0lH", and returns this.
++// Calls FUN_00486ee0 with n and b, stores the vtable (0x0101cab8) in the first word, and returns this.
+ // @fnv 0x00486ab0
+ S00486ab0* S00486ab0::Construct(unsigned int auiValue, bool b)
+ {
+     FUN_00486ee0(auiValue, b);
+-    p = "0lH";
++    p = &DAT_0101cab8;
+     return this;
+ }
+ 
+diff --git a/src/gamebryo2.2/corelibs/nimain/niswitchnode.cpp b/src/gamebryo2.2/corelibs/nimain/niswitchnode.cpp
+index 214aaef..b32fc75 100644
+--- a/src/gamebryo2.2/corelibs/nimain/niswitchnode.cpp
++++ b/src/gamebryo2.2/corelibs/nimain/niswitchnode.cpp
+@@ -1,3 +1,4 @@
++extern int DAT_0101a3a4;
+ 
+ // src/gamebryo2.2/corelibs/nimain/niswitchnode.cpp - unit created 2026-10-16 from the whole-binary attribution (360 source path: d:/_fallout3/platforms/common/code/gamebryo2.2/corelibs/nimain/niswitchnode.cpp).
+ // Functions are listed by their @fnv annotations; compile flags inferred from the PC code.
+@@ -205,7 +206,7 @@ struct FUN_00a94400_shell
+ void* __thiscall FUN_00a94400_shell::DestroyWithFlags(unsigned int flags)
+ {
+     void* tmp = *(void**)((char*)this + 0xc0);
+-    *(char const**)((char*)this + 0xbc) = " HG";
++    *(char const**)((char*)this + 0xbc) = (char*)&DAT_0101a3a4;
+     _NiFreeAlias(tmp);
+     ((Unk_00a5e930*)this)->FUN_00a5e930();
+     if (flags & 1)
+diff --git a/src/staging/blk_00460000_od.cpp b/src/staging/blk_00460000_od.cpp
+index b700351..b6267a7 100644
+--- a/src/staging/blk_00460000_od.cpp
++++ b/src/staging/blk_00460000_od.cpp
+@@ -3,6 +3,7 @@
+ // (128 KB address window, od code style). Not a real source path: move functions to their real units once identified.
+ 
+ #include "../../include/layout_support.h"
++extern int DAT_0101a3a4;
+ 
+ struct FUN_004600f0_class
+ {
+@@ -367,7 +368,7 @@ struct FUN_00474760_This
+ // @fnv 0x00474760
+ void __thiscall FUN_00474760_This::FUN_00474760()
+ {
+-    p = " HG";
++    p = (char*)&DAT_0101a3a4;
+     NiTMallocInterface_StandIn::Deallocate(q);
+ }
+ 
+diff --git a/src/staging/blk_00480000_od.cpp b/src/staging/blk_00480000_od.cpp
+index ad35984..29077d3 100644
+--- a/src/staging/blk_00480000_od.cpp
++++ b/src/staging/blk_00480000_od.cpp
+@@ -3,6 +3,7 @@
+ // (128 KB address window, od code style). Not a real source path: move functions to their real units once identified.
+ 
+ #include "../../include/layout_support.h"
++extern int DAT_0101cb18;
+ 
+ struct TESSaveLoadGame
+ {
+@@ -369,7 +370,7 @@ struct FUN_00486dc0_Class
+ // @fnv 0x00486dc0
+ void FUN_00486dc0_Class::FUN_00486dc0()
+ {
+-    m_p = "PnH";
++    m_p = (char*)&DAT_0101cb18;
+     ((NiTPointerMap<int, int>*)this)->RemoveAll();
+     NiFreeAlias(m_data);
+ }
+diff --git a/src/staging/blk_004e0000_od.cpp b/src/staging/blk_004e0000_od.cpp
+index 6f0f8a5..12753e7 100644
+--- a/src/staging/blk_004e0000_od.cpp
++++ b/src/staging/blk_004e0000_od.cpp
+@@ -3,6 +3,7 @@
+ // (128 KB address window, od code style). Not a real source path: move functions to their real units once identified.
+ 
+ #include "../../include/layout_support.h"
++extern int DAT_01023ce4;
+ 
+ // Returns the smaller of the two arguments: a if a is less than b, otherwise b.
+ // @fnv 0x004e2050
+@@ -375,7 +376,7 @@ struct FUN_004f3660_class
+ // @fnv 0x004f3660
+ FUN_004f3660_class* FUN_004f3660_class::FUN_004f3660()
+ {
+-    p = "p`r";
++    p = (char*)&DAT_01023ce4;
+     v = 0;
+     return this;
+ }
+diff --git a/src/staging/blk_00540000_od.cpp b/src/staging/blk_00540000_od.cpp
+index 59fc344..b0bf6ff 100644
+--- a/src/staging/blk_00540000_od.cpp
++++ b/src/staging/blk_00540000_od.cpp
+@@ -3,6 +3,7 @@
+ // (128 KB address window, od code style). Not a real source path: move functions to their real units once identified.
+ 
+ #include "../../include/layout_support.h"
++extern int DAT_0102f13c;
+ 
+ struct FUN_00540700_Class
+ {
+@@ -127,7 +128,7 @@ struct FUN_00554650_Class
+ // @fnv 0x00554650
+ void __thiscall FUN_00554650_Class::FUN_00554650()
+ {
+-    *(char**)((char*)this) = "pFU";
++    *(char**)((char*)this) = (char*)&DAT_0102f13c;
+ }
+ 
+ void __cdecl WriteRenderStatsFile(int);
+diff --git a/src/staging/blk_006a0000_od.cpp b/src/staging/blk_006a0000_od.cpp
+index 6f3bbed..6a9749d 100644
+--- a/src/staging/blk_006a0000_od.cpp
++++ b/src/staging/blk_006a0000_od.cpp
+@@ -3,6 +3,9 @@
+ // (128 KB address window, od code style). Not a real source path: move functions to their real units once identified.
+ 
+ #include "../../include/layout_support.h"
++extern int DAT_0106b54c;
++extern int DAT_0106b5ac;
++extern int DAT_0106b58c;
+ 
+ struct S006949d0
+ {
+@@ -321,7 +324,7 @@ struct FUN_006a62c0_class
+ FUN_006a62c0_class* FUN_006a62c0_class::FUN_006a62c0(int arg)
+ {
+     ConstructIntArray(arg);
+-    m_p = (int*)"@cj";
++    m_p = (int*)&DAT_0106b54c;
+     return this;
+ }
+ 
+@@ -352,7 +355,7 @@ struct GlobalObject_00869f00
+ // @fnv 0x006a6640
+ void GlobalObject_00869f00::SetPhjAndClear()
+ {
+-    m_p = "Phj";
++    m_p = (char*)&DAT_0106b5ac;
+     Clear(true);
+ }
+ }  // namespace fnv_006a6640
+@@ -2603,7 +2606,7 @@ struct FUN_006a64e0_class
+ // @fnv 0x006a64e0
+ FUN_006a64e0_class* FUN_006a64e0_class::ConstructIntArray(int aiCount)
+ {
+-    m_p = (int*)" hj";
++    m_p = (int*)&DAT_0106b58c;
+     *(int*)((char*)this + 4) = aiCount;
+     *(int*)((char*)this + 12) = 0;
+     int n = *(int*)((char*)this + 4) << 2;
+diff --git a/src/staging/blk_006e0000_od.cpp b/src/staging/blk_006e0000_od.cpp
+index 53178be..bdd82ef 100644
+--- a/src/staging/blk_006e0000_od.cpp
++++ b/src/staging/blk_006e0000_od.cpp
+@@ -3,6 +3,7 @@
+ // (128 KB address window, od code style). Not a real source path: move functions to their real units once identified.
+ 
+ #include "../../include/layout_support.h"
++extern int DAT_0106d218;
+ 
+ struct Interface
+ {
+@@ -153,7 +154,7 @@ struct FUN_006e3a80
+ // @fnv 0x006e3a80
+ FUN_006e3a80::FUN_006e3a80()
+ {
+-    m_p = "`<n";
++    m_p = (char*)&DAT_0106d218;
+     _InitialSetup(0, 0);
+ }
+ 
+diff --git a/src/unmapped/nitmapbase.cpp b/src/unmapped/nitmapbase.cpp
+index b66f371..065f3e1 100644
+--- a/src/unmapped/nitmapbase.cpp
++++ b/src/unmapped/nitmapbase.cpp
+@@ -1,3 +1,4 @@
++extern int DAT_0101212c;
+ 
+ // Functions are listed by their @fnv annotations; compile flags inferred from the PC code.
+ 
+@@ -15,7 +16,7 @@ struct FUN_00404b10_class
+ void* __thiscall FUN_00404b10_class::Initialize()
+ {
+     FUN_00404b90(DAT_01189c40);
+-    m_p = "@K@";
++    m_p = (char*)&DAT_0101212c;
+     return this;
+ }
+ 

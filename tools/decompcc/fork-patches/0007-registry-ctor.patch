@@ -1,0 +1,30 @@
+diff --git a/src/staging/blk_00620000_od.cpp b/src/staging/blk_00620000_od.cpp
+index 76bcccd..4fd219e 100644
+--- a/src/staging/blk_00620000_od.cpp
++++ b/src/staging/blk_00620000_od.cpp
+@@ -2572,11 +2572,25 @@ FUN_00632ec0::FUN_00632ec0()
+ {}
+ 
+ // Allocates a FUN_00632ec0 instance and stores it in DAT_011cc694 if that global is currently null.
++// The class above is an empty stand-in (its constructor does nothing): the object needs the real constructor 0x00632ec0
++// (sets the INISettingCollection vtable; it is defined further down in namespace fnv_00632ec0), otherwise the registry has
++// no vtable and the first virtual call through DAT_011cc694 jumps through NULL.
++#if defined(__clang__)
++extern "C" void* fnv_ctor_00632ec0(void* self) __asm__("__fnv_F_00632ec0");
++#endif
+ // @fnv 0x00632e30
+ void FUN_00632e30()
+ {
+     if (!DAT_011cc694)
++    {
++#if defined(__clang__)
++        void* p = ::operator new(sizeof(FUN_00632ec0));
++        fnv_ctor_00632ec0(p);
++        DAT_011cc694 = (int)p;
++#else
+         DAT_011cc694 = (int)new FUN_00632ec0;
++#endif
++    }
+ }
+ 
+ int __cdecl GetRandomNumber();

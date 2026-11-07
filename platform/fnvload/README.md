@@ -1,0 +1,34 @@
+# fnvload — первый запуск стартового кода игры на New 3DS
+
+Этап 1: платформенный слой + все 1923 объекта игры + C++ статические инициализаторы exe (таблица `_initterm`).
+Загрузки ESM здесь ещё нет — сначала смотрим, как далеко доходит инициализация.
+
+## Нужно
+devkitARM + libctru (MSYS: `pacman -S --needed python`), ваш `FalloutNV.exe`, `units.json`.
+
+## Команды (MSYS, каждая строка отдельно, пути с прямыми слэшами)
+```
+make data EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/FalloutNV.exe' UNITS='C:/fnv-tools/units.json'
+make
+```
+`make data` читает ваш exe и ничего из него не копирует наружу; в конце печатает найденные таблицы инициализаторов.
+Результат — `fnvload.3dsx` → на SD в `/3ds/`.
+
+## Запуск
+Лог: `sdmc:/3ds/fnv/fnvplat.log`. Последняя строка перед вылетом `static init i/N: 0xADDR` называет виновника.
+Пришлите весь `fnvplat.log` (и `fnvload.map`, если просили).
+
+## Отладчик (Luma3DS 13.x, вместо фото экрана)
+Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).
+1. На консоли: меню Rosalina (`L + Вниз + Select`) → `Debugger options...` → `Enable debugger`. Запомните IP.
+2. Запустите `fnvload.3dsx`. Он остановится на экране «Attach GDB now…» и ещё не выполнит игровой код.
+3. На ПК, в папке `fnvload`:
+   ```
+   /opt/devkitpro/devkitARM/bin/arm-none-eabi-gdb fnvload.elf -x fnvload.gdb
+   (gdb) target extended-remote IP_КОНСОЛИ:4000
+   (gdb) info os processes
+   (gdb) attach PID          # PID строки с именем 3dsx_app (или вашего загрузчика)
+   (gdb) continue
+   ```
+4. На консоли нажмите A. При краше gdb остановится: введите `report` и пришлите весь вывод.
+   Если gdb остановился на `plat_fatal`, тоже `report`.

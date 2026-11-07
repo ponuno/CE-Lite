@@ -1,0 +1,26 @@
+diff --git a/src/bsmenu/tile_ob1_variant.cpp b/src/bsmenu/tile_ob1_variant.cpp
+index 5d36e0d..3b18868 100644
+--- a/src/bsmenu/tile_ob1_variant.cpp
++++ b/src/bsmenu/tile_ob1_variant.cpp
+@@ -3368,6 +3368,21 @@ inline FUN_00ac5490::FUN_00ac5490(GameString signature)
+     c00 = (int)&signature; c01 = c00 + 1; c02 = c01 + 1; c03 = c02 + 1;
+     c04 = c03 + 1; c05 = c04 + 1; c06 = c05 + 1; c07 = c06 + 1;
+     c08 = c07 + 1; c09 = c08 + 1; c10 = c09 + 1;
++    // The base constructor FUN_00aaaa80 is not decompiled here; clear the members that
++    // ~FUN_00ac5490 / ClearHolders read (otherwise stack garbage is dereferenced).
++    flags = 0; file = 0; archive = 0;
++    // ...and its two strings (exe layout, see ~FUN_00aaaa80 and FUN_00ac5540: filename at +4, signature at +0x20):
++    // left unconstructed, the base destructor frees whatever the stack held there.
++    struct RawStr { unsigned int al; char buf[16]; unsigned int size, res; };
++    RawStr* fn = (RawStr*)((char*)this + 4);
++    RawStr* sg = (RawStr*)((char*)this + 0x20);
++    fn->al = 0; fn->buf[0] = 0; fn->size = 0; fn->res = 15;
++    const char* s = signature.capacity >= 16 ? signature.storage.pointer : signature.storage.buffer;
++    unsigned int n = signature.length < 15 ? signature.length : 15;
++    sg->al = 0;
++    for (unsigned int i = 0; i < n; i++)
++        sg->buf[i] = s[i];
++    sg->buf[n] = 0; sg->size = n; sg->res = 15;
+ }
+ 
+ inline void FractalHeader::FUN_00aaa720()

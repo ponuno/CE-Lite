@@ -1,0 +1,18 @@
+#pragma once
+/* std::type_info with the libsupc++ layout (vtable pointer + mangled name), which Clang's typeid emits. */
+namespace std {
+class type_info {
+  public:
+    virtual ~type_info();
+    const char* name() const { return __name[0] == '*' ? __name + 1 : __name; }
+    bool operator==(const type_info& o) const { return __name == o.__name || (__name[0] != '*' && __builtin_strcmp(__name, o.__name) == 0); }
+    bool operator!=(const type_info& o) const { return !(*this == o); }
+    bool before(const type_info& o) const { return __builtin_strcmp(__name, o.__name) < 0; }
+  protected:
+    const char* __name;
+    explicit type_info(const char* n) : __name(n) {}
+  private:
+    type_info(const type_info&);
+    type_info& operator=(const type_info&);
+};
+}

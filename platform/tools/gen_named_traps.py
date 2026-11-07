@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""gen_named_traps.py: a weak function for every undefined symbol that is still missing at link time.
+
+Calling one stops the game with the symbol's name in the log ("missing: DirectInput8Create")
+instead of an anonymous undefined instruction. Real implementations override them (they are weak).
+
+  python3 gen_named_traps.py --nm arm-none-eabi-nm --out named_traps.s  @objs.txt fnv_data.o libfnvplat.a
+(@file = one path per line, for command lines that would be too long)
+Pass the libraries too (libctru.a, libc.a, libm.a, libgcc.a): a weak trap would otherwise stop the
+linker from taking the real function out of the archive. Data (__fnv_D_*) and TLS are left alone.
+"""
+import re, argparse, subprocess, sys
+
+RUNTIME_PREFIXES = ('__aeabi_', '__gnu_', '_Unwind_', '__cxa_', '__libc_', '__ctru_', '__tls_', '__tdata')
+RUNTIME = set('''acos asin atan atan2 ceil ceilf cos cosf exp expf fabs floor floorf fmod fmodf log logf pow powf
+rint rintf sin sinf sqrt sqrtf strtod tan tanf memcpy memmove memset memcmp strlen malloc free realloc calloc
+abort exit atexit'''.split())
+
+def expand(files):
+    out = []
+    for f in files:
+        out += open(f[1:]).read().split() if f.startswith('@') else [f]
+    return out
+
+
+def symbols(nm, files):
+    out = ''
+    # one nm process through a response file: starting a process is what costs time on Windows (1900 objects in chunks of
+    # 100 took minutes); an @file also keeps the command line short
+    import os
+    rsp = '.named_traps_nm.rsp'     # next to the build, a relative name: a native nm does not understand MSYS paths such as /tmp/x
+    try:
+        with open(rsp, 'w') as f:
+            f.write('\n'.join('"%s"' % p if ' ' in p else p for p in files) + '\n')
+        r = subprocess.run([nm, '-P', '@' + rsp], capture_output=True, text=True)
+        out = r.stdout
+        if not out and files:   # an nm that does not read @files: fall back to chunks
+            for i in range(0, len(files), 100):
+                out += subprocess.run([nm, '-P'] + files[i:i + 100], capture_output=True, text=True).stdout
+    finally:
+        if os.path.exists(rsp):
+            os.unlink(rsp)
+    defined, undefined = set(), set()
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) < 2 or p[0].endswith(':'):
+            continue
+        name, kind = p[0], p[1]
+        (undefined if kind == 'U' else defined).add(name)
+    return defined, undefined
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--nm', default='arm-none-eabi-nm')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--tls', default='', help='file with thread-local names (stitch tls_own.txt): skipped')
+    ap.add_argument('--provided', nargs='*', default=[], help='linker scripts with PROVIDE(name = ...): those names are not trapped (a weak definition would hide the alias)')
+    ap.add_argument('files', nargs='+')
+    a = ap.parse_args()
+    defined, undefined = symbols(a.nm, expand(a.files))
+    tls = set(open(a.tls).read().split()) if a.tls else set()
+    provided = set()
+    for f in a.provided:
+        provided.update(re.findall(r'PROVIDE\(\s*"?([^"=\s]+)"?\s*=', open(f).read()))
+    names = sorted(n for n in undefined - defined - provided
+                   if not n.startswith('__fnv_D_') and n not in tls and n not in RUNTIME
+                   and not n.startswith(RUNTIME_PREFIXES))
+    s = ['.syntax unified', '.arm', '.section .rodata.named_traps,"a"']
+    for i, n in enumerate(names):
+        s.append('.Ln%d: .asciz "%s"' % (i, n.replace('\\', '\\\\').replace('"', '\\"')))
+    for i, n in enumerate(names):
+        q = '"%s"' % n
+        s += ['.section .text.named_trap_%d,"ax",%%progbits' % i, '.weak %s' % q, '.type %s,%%function' % q,
+              '.p2align 2', '%s:' % q, '  ldr ip, =.Ln%d' % i, '  b plat_missing_tramp', '.ltorg']
+    s.append('.section .note.GNU-stack,"",%progbits')
+    open(a.out, 'w').write('\n'.join(s) + '\n')
+    print('named traps: %d -> %s' % (len(names), a.out))
+
+if __name__ == '__main__':
+    sys.exit(main())

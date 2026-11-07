@@ -1,0 +1,368 @@
+// VC9-layout std::map / std::_Tree (see _vc9.h): container base (8) + allocator (4) + comp (1, padded) + _Myhead + _Mysize.
+// Node: _Left, _Parent, _Right, value, _Color, _Isnil. The head node holds root (_Parent), leftmost (_Left), rightmost (_Right).
+// Implemented: lookup, iteration, insert with red-black rebalancing, operator[], clear. NOT implemented: erase, copy,
+// assignment, multimap/set. They are undeclared, so a unit that needs them fails to compile.
+#pragma once
+#include "vector"
+
+namespace std {
+template <class _Val> struct _Tree_node
+{
+    _Tree_node* _Left;
+    _Tree_node* _Parent;
+    _Tree_node* _Right;
+    _Val _Myval;
+    char _Color;  // 0 red, 1 black
+    char _Isnil;
+};
+
+template <class _Kty, class _Ty, class _Pr, class _Alloc, bool _Mfl> class _Tmap_traits
+{
+  public:
+    typedef _Kty key_type;
+    typedef pair<const _Kty, _Ty> value_type;
+    typedef _Pr key_compare;
+    typedef typename _Alloc::template rebind<value_type>::other allocator_type;
+    static const _Kty& _Kfn(const value_type& _Val) { return _Val.first; }
+};
+
+template <class _Traits> class _Tree;
+
+template <class _Traits> class _Tree_const_iterator : public _Iterator_base_aux
+{
+  public:
+    typedef typename _Traits::value_type value_type;
+    typedef int difference_type;
+    typedef const value_type* pointer;
+    typedef const value_type& reference;
+    typedef _Tree_node<value_type>* _Nodeptr;
+    _Tree_const_iterator() : _Ptr(0) {}
+    _Tree_const_iterator(_Nodeptr _Pnode, const _Container_base_aux* _Pset) : _Ptr(_Pnode)
+    {
+        _Myaux = _Pset ? _Pset->_Myownedaux : 0;
+    }
+    reference operator*() const { return _Ptr->_Myval; }
+    pointer operator->() const { return &**this; }
+    _Tree_const_iterator& operator++() { _Inc(); return *this; }
+    _Tree_const_iterator operator++(int) { _Tree_const_iterator _Tmp = *this; ++*this; return _Tmp; }
+    _Tree_const_iterator& operator--() { _Dec(); return *this; }
+    _Tree_const_iterator operator--(int) { _Tree_const_iterator _Tmp = *this; --*this; return _Tmp; }
+    bool operator==(const _Tree_const_iterator& _Right) const { return _Ptr == _Right._Ptr; }
+    bool operator!=(const _Tree_const_iterator& _Right) const { return !(*this == _Right); }
+    _Nodeptr _Mynode() const { return _Ptr; }
+    void _Inc()
+    {
+        if (_Ptr->_Isnil)
+            ;
+        else if (!_Ptr->_Right->_Isnil)
+        {
+            _Ptr = _Ptr->_Right;
+            while (!_Ptr->_Left->_Isnil)
+                _Ptr = _Ptr->_Left;
+        }
+        else
+        {
+            _Nodeptr _Pnode;
+            while (!(_Pnode = _Ptr->_Parent)->_Isnil && _Ptr == _Pnode->_Right)
+                _Ptr = _Pnode;
+            _Ptr = _Pnode;
+        }
+    }
+    void _Dec()
+    {
+        if (_Ptr->_Isnil)
+            _Ptr = _Ptr->_Right;
+        else if (!_Ptr->_Left->_Isnil)
+        {
+            _Ptr = _Ptr->_Left;
+            while (!_Ptr->_Right->_Isnil)
+                _Ptr = _Ptr->_Right;
+        }
+        else
+        {
+            _Nodeptr _Pnode;
+            while (!(_Pnode = _Ptr->_Parent)->_Isnil && _Ptr == _Pnode->_Left)
+                _Ptr = _Pnode;
+            if (!_Pnode->_Isnil)
+                _Ptr = _Pnode;
+        }
+    }
+    _Nodeptr _Ptr;
+};
+template <class _Traits> class _Tree_iterator : public _Tree_const_iterator<_Traits>
+{
+  public:
+    typedef _Tree_const_iterator<_Traits> _Mybase;
+    typedef typename _Traits::value_type value_type;
+    typedef value_type* pointer;
+    typedef value_type& reference;
+    typedef typename _Mybase::_Nodeptr _Nodeptr;
+    _Tree_iterator() {}
+    _Tree_iterator(_Nodeptr _Pnode, const _Container_base_aux* _Pset) : _Mybase(_Pnode, _Pset) {}
+    reference operator*() const { return this->_Ptr->_Myval; }
+    pointer operator->() const { return &**this; }
+    _Tree_iterator& operator++() { this->_Inc(); return *this; }
+    _Tree_iterator operator++(int) { _Tree_iterator _Tmp = *this; ++*this; return _Tmp; }
+    _Tree_iterator& operator--() { this->_Dec(); return *this; }
+    _Tree_iterator operator--(int) { _Tree_iterator _Tmp = *this; --*this; return _Tmp; }
+};
+
+template <class _Traits> class _Tree_val : public _Container_base_aux_alloc_real<typename _Traits::allocator_type>
+{
+  protected:
+    typedef typename _Traits::allocator_type _Alloc;
+    _Tree_val(const _Alloc& _Al) : _Container_base_aux_alloc_real<_Alloc>(_Al), _Alval(_Al) {}
+    _Alloc _Alval;
+};
+
+template <class _Traits> class _Tree : public _Tree_val<_Traits>
+{
+  public:
+    typedef _Tree<_Traits> _Myt;
+    typedef _Tree_val<_Traits> _Mybase;
+    typedef typename _Traits::key_type key_type;
+    typedef typename _Traits::key_compare key_compare;
+    typedef typename _Traits::value_type value_type;
+    typedef typename _Traits::allocator_type allocator_type;
+    typedef unsigned int size_type;
+    typedef int difference_type;
+    typedef _Tree_const_iterator<_Traits> const_iterator;
+    typedef _Tree_iterator<_Traits> iterator;
+    typedef _Tree_node<value_type>* _Nodeptr;
+
+    explicit _Tree(const key_compare& _Parg, const allocator_type& _Al) : _Mybase(_Al), comp(_Parg)
+    {
+        _Myhead = (_Nodeptr)::operator new(sizeof(_Tree_node<value_type>));
+        _Myhead->_Left = _Myhead->_Parent = _Myhead->_Right = _Myhead;
+        _Myhead->_Color = 1;
+        _Myhead->_Isnil = 1;
+        _Mysize = 0;
+    }
+    ~_Tree()
+    {
+        clear();
+        ::operator delete(_Myhead);
+    }
+    iterator begin() { return iterator(_Myhead->_Left, this); }
+    const_iterator begin() const { return const_iterator(_Myhead->_Left, this); }
+    iterator end() { return iterator(_Myhead, this); }
+    const_iterator end() const { return const_iterator(_Myhead, this); }
+    size_type size() const { return _Mysize; }
+    bool empty() const { return _Mysize == 0; }
+    iterator lower_bound(const key_type& _Keyval) { return iterator(_Lbound(_Keyval), this); }
+    const_iterator lower_bound(const key_type& _Keyval) const { return const_iterator(_Lbound(_Keyval), this); }
+    iterator upper_bound(const key_type& _Keyval) { return iterator(_Ubound(_Keyval), this); }
+    iterator find(const key_type& _Keyval)
+    {
+        iterator _Where = lower_bound(_Keyval);
+        return (_Where == end() || comp(_Keyval, _Key(_Where._Mynode()))) ? end() : _Where;
+    }
+    const_iterator find(const key_type& _Keyval) const
+    {
+        const_iterator _Where = lower_bound(_Keyval);
+        return (_Where == end() || comp(_Keyval, _Key(_Where._Mynode()))) ? end() : _Where;
+    }
+    size_type count(const key_type& _Keyval) const { return find(_Keyval) == end() ? 0 : 1; }
+    void clear()
+    {
+        _Erase(_Myhead->_Parent);
+        _Myhead->_Left = _Myhead->_Parent = _Myhead->_Right = _Myhead;
+        _Mysize = 0;
+    }
+    pair<iterator, bool> insert(const value_type& _Val)
+    {
+        _Nodeptr _Trynode = _Myhead->_Parent;
+        _Nodeptr _Wherenode = _Myhead;
+        bool _Addleft = true;
+        while (!_Trynode->_Isnil)
+        {
+            _Wherenode = _Trynode;
+            _Addleft = comp(_Traits::_Kfn(_Val), _Key(_Trynode));
+            _Trynode = _Addleft ? _Trynode->_Left : _Trynode->_Right;
+        }
+        iterator _Where = iterator(_Wherenode, this);
+        if (!_Addleft)
+            ;
+        else if (_Where == begin())
+            return pair<iterator, bool>(_Insert(true, _Wherenode, _Val), true);
+        else
+            --_Where;
+        if (comp(_Key(_Where._Mynode()), _Traits::_Kfn(_Val)))
+            return pair<iterator, bool>(_Insert(_Addleft, _Wherenode, _Val), true);
+        return pair<iterator, bool>(_Where, false);
+    }
+    iterator insert(iterator, const value_type& _Val) { return insert(_Val).first; }
+    static const key_type& _Key(_Nodeptr _Pnode) { return _Traits::_Kfn(_Pnode->_Myval); }
+
+    key_compare comp;
+
+  protected:
+    _Nodeptr _Lbound(const key_type& _Keyval) const
+    {
+        _Nodeptr _Pnode = _Myhead->_Parent;
+        _Nodeptr _Wherenode = _Myhead;
+        while (!_Pnode->_Isnil)
+            if (comp(_Key(_Pnode), _Keyval))
+                _Pnode = _Pnode->_Right;
+            else
+                _Wherenode = _Pnode, _Pnode = _Pnode->_Left;
+        return _Wherenode;
+    }
+    _Nodeptr _Ubound(const key_type& _Keyval) const
+    {
+        _Nodeptr _Pnode = _Myhead->_Parent;
+        _Nodeptr _Wherenode = _Myhead;
+        while (!_Pnode->_Isnil)
+            if (comp(_Keyval, _Key(_Pnode)))
+                _Wherenode = _Pnode, _Pnode = _Pnode->_Left;
+            else
+                _Pnode = _Pnode->_Right;
+        return _Wherenode;
+    }
+    void _Erase(_Nodeptr _Rootnode)
+    {
+        for (_Nodeptr _Pnode = _Rootnode; !_Pnode->_Isnil; _Rootnode = _Pnode)
+        {
+            _Erase(_Pnode->_Right);
+            _Pnode = _Pnode->_Left;
+            _Rootnode->_Myval.~value_type();
+            ::operator delete(_Rootnode);
+        }
+    }
+    void _Lrotate(_Nodeptr _Wherenode)
+    {
+        _Nodeptr _Pnode = _Wherenode->_Right;
+        _Wherenode->_Right = _Pnode->_Left;
+        if (!_Pnode->_Left->_Isnil)
+            _Pnode->_Left->_Parent = _Wherenode;
+        _Pnode->_Parent = _Wherenode->_Parent;
+        if (_Wherenode == _Myhead->_Parent)
+            _Myhead->_Parent = _Pnode;
+        else if (_Wherenode == _Wherenode->_Parent->_Left)
+            _Wherenode->_Parent->_Left = _Pnode;
+        else
+            _Wherenode->_Parent->_Right = _Pnode;
+        _Pnode->_Left = _Wherenode;
+        _Wherenode->_Parent = _Pnode;
+    }
+    void _Rrotate(_Nodeptr _Wherenode)
+    {
+        _Nodeptr _Pnode = _Wherenode->_Left;
+        _Wherenode->_Left = _Pnode->_Right;
+        if (!_Pnode->_Right->_Isnil)
+            _Pnode->_Right->_Parent = _Wherenode;
+        _Pnode->_Parent = _Wherenode->_Parent;
+        if (_Wherenode == _Myhead->_Parent)
+            _Myhead->_Parent = _Pnode;
+        else if (_Wherenode == _Wherenode->_Parent->_Right)
+            _Wherenode->_Parent->_Right = _Pnode;
+        else
+            _Wherenode->_Parent->_Left = _Pnode;
+        _Pnode->_Right = _Wherenode;
+        _Wherenode->_Parent = _Pnode;
+    }
+    iterator _Insert(bool _Addleft, _Nodeptr _Wherenode, const value_type& _Val)
+    {
+        _Nodeptr _Newnode = (_Nodeptr)::operator new(sizeof(_Tree_node<value_type>));
+        _Newnode->_Left = _Newnode->_Right = _Myhead;
+        _Newnode->_Parent = _Wherenode;
+        ::new ((void*)&_Newnode->_Myval) value_type(_Val);
+        _Newnode->_Color = 0;
+        _Newnode->_Isnil = 0;
+        ++_Mysize;
+        if (_Wherenode == _Myhead)
+            _Myhead->_Parent = _Myhead->_Left = _Myhead->_Right = _Newnode;
+        else if (_Addleft)
+        {
+            _Wherenode->_Left = _Newnode;
+            if (_Wherenode == _Myhead->_Left)
+                _Myhead->_Left = _Newnode;
+        }
+        else
+        {
+            _Wherenode->_Right = _Newnode;
+            if (_Wherenode == _Myhead->_Right)
+                _Myhead->_Right = _Newnode;
+        }
+        for (_Nodeptr _Pnode = _Newnode; _Pnode->_Parent->_Color == 0;)
+        {
+            _Nodeptr _Gp = _Pnode->_Parent->_Parent;
+            if (_Pnode->_Parent == _Gp->_Left)
+            {
+                _Wherenode = _Gp->_Right;
+                if (_Wherenode->_Color == 0)
+                {
+                    _Pnode->_Parent->_Color = 1;
+                    _Wherenode->_Color = 1;
+                    _Gp->_Color = 0;
+                    _Pnode = _Gp;
+                }
+                else
+                {
+                    if (_Pnode == _Pnode->_Parent->_Right)
+                    {
+                        _Pnode = _Pnode->_Parent;
+                        _Lrotate(_Pnode);
+                    }
+                    _Pnode->_Parent->_Color = 1;
+                    _Pnode->_Parent->_Parent->_Color = 0;
+                    _Rrotate(_Pnode->_Parent->_Parent);
+                }
+            }
+            else
+            {
+                _Wherenode = _Gp->_Left;
+                if (_Wherenode->_Color == 0)
+                {
+                    _Pnode->_Parent->_Color = 1;
+                    _Wherenode->_Color = 1;
+                    _Gp->_Color = 0;
+                    _Pnode = _Gp;
+                }
+                else
+                {
+                    if (_Pnode == _Pnode->_Parent->_Left)
+                    {
+                        _Pnode = _Pnode->_Parent;
+                        _Rrotate(_Pnode);
+                    }
+                    _Pnode->_Parent->_Color = 1;
+                    _Pnode->_Parent->_Parent->_Color = 0;
+                    _Lrotate(_Pnode->_Parent->_Parent);
+                }
+            }
+        }
+        _Myhead->_Parent->_Color = 1;
+        return iterator(_Newnode, this);
+    }
+
+    _Tree(const _Myt&);
+    _Myt& operator=(const _Myt&);
+    _Nodeptr _Myhead;
+    size_type _Mysize;
+};
+
+template <class _Kty, class _Ty, class _Pr = less<_Kty>, class _Alloc = allocator<pair<const _Kty, _Ty> > >
+class map : public _Tree<_Tmap_traits<_Kty, _Ty, _Pr, _Alloc, false> >
+{
+  public:
+    typedef map<_Kty, _Ty, _Pr, _Alloc> _Myt;
+    typedef _Tree<_Tmap_traits<_Kty, _Ty, _Pr, _Alloc, false> > _Mybase;
+    typedef _Kty key_type;
+    typedef _Ty mapped_type;
+    typedef _Pr key_compare;
+    typedef typename _Mybase::value_type value_type;
+    typedef typename _Mybase::allocator_type allocator_type;
+    typedef typename _Mybase::iterator iterator;
+    typedef typename _Mybase::const_iterator const_iterator;
+    map() : _Mybase(key_compare(), allocator_type()) {}
+    explicit map(const key_compare& _Pred) : _Mybase(_Pred, allocator_type()) {}
+    _Ty& operator[](const key_type& _Keyval)
+    {
+        iterator _Where = this->lower_bound(_Keyval);
+        if (_Where == this->end() || this->comp(_Keyval, this->_Key(_Where._Mynode())))
+            _Where = this->insert(_Where, value_type(_Keyval, _Ty()));
+        return (*_Where).second;
+    }
+};
+}

@@ -1,0 +1,20 @@
+diff --git a/src/gamebryo2.2/corelibs/nianimation/nicolorinterpolator.cpp b/src/gamebryo2.2/corelibs/nianimation/nicolorinterpolator.cpp
+index c2f1f7c..497fe47 100644
+--- a/src/gamebryo2.2/corelibs/nianimation/nicolorinterpolator.cpp
++++ b/src/gamebryo2.2/corelibs/nianimation/nicolorinterpolator.cpp
+@@ -114,7 +114,14 @@ extern int DAT_011a943c;
+ __declspec(dllimport) long __stdcall InterlockedIncrement(long*);
+ 
+ // @fnv 0x00a3bd10
+-NiColorInterpolator* __fastcall NiColorInterpolatorConstructor(NiColorInterpolator* pThis, int, void* pkColorData)
++// The exe's constructor is a thiscall with one stack argument; the decompilation wrote it as a __fastcall with the unused
++// edx as a second parameter. On ARM that moves pkColorData to r2 while callers pass it in r1 (r2 is whatever was there:
++// NiColorData* garbage that then got a reference added). Drop the dummy parameter, keep the old symbol name for stitch.
++#if defined(__clang__)
++NiColorInterpolator* __fastcall NiColorInterpolatorConstructor(NiColorInterpolator* pThis, void* pkColorData)
++    __asm__("\01?NiColorInterpolatorConstructor@fnv_00a3bd10@@YIPAVNiColorInterpolator@@PAV2@HPAX@Z");
++#endif
++NiColorInterpolator* __fastcall NiColorInterpolatorConstructor(NiColorInterpolator* pThis, void* pkColorData)
+ {
+     reinterpret_cast<NiKeyBasedInterpolator*>(pThis)->NiKeyBasedInterpolator::NiKeyBasedInterpolator();
+     *reinterpret_cast<int**>(pThis) = &DAT_01096e14;

@@ -1,0 +1,162 @@
+diff --git a/include/original_setting_initializers.h b/include/original_setting_initializers.h
+index c9e2780..4b15edb 100644
+--- a/include/original_setting_initializers.h
++++ b/include/original_setting_initializers.h
+@@ -3,10 +3,14 @@
+ #include "SettingT_GameSettingCollection_.h"
+ typedef void(FNV_CDECL* RuntimeSettingExitFunction)();
+ extern "C" int FNV_CDECL atexit(RuntimeSettingExitFunction callback);
++#if defined(_MSC_VER) && !defined(__clang__)
+ FNV_FORCEINLINE void* operator new(size_t, void* storage) throw()
+ {
+     return storage;
+ }
++#else
++#include <new>
++#endif
+ 
+ extern SettingT<GameSettingCollection> originalRuntimeFloatSetting1;
+ extern const char runtimeFloatSettingKey1[];
+diff --git a/src/bscore/bssimplearray.h b/src/bscore/bssimplearray.h
+index b06d301..5be0b97 100644
+--- a/src/bscore/bssimplearray.h
++++ b/src/bscore/bssimplearray.h
+@@ -19,6 +19,9 @@ unsigned int BSSimpleArray<Tile::Value*, 8>::BinarySearch(Tile::Value*& value, B
+     return index;
+ }
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++template <> unsigned int BSSimpleArray<Tile::Value*, 8>::ReserveIndex();
++#endif
+ template <>
+ // @fnv 0x00A0CF00
+ unsigned int BSSimpleArray<Tile::Value*, 8>::Add(Tile::Value*& value)
+@@ -144,6 +147,9 @@ unsigned int BSSimpleArray<NavMeshInfo*, 1024>::Add(NavMeshInfo*& value)
+     return index;
+ }
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++template <> void BSSimpleArray<Tile::Value*, 8>::Insert(unsigned int index, Tile::Value*& value);
++#endif
+ // Candidate address 00a0caf0, 155 bytes.
+ template <>
+ // @fnv 0x00A0CAF0
+@@ -322,6 +328,9 @@ template <> void BSSimpleArray<Tile::Value*, 8>::Insert(unsigned int index, Tile
+     }
+ }
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++template <> void BSSimpleArray<Tile::Value*, 8>::ReallocateStorage(unsigned int newCapacity, unsigned int preserveCount);
++#endif
+ // Retained admissible closest WIP; intentionally unmarked.
+ // Candidate address 00a0d000, 187 bytes, inferred folded Tile callee binding.
+ template <> unsigned int BSSimpleArray<Tile::Value*, 8>::ReserveIndex()
+diff --git a/src/bsmain/threadsafestructures.inl b/src/bsmain/threadsafestructures.inl
+index 206f03a..56568be 100644
+--- a/src/bsmain/threadsafestructures.inl
++++ b/src/bsmain/threadsafestructures.inl
+@@ -15,6 +15,9 @@ LockFreeQueue<NiPointer<QueuedReference> >::LockFreeQueue(unsigned int maxThread
+     pMenuInterfaceManager = new Manager(maxThreads);
+ }
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++template <> ThreadInterfaceManager<LockFreeQueue<bhkRigidBody*>::QueueDeleteManagerTag>::ThreadInterfaceManager(unsigned int maxThreads);
++#endif
+ template<>
+ // @fnv 0x006C6450
+ LockFreeQueue<bhkRigidBody*>::LockFreeQueue(unsigned int maxThreads, unsigned int deleteBatchSize)
+diff --git a/src/fallout_shared/bipedanim.cpp b/src/fallout_shared/bipedanim.cpp
+index 6d6a1d4..ed4ecd1 100644
+--- a/src/fallout_shared/bipedanim.cpp
++++ b/src/fallout_shared/bipedanim.cpp
+@@ -1066,8 +1066,13 @@ struct TESFullNameSetFullNameAccess : public TESFullName
+ // @fnv 0x004afa20
+ TESModel* FUN_004afa20_shell::FUN_004afa20(int aeBipedObject, char* ap1stPersonFileName)
+ {
++#if defined(_MSC_VER) && !defined(__clang__)
+     reinterpret_cast<TESFullName*>(&DAT_011c5d10[aeBipedObject])
+             ->*reinterpret_cast<void (TESFullName::*)(const char*)>(&TESFullNameSetFullNameAccess::SetFullName);
++#else
++    (void)0;
++    (void)0;
++#endif
+     reinterpret_cast<TESFullNameSetFullNameAccess*>(&DAT_011c5d10[aeBipedObject])
+         ->TESFullNameSetFullNameAccess::SetFullName(ap1stPersonFileName);
+     return &DAT_011c5d10[aeBipedObject];
+diff --git a/src/fallout_shared/tesworldspace.cpp b/src/fallout_shared/tesworldspace.cpp
+index 5c5a4d5..ba3eebb 100644
+--- a/src/fallout_shared/tesworldspace.cpp
++++ b/src/fallout_shared/tesworldspace.cpp
+@@ -394,8 +394,13 @@ struct Flt
+ char* FUN_005832f0_shell::FUN_005832f0()
+ {
+     return ((Flt*)((char*)this + 0xc0))->operator unsigned int()
++#if defined(_MSC_VER) && !defined(__clang__)
+                ? (char*)((Flt*)((char*)this + 0xc0))->operator unsigned int()
+                : "";
++#else
++               ? (char*)((Flt*)((char*)this + 0xc0))->operator unsigned int()
++               : (char*)"";
++#endif
+ }
+ 
+ struct FUN_00587670_shell : public TESWorldSpace
+diff --git a/src/gamebryo2.2/corelibs/nimain/niintegersextradata_ob1_variant.cpp b/src/gamebryo2.2/corelibs/nimain/niintegersextradata_ob1_variant.cpp
+index 8d43ebc..fe3228e 100644
+--- a/src/gamebryo2.2/corelibs/nimain/niintegersextradata_ob1_variant.cpp
++++ b/src/gamebryo2.2/corelibs/nimain/niintegersextradata_ob1_variant.cpp
+@@ -634,7 +634,11 @@ void FUN_00c54b70_cls::FUN_00c54850(unsigned int uiMaxSize)
+     {
+         for (i = (unsigned short)uiMaxSize; i < m_0a; i++)
+         {
++#if defined(_MSC_VER) && !defined(__clang__)
+             if (((NiIntStreamEntryC*)unk00[1])[i] != NiIntStreamEntryC(0))
++#else
++            if (((NiIntStreamEntryC*)unk00[1])[i] != __fnv_lv(NiIntStreamEntryC(0)))
++#endif
+             {
+                 ((NiIntStreamEntryC*)unk00[1])[i] = NiIntStreamEntryC(0);
+                 unk0c--;
+diff --git a/src/gamebryo2.2/corelibs/nimain/nitarray.inl b/src/gamebryo2.2/corelibs/nimain/nitarray.inl
+index 4167674..43d046c 100644
+--- a/src/gamebryo2.2/corelibs/nimain/nitarray.inl
++++ b/src/gamebryo2.2/corelibs/nimain/nitarray.inl
+@@ -69,6 +69,9 @@ typedef char NiTArraySizeMemberCheck[(offsetof(NiTArray_CombatGroup_Malloc, m_us
+ typedef char NiTArrayESizeCheck[(offsetof(NiTArray_CombatGroup_Malloc, m_usESize) == 12) ? 1 : -1];
+ typedef char NiTArrayGrowByCheck[(offsetof(NiTArray_CombatGroup_Malloc, m_usGrowBy) == 14) ? 1 : -1];
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++template <> unsigned int NiTArray<NiPointer<NiAVObject>, NiTNewInterface<NiPointer<NiAVObject> > >::SetAtGrow( unsigned int uiIndex, const NiPointer<NiAVObject>& element);
++#endif
+ // @fnv 0x004afc50
+ template<>
+ unsigned int NiTArray<NiPointer<NiAVObject>, NiTNewInterface<NiPointer<NiAVObject> > >::Add(
+diff --git a/src/gamebryo2.2/corelibs/nimain/nitset.inl b/src/gamebryo2.2/corelibs/nimain/nitset.inl
+index 8ea4186..fd7c0fa 100644
+--- a/src/gamebryo2.2/corelibs/nimain/nitset.inl
++++ b/src/gamebryo2.2/corelibs/nimain/nitset.inl
+@@ -56,6 +56,9 @@ typedef NiTSet<NiPointer<NiMaterialResource>,
+                NiTNewInterface<NiPointer<NiMaterialResource> > >
+     NiMaterialResourceSet;
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++template <> void NiMaterialResourceSet::Realloc(unsigned int uiAlloced);
++#endif
+ template <>
+ // @fnv 0x00e8ea60
+ void NiMaterialResourceSet::Add(
+diff --git a/src/staging/blk_00ac0000_od_ob1_variant.cpp b/src/staging/blk_00ac0000_od_ob1_variant.cpp
+index fb2e8c6..f97e0e9 100644
+--- a/src/staging/blk_00ac0000_od_ob1_variant.cpp
++++ b/src/staging/blk_00ac0000_od_ob1_variant.cpp
+@@ -44013,6 +44013,10 @@ inline void __cdecl _Fill_n(_OutIt _First, _Diff _Count, const _Ty& _Val, random
+ }
+ }
+ namespace rstdext {
++#if !defined(_MSC_VER) || defined(__clang__)
++template <class _InIt, class _FwdIt, class _Alloc>
++inline _FwdIt unchecked_uninitialized_copy(_InIt _First, _InIt _Last, _FwdIt _Dest, _Alloc& _Al);
++#endif
+ template <class _InIt, class _OutIt> inline _OutIt __cdecl unchecked_copy(_InIt _First, _InIt _Last, _OutIt _Dest)
+ {
+     return (::rstd::_Copy_opt(::rstd::_Checked_base(_First), ::rstd::_Checked_base(_Last), _Dest,

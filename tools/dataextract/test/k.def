@@ -1,0 +1,4 @@
+LIBRARY kernel32.dll
+EXPORTS
+Sleep@4
+GetTickCount@0

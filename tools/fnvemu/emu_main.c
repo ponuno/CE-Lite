@@ -1,0 +1,89 @@
+/* fnvemu: the same start-up as fnvload on the 3DS (stages 0..3), run under qemu-arm on the PC.
+ * Keep stage 3 in step with fnvload/main.cpp. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <signal.h>
+#include <unwind.h>
+void plat_log(const char* fmt, ...);
+int plat_run_c_init(void);
+int plat_run_static_init(int, int);
+int plat_run_unit_ctors(int, int);
+void plat_run_boot(void);
+void fnv_hkshim_init(void);
+void* __fnv_F_0044fb20(void* self, const char* dataDir, void* cb, void* owner, void* extra, void* user);  /* TES constructor */
+int   __fnv_F_00463070(void* dataHandler, int downloadedOnly);                                  /* LoadDataFiles */
+void  __fnv_F_00a89cc0(void);                                                                    /* NiMain start-up */
+void  __fnv_F_00aa7eb0(void);                                                                    /* NiFile IO subsystem: semaphores, queue, "Serialized IO Thread" */
+void* __fnv_F_00462f40(void* dh, const char* name);   /* TESDataHandler::LookupTESFile */
+void  __fnv_F_00471d00(void* file, int enable);        /* TESFile enable */
+extern void* __fnv_D_011c3f2c;   /* TESDataHandler* */
+extern void* __fnv_D_011dea10;   /* TES* */
+
+/* On abort() (glibc heap corruption, assert...) print the call chain from the ARM unwind tables:
+ * gdb cannot unwind through libc here.  report.py symbolises the "abort bt:" line. */
+struct bt { void* a[48]; int n; };
+static _Unwind_Reason_Code bt_cb(struct _Unwind_Context* c, void* arg)
+{
+    struct bt* t = (struct bt*)arg;
+    if (t->n < 48) t->a[t->n++] = (void*)_Unwind_GetIP(c);
+    return _URC_NO_REASON;
+}
+static void on_abort(int sig)
+{
+    struct bt t; t.n = 0;
+    _Unwind_Backtrace(bt_cb, &t);
+    char line[48 * 12 + 400]; int len = 0, i;
+    len += snprintf(line + len, sizeof line - len, "abort bt:");
+    for (i = 0; i < t.n; ++i) len += snprintf(line + len, sizeof line - len, " %p", t.a[i]);
+    plat_log("%s\n", line);
+    /* glibc has no unwind info for raise/abort, so the unwinder stops there: also scan the stack for words that look like
+     * return addresses (the preceding instruction is a BL/BLX). */
+    {
+        extern char __executable_start, etext;
+        unsigned* p = (unsigned*)__builtin_frame_address(0);
+        len = 0; len += snprintf(line + len, sizeof line - len, "abort stack:");
+        int cnt = 0;
+        for (i = 0; i < 1500 && cnt < 40; ++i)
+        {
+            unsigned w = p[i];
+            if ((w & 3) || w < (unsigned)&__executable_start + 4 || w >= (unsigned)&etext) continue;
+            unsigned ins = ((unsigned*)w)[-1];
+            if ((ins & 0x0F000000) == 0x0B000000 || (ins & 0x0FFFFFF0) == 0x012FFF30)
+                { len += snprintf(line + len, sizeof line - len, " %x", w); ++cnt; }
+        }
+        plat_log("%s\n", line);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+int main(void)
+{
+    signal(SIGABRT, on_abort);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    int stop = getenv("FNVEMU_STAGE") ? atoi(getenv("FNVEMU_STAGE")) : 3;
+    plat_log("-- stage 0: boot\n");                      plat_run_boot();
+    plat_log("-- stage 1a: C initializers\n");           plat_run_c_init();
+    plat_log("-- stage 1b: C++ initializers\n");         plat_run_static_init(0, -1);
+    plat_log("-- stage 2: unit constructors\n");         plat_run_unit_ctors(0, -1);
+    plat_log("-- done\n");
+    if (stop >= 3)
+    {
+        plat_log("-- stage 3: TES constructor + TESDataHandler::LoadDataFiles\n");
+        fnv_hkshim_init();
+        __fnv_F_00a89cc0();
+        plat_log("NiMain initialised\n");
+        __fnv_F_00aa7eb0();
+        plat_log("IO subsystem initialised\n");
+        void* tes = calloc(1, 0x400);
+        __fnv_F_0044fb20(tes, "Data\\", 0, 0, 0, 0);
+        __fnv_D_011dea10 = tes;
+        plat_log("TES constructed; data handler = %p\n", __fnv_D_011c3f2c);
+        { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, "FalloutNV.esm"); plat_log("master file FalloutNV.esm: %p\n", mf); if (mf) __fnv_F_00471d00(mf, 1); }
+        int r = __fnv_F_00463070(__fnv_D_011c3f2c, 0);
+        plat_log("LoadDataFiles returned %d\n", r);
+    }
+    plat_log("fnvemu: finished\n");
+    _exit(0);
+}

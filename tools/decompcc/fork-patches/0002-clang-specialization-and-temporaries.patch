@@ -1,0 +1,97 @@
+diff --git a/src/fallout/ai/playercharacter.cpp b/src/fallout/ai/playercharacter.cpp
+index 82a9ede..17554f6 100644
+--- a/src/fallout/ai/playercharacter.cpp
++++ b/src/fallout/ai/playercharacter.cpp
+@@ -15131,7 +15131,11 @@ bool FadeCurve::FUN_00946020(float afStart, float afEnd, float afDuration)
+     for (int j = 0; j < 100; j++)
+         afValues[j] = LinearInterpolate(afStart, afEnd, 0.0f, 1.0f, afValues[j]);
+ 
++#if defined(_MSC_VER) && !defined(__clang__)
+     if (!(GetTime64 > 0))
++#else
++    if (!(GetTime64 != 0))  // MSVC compares the function address with 0
++#endif
+         return false;
+     fStart = afStart;
+     m_fEndValue = afEnd;
+diff --git a/src/fallout_shared/extradatalist.cpp b/src/fallout_shared/extradatalist.cpp
+index 46ce5d4..79f2f95 100644
+--- a/src/fallout_shared/extradatalist.cpp
++++ b/src/fallout_shared/extradatalist.cpp
+@@ -4257,11 +4257,17 @@ struct FUN_00422480_shell : public ExtraDataList
+ struct PlayerCharacter;
+ extern PlayerCharacter* pPlayer;
+ 
++#if !defined(_MSC_VER) || defined(__clang__)
++}  // namespace fnv_00422480: Clang wants the explicit specialization at the template's scope
++#endif
+ template <> class BSSimpleList<Actor*>
+ {
+   public:
+     bool IsInList(Actor* const&) const;
+ };
++#if !defined(_MSC_VER) || defined(__clang__)
++namespace fnv_00422480 {
++#endif
+ 
+ class ExtraFollower : public BSExtraData
+ {
+diff --git a/src/fallout_shared/tesobjectcell.cpp b/src/fallout_shared/tesobjectcell.cpp
+index 43df8b1..298e142 100644
+--- a/src/fallout_shared/tesobjectcell.cpp
++++ b/src/fallout_shared/tesobjectcell.cpp
+@@ -12029,6 +12029,18 @@ struct FUN_0045c4c0_cls
+ };
+ 
+ class AnimIdle;
++#if !defined(_MSC_VER) || defined(__clang__)
++}  // namespace fnv_005497c0: Clang wants the explicit specialization at the template's scope
++template <> class NiPointer<fnv_005497c0::AnimIdle>
++{
++  public:
++    fnv_005497c0::AnimIdle* m_pObject;
++    NiPointer(fnv_005497c0::AnimIdle* p);
++    ~NiPointer();
++    fnv_005497c0::AnimIdle* operator->() const;
++};
++namespace fnv_005497c0 {
++#else
+ template <> class NiPointer<AnimIdle>
+ {
+   public:
+@@ -12037,6 +12049,7 @@ template <> class NiPointer<AnimIdle>
+     ~NiPointer();
+     AnimIdle* operator->() const;
+ };
++#endif
+ 
+ struct BSOcclusionPlane
+ {
+@@ -19779,7 +19792,11 @@ void C0054e830::FUN_0054e830(void* arg1, NP* apOutTexture)
+     {
+         ImageSpaceEffectParam dst(0.0f, 0.0f, 0.0f, 0.0f);
+         FUN_004a0e90()->v45(dst);
++#if defined(_MSC_VER) && !defined(__clang__)
+         FUN_004a0e90()->v43(ImageSpaceEffectParam(0.0f, 0.0f, 0.0f, 1.0f));
++#else
++        { ImageSpaceEffectParam tmp(0.0f, 0.0f, 0.0f, 1.0f); FUN_004a0e90()->v43(tmp); }  // MSVC binds the temporary to T&
++#endif
+         ShadowSceneNode* pf = FUN_00450b80(0);
+         unsigned char l3 = pf->FUN_005f9ad0();
+         pf->SetCreatureType(1);
+diff --git a/src/fallout_shared/tesscriptfunctions.cpp b/src/fallout_shared/tesscriptfunctions.cpp
+index 2a4246d..a79991d 100644
+--- a/src/fallout_shared/tesscriptfunctions.cpp
++++ b/src/fallout_shared/tesscriptfunctions.cpp
+@@ -6407,7 +6407,11 @@ bool __cdecl FUN_005dc350(const ScriptParameter* parameters, const char* scriptD
+     return true;
+ }
+ 
++#if defined(_MSC_VER) && !defined(__clang__)
+ struct std { static float __cdecl abs(float); };
++#else
++namespace std { inline float abs(float x) { return __builtin_fabsf(x); } }  // MSVC: a struct named std
++#endif
+ // @fnv 0x005dc480
+ bool __cdecl FUN_005dc480(const ScriptParameter* parameters, const char* scriptData, TESObjectREFR* thisObject, TESObjectREFR* container, Script* script, ScriptLocals* locals, double& result, unsigned int& opcodeOffset)
+ {

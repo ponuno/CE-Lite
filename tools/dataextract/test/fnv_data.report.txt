@@ -1,0 +1,21 @@
+exe: t.exe  image base 0x400000
+  .rodata.fnv      from .rdata  0x00402000        141 bytes
+  .data.fnv        from .data   0x00403000       4088 bytes
+  .tdata.fnv       from .tls    0x00404000          8 bytes
+needed_defined                       14
+needed_inside_decomp_data             2
+needed_outside_data_sections          0
+import_dlls                           1
+import_slots                          2
+ptr_to_copied_data                    8
+ptr_to_decomp_data                    1
+ptr_to_function                       2
+ptr_to_function_not_compiled          1
+ptr_code_inside_function              0
+ptr_code_msvc_eh                      0
+ptr_code_not_in_units                 2
+ptr_other_section                     0
+ptr_outside_image                     0
+reloc_in_code_or_other                5
+unaligned_ptr_fixups                  0
+traps                                 5

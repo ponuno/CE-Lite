@@ -1,0 +1,8 @@
+fnvplat tests
+sync: 29 checks, 0 failed
+threads: 38, 0
+time: 44, 0
+vm: 55, 0
+files: 98, 0
+rtti: 106, 0
+116 checks, 0 failed

@@ -1,0 +1,335 @@
+// VC9-layout std::vector (see _vc9.h). Layout: container base (proxy pointer + allocator copy, 8 bytes), the
+// allocator (padded to 4), _Myfirst, _Mylast, _Myend = 24 bytes. Iterators: _Myaux + _Myptr (8 bytes).
+#pragma once
+#include "_vc9.h"
+
+namespace std {
+struct _Container_base_aux
+{
+    void* _Myownedaux;  // the debug proxy of VC9; never allocated here
+    _Container_base_aux() : _Myownedaux(0) {}
+};
+template <class _Alloc> class _Container_base_aux_alloc_real : public _Container_base_aux
+{
+  public:
+    _Container_base_aux_alloc_real(_Alloc _Al) : _Alaux(_Al) {}
+
+  protected:
+    _Alloc _Alaux;
+};
+struct _Iterator_base_aux
+{
+    void* _Myaux;
+    _Iterator_base_aux() : _Myaux(0) {}
+};
+
+template <class _Ty, class _Alloc> class _Vector_const_iterator : public _Iterator_base_aux
+{
+  public:
+    typedef _Ty value_type;
+    typedef int difference_type;
+    typedef typename _Alloc::const_pointer pointer;
+    typedef typename _Alloc::const_reference reference;
+    typedef typename _Alloc::pointer _Tptr;
+    _Vector_const_iterator() : _Myptr(0) {}
+    _Vector_const_iterator(_Tptr _Ptr, const _Container_base_aux* _Pvector) : _Myptr(_Ptr)
+    {
+        _Myaux = _Pvector ? _Pvector->_Myownedaux : 0;
+    }
+    reference operator*() const { return *_Myptr; }
+    pointer operator->() const { return &**this; }
+    _Vector_const_iterator& operator++() { ++_Myptr; return *this; }
+    _Vector_const_iterator operator++(int) { _Vector_const_iterator _Tmp = *this; ++*this; return _Tmp; }
+    _Vector_const_iterator& operator--() { --_Myptr; return *this; }
+    _Vector_const_iterator operator--(int) { _Vector_const_iterator _Tmp = *this; --*this; return _Tmp; }
+    _Vector_const_iterator& operator+=(difference_type _Off) { _Myptr += _Off; return *this; }
+    _Vector_const_iterator operator+(difference_type _Off) const { _Vector_const_iterator _Tmp = *this; return _Tmp += _Off; }
+    _Vector_const_iterator& operator-=(difference_type _Off) { _Myptr -= _Off; return *this; }
+    _Vector_const_iterator operator-(difference_type _Off) const { _Vector_const_iterator _Tmp = *this; return _Tmp -= _Off; }
+    difference_type operator-(const _Vector_const_iterator& _Right) const { return _Myptr - _Right._Myptr; }
+    reference operator[](difference_type _Off) const { return *(*this + _Off); }
+    bool operator==(const _Vector_const_iterator& _Right) const { return _Myptr == _Right._Myptr; }
+    bool operator!=(const _Vector_const_iterator& _Right) const { return !(*this == _Right); }
+    bool operator<(const _Vector_const_iterator& _Right) const { return _Myptr < _Right._Myptr; }
+    bool operator>(const _Vector_const_iterator& _Right) const { return _Right < *this; }
+    bool operator<=(const _Vector_const_iterator& _Right) const { return !(_Right < *this); }
+    bool operator>=(const _Vector_const_iterator& _Right) const { return !(*this < _Right); }
+    _Tptr _Myptr;
+};
+template <class _Ty, class _Alloc> class _Vector_iterator : public _Vector_const_iterator<_Ty, _Alloc>
+{
+  public:
+    typedef _Vector_const_iterator<_Ty, _Alloc> _Mybase;
+    typedef typename _Alloc::pointer pointer;
+    typedef typename _Alloc::reference reference;
+    typedef int difference_type;
+    _Vector_iterator() {}
+    _Vector_iterator(pointer _Ptr, const _Container_base_aux* _Pvector) : _Mybase(_Ptr, _Pvector) {}
+    reference operator*() const { return *this->_Myptr; }
+    pointer operator->() const { return &**this; }
+    _Vector_iterator& operator++() { ++this->_Myptr; return *this; }
+    _Vector_iterator operator++(int) { _Vector_iterator _Tmp = *this; ++*this; return _Tmp; }
+    _Vector_iterator& operator--() { --this->_Myptr; return *this; }
+    _Vector_iterator operator--(int) { _Vector_iterator _Tmp = *this; --*this; return _Tmp; }
+    _Vector_iterator& operator+=(difference_type _Off) { this->_Myptr += _Off; return *this; }
+    _Vector_iterator operator+(difference_type _Off) const { _Vector_iterator _Tmp = *this; return _Tmp += _Off; }
+    _Vector_iterator& operator-=(difference_type _Off) { this->_Myptr -= _Off; return *this; }
+    _Vector_iterator operator-(difference_type _Off) const { _Vector_iterator _Tmp = *this; return _Tmp -= _Off; }
+    difference_type operator-(const _Mybase& _Right) const { return this->_Myptr - _Right._Myptr; }
+    reference operator[](difference_type _Off) const { return *(*this + _Off); }
+};
+
+template <class _Ty, class _Alloc> class _Vector_val : public _Container_base_aux_alloc_real<_Alloc>
+{
+  protected:
+    typedef typename _Alloc::template rebind<_Ty>::other _Alty;
+    _Vector_val(_Alloc _Al = _Alloc()) : _Container_base_aux_alloc_real<_Alloc>(_Al), _Alval(_Al) {}
+    _Alty _Alval;
+};
+
+template <class _Ty, class _Ax = allocator<_Ty> > class vector : public _Vector_val<_Ty, _Ax>
+{
+  public:
+    typedef vector<_Ty, _Ax> _Myt;
+    typedef _Vector_val<_Ty, _Ax> _Mybase;
+    typedef typename _Mybase::_Alty _Alloc;
+    typedef _Alloc allocator_type;
+    typedef typename _Alloc::size_type size_type;
+    typedef typename _Alloc::difference_type difference_type;
+    typedef typename _Alloc::pointer pointer;
+    typedef typename _Alloc::const_pointer const_pointer;
+    typedef typename _Alloc::reference reference;
+    typedef typename _Alloc::const_reference const_reference;
+    typedef typename _Alloc::value_type value_type;
+    typedef _Vector_iterator<_Ty, _Alloc> iterator;
+    typedef _Vector_const_iterator<_Ty, _Alloc> const_iterator;
+
+    vector() : _Mybase() { _Buy(0); }
+    explicit vector(const _Alloc& _Al) : _Mybase(_Al) { _Buy(0); }
+    explicit vector(size_type _Count, const _Ty& _Val = _Ty()) : _Mybase()
+    {
+        if (_Buy(_Count))
+            _Mylast = _Ufill(_Myfirst, _Count, _Val);
+    }
+    vector(const _Myt& _Right) : _Mybase(_Right._Alval)
+    {
+        if (_Buy(_Right.size()))
+            _Mylast = _Ucopy(_Right._Myfirst, _Right._Mylast, _Myfirst);
+    }
+    ~vector() { _Tidy(); }
+    _Myt& operator=(const _Myt& _Right)
+    {
+        if (this != &_Right)
+        {
+            _Myt _Tmp(_Right);
+            swap(_Tmp);
+        }
+        return *this;
+    }
+
+    iterator begin() { return iterator(_Myfirst, this); }
+    const_iterator begin() const { return const_iterator(_Myfirst, this); }
+    iterator end() { return iterator(_Mylast, this); }
+    const_iterator end() const { return const_iterator(_Mylast, this); }
+    size_type size() const { return _Mylast - _Myfirst; }
+    size_type capacity() const { return _Myfirst == 0 ? 0 : _Myend - _Myfirst; }
+    size_type max_size() const { return this->_Alval.max_size(); }
+    bool empty() const { return size() == 0; }
+    allocator_type get_allocator() const { return this->_Alval; }
+    reference operator[](size_type _Pos) { return *(_Myfirst + _Pos); }
+    const_reference operator[](size_type _Pos) const { return *(_Myfirst + _Pos); }
+    reference at(size_type _Pos)
+    {
+        if (size() <= _Pos)
+            _Xran();
+        return *(_Myfirst + _Pos);
+    }
+    const_reference at(size_type _Pos) const
+    {
+        if (size() <= _Pos)
+            _Xran();
+        return *(_Myfirst + _Pos);
+    }
+    reference front() { return *begin(); }
+    const_reference front() const { return *begin(); }
+    reference back() { return *(end() - 1); }
+    const_reference back() const { return *(end() - 1); }
+
+    void reserve(size_type _Count)
+    {
+        if (max_size() < _Count)
+            _Xlen();
+        else if (capacity() < _Count)
+        {
+            pointer _Ptr = this->_Alval.allocate(_Count);
+            _Umove_to(_Ptr);
+            size_type _Size = size();
+            if (_Myfirst != 0)
+            {
+                _Destroy(_Myfirst, _Mylast);
+                this->_Alval.deallocate(_Myfirst, _Myend - _Myfirst);
+            }
+            _Myend = _Ptr + _Count;
+            _Mylast = _Ptr + _Size;
+            _Myfirst = _Ptr;
+        }
+    }
+    void resize(size_type _Newsize, _Ty _Val = _Ty())
+    {
+        if (size() < _Newsize)
+            _Insert_n(end(), _Newsize - size(), _Val);
+        else if (_Newsize < size())
+            erase(begin() + _Newsize, end());
+    }
+    void push_back(const _Ty& _Val) { _Insert_n(end(), 1, _Val); }
+    void pop_back()
+    {
+        if (!empty())
+        {
+            _Destroy(_Mylast - 1, _Mylast);
+            --_Mylast;
+        }
+    }
+    iterator insert(const_iterator _Where, const _Ty& _Val)
+    {
+        size_type _Off = size() == 0 ? 0 : _Where._Myptr - _Myfirst;
+        _Insert_n(_Where, 1, _Val);
+        return begin() + _Off;
+    }
+    void insert(const_iterator _Where, size_type _Count, const _Ty& _Val) { _Insert_n(_Where, _Count, _Val); }
+    iterator erase(const_iterator _Where)
+    {
+        stdext::_Unchecked_move(_Where._Myptr + 1, _Mylast, _Where._Myptr);
+        _Destroy(_Mylast - 1, _Mylast);
+        --_Mylast;
+        return iterator(_Where._Myptr, this);
+    }
+    iterator erase(const_iterator _First, const_iterator _Last)
+    {
+        if (_First._Myptr != _Last._Myptr)
+        {
+            pointer _Ptr = stdext::_Unchecked_move(_Last._Myptr, _Mylast, _First._Myptr);
+            _Destroy(_Ptr, _Mylast);
+            _Mylast = _Ptr;
+        }
+        return iterator(_First._Myptr, this);
+    }
+    void clear() { erase(begin(), end()); }
+    void swap(_Myt& _Right)
+    {
+        pointer f = _Myfirst, l = _Mylast, e = _Myend;
+        _Myfirst = _Right._Myfirst, _Mylast = _Right._Mylast, _Myend = _Right._Myend;
+        _Right._Myfirst = f, _Right._Mylast = l, _Right._Myend = e;
+    }
+
+  protected:
+    bool _Buy(size_type _Capacity)
+    {
+        _Myfirst = 0, _Mylast = 0, _Myend = 0;
+        if (_Capacity == 0)
+            return false;
+        else if (max_size() < _Capacity)
+            _Xlen();
+        else
+        {
+            _Myfirst = this->_Alval.allocate(_Capacity);
+            _Mylast = _Myfirst;
+            _Myend = _Myfirst + _Capacity;
+        }
+        return true;
+    }
+    void _Destroy(pointer _First, pointer _Last) { _Destroy_range(_First, _Last, this->_Alval); }
+    void _Tidy()
+    {
+        if (_Myfirst != 0)
+        {
+            _Destroy(_Myfirst, _Mylast);
+            this->_Alval.deallocate(_Myfirst, _Myend - _Myfirst);
+        }
+        _Myfirst = 0, _Mylast = 0, _Myend = 0;
+    }
+    template <class _Iter> pointer _Ucopy(_Iter _First, _Iter _Last, pointer _Dest)
+    {
+        return stdext::unchecked_uninitialized_copy(_First, _Last, _Dest, this->_Alval);
+    }
+    template <class _Iter> pointer _Umove(_Iter _First, _Iter _Last, pointer _Dest)
+    {
+        return stdext::_Unchecked_uninitialized_move(_First, _Last, _Dest, this->_Alval);
+    }
+    pointer _Ufill(pointer _Dest, size_type _Count, const _Ty& _Val)
+    {
+        stdext::unchecked_uninitialized_fill_n(_Dest, _Count, _Val, this->_Alval);
+        return _Dest + _Count;
+    }
+    void _Umove_to(pointer _Dest) { _Umove(_Myfirst, _Mylast, _Dest); }
+    void _Insert_n(const_iterator _Where, size_type _Count, const _Ty& _Val)  // the VC9 algorithm
+    {
+        size_type _Capacity = capacity();
+        if (_Count == 0)
+            ;
+        else if (max_size() - size() < _Count)
+            _Xlen();
+        else if (_Capacity < size() + _Count)
+        {
+            _Capacity = max_size() - _Capacity / 2 < _Capacity ? 0 : _Capacity + _Capacity / 2;
+            if (_Capacity < size() + _Count)
+                _Capacity = size() + _Count;
+            pointer _Newvec = this->_Alval.allocate(_Capacity);
+            pointer _Ptr = _Newvec;
+            _TRY_BEGIN
+            _Ptr = _Umove(_Myfirst, _Where._Myptr, _Newvec);
+            _Ptr = _Ufill(_Ptr, _Count, _Val);
+            _Umove(_Where._Myptr, _Mylast, _Ptr);
+            _CATCH_ALL
+            _Destroy(_Newvec, _Ptr);
+            this->_Alval.deallocate(_Newvec, _Capacity);
+            _RERAISE;
+            _CATCH_END
+            _Count += size();
+            if (_Myfirst != 0)
+            {
+                _Destroy(_Myfirst, _Mylast);
+                this->_Alval.deallocate(_Myfirst, _Myend - _Myfirst);
+            }
+            _Myend = _Newvec + _Capacity;
+            _Mylast = _Newvec + _Count;
+            _Myfirst = _Newvec;
+        }
+        else if ((size_type)(_Mylast - _Where._Myptr) < _Count)
+        {
+            _Ty _Tmp = _Val;
+            _Umove(_Where._Myptr, _Mylast, _Where._Myptr + _Count);
+            _TRY_BEGIN
+            _Ufill(_Mylast, _Count - (_Mylast - _Where._Myptr), _Tmp);
+            _CATCH_ALL
+            _Destroy(_Where._Myptr + _Count, _Mylast + _Count);
+            _RERAISE;
+            _CATCH_END
+            _Mylast += _Count;
+            std::fill(_Where._Myptr, _Mylast - _Count, _Tmp);
+        }
+        else
+        {
+            _Ty _Tmp = _Val;
+            pointer _Oldend = _Mylast;
+            _Mylast = _Umove(_Oldend - _Count, _Oldend, _Mylast);
+            stdext::_Unchecked_move_backward(_Where._Myptr, _Oldend - _Count, _Oldend);
+            std::fill(_Where._Myptr, _Where._Myptr + _Count, _Tmp);
+        }
+    }
+    static void _Xlen() { throw length_error("vector<T> too long"); }
+    static void _Xran() { throw out_of_range("invalid vector<T> subscript"); }
+
+    pointer _Myfirst, _Mylast, _Myend;
+};
+template <class T, class A> inline bool operator==(const vector<T, A>& a, const vector<T, A>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (unsigned int i = 0; i < a.size(); ++i)
+        if (!(a[i] == b[i]))
+            return false;
+    return true;
+}
+template <class T, class A> inline bool operator!=(const vector<T, A>& a, const vector<T, A>& b) { return !(a == b); }
+}

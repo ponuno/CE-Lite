@@ -1,0 +1,69 @@
+--- /tmp/claude-0/bsfile.cpp.orig	2026-11-06 22:22:38.586527038 +0300
++++ src/bssystem/bsfile.cpp	2026-11-06 22:22:38.611004214 +0300
+@@ -2,6 +2,15 @@
+ 
+ #include "bsfile_decls.h"
+ 
++// Original exe addresses of handler functions: refer to them by symbol (the literal address is meaningless in this image).
++extern "C" void fnv_h_affa10(void) __asm__("\01__fnv_F_00affa10");
++// Original exe addresses of handler functions: refer to them by symbol (the literal address is meaningless in this image).
++extern "C" void fnv_h_affa60(void) __asm__("\01__fnv_F_00affa60");
++// Original exe addresses of handler functions: refer to them by symbol (the literal address is meaningless in this image).
++extern "C" void fnv_h_aff9d0(void) __asm__("\01__fnv_F_00aff9d0");
++// Original exe addresses of handler functions: refer to them by symbol (the literal address is meaningless in this image).
++extern "C" void fnv_h_aff9f0(void) __asm__("\01__fnv_F_00aff9f0");
++
+ // @fnv 0x00affc60
+ bool BSFile::Write()
+ {
+@@ -47,13 +56,13 @@
+ {
+     if (doSwap)
+     {
+-        readHandler = reinterpret_cast<void*>(0x00affa10);
+-        writeHandler = reinterpret_cast<void*>(0x00affa60);
++        readHandler = reinterpret_cast<void*>(&fnv_h_affa10);
++        writeHandler = reinterpret_cast<void*>(&fnv_h_affa60);
+     }
+     else
+     {
+-        readHandler = reinterpret_cast<void*>(0x00aff9d0);
+-        writeHandler = reinterpret_cast<void*>(0x00aff9f0);
++        readHandler = reinterpret_cast<void*>(&fnv_h_aff9d0);
++        writeHandler = reinterpret_cast<void*>(&fnv_h_aff9f0);
+     }
+ }
+ 
+--- /tmp/claude-0/archive.cpp.orig	2026-11-06 22:22:38.588553483 +0300
++++ src/bssystem/archive.cpp	2026-11-06 22:22:43.856623387 +0300
+@@ -1,4 +1,8 @@
+ // bssystem/archive.cpp: S_af9, NP_afc, ArchiveStand, CompressedArchiveFile and more (114 functions)
++// Original exe addresses of handler functions: refer to them by symbol (the literal address is meaningless in this image).
++extern "C" void fnv_h_afbf80(void) __asm__("\01__fnv_F_00afbf80");
++extern "C" void fnv_h_aff9f0(void) __asm__("\01__fnv_F_00aff9f0");
++extern "C" void fnv_h_afc660(void) __asm__("\01__fnv_F_00afc660");
+ 
+ extern "C" int __cdecl _strnicmp(const char*, const char*, unsigned int);
+ extern "C" int __cdecl strcat_s(char*, unsigned int, const char*);
+@@ -136,8 +140,8 @@
+     }
+     else
+     {
+-        m_pfnRead = reinterpret_cast<void*>(0x00afbf80);
+-        m_pfnWrite = reinterpret_cast<void*>(0x00aff9f0);
++        m_pfnRead = reinterpret_cast<void*>(&fnv_h_afbf80);
++        m_pfnWrite = reinterpret_cast<void*>(&fnv_h_aff9f0);
+     }
+ }
+ 
+@@ -151,8 +155,8 @@
+     }
+     else
+     {
+-        m_pfnRead = reinterpret_cast<void*>(0x00afc660);
+-        m_pfnWrite = reinterpret_cast<void*>(0x00aff9f0);
++        m_pfnRead = reinterpret_cast<void*>(&fnv_h_afc660);
++        m_pfnWrite = reinterpret_cast<void*>(&fnv_h_aff9f0);
+     }
+ }
+ 

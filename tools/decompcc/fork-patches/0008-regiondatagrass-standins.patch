@@ -1,0 +1,35 @@
+--- /tmp/claude-0/tesregiondatagrass.cpp.orig	2026-11-06 21:04:54.981565228 +0300
++++ "src/fallout_shared/region system/tesregiondatagrass.cpp"	2026-11-06 21:04:54.997517485 +0300
+@@ -27,9 +27,9 @@
+ struct FUN_004f16c0
+ {
+     unsigned int data[3];
+-
+-    FUN_004f16c0(const void* pSource);
+ };
++// real constructor lives in tesregiongrassobjectlist.cpp (0x004f16c0); a local empty stand-in used to be defined here
++extern "C" void* fnv_ctor_004f16c0(void* self, const void* pSource) __asm__("__fnv_F_004f16c0");
+ 
+ struct FUN_004f1b60_shell : TESRegionDataGrass
+ {
+@@ -39,18 +39,12 @@
+ // @fnv 0x004f1b60
+ TESRegionData* FUN_004f1b60_shell::FUN_004f1b60()
+ {
+-    FUN_004f16c0* pdata = new FUN_004f16c0((const void*)this);
++    void* mem = ::operator new(sizeof(FUN_004f16c0));
++    FUN_004f16c0* pdata = (FUN_004f16c0*)fnv_ctor_004f16c0(mem, (const void*)this);
+ 
+     return (TESRegionData*)pdata;
+ }
+ 
+-FUN_004f16c0::FUN_004f16c0(const void* pSource)
+-{}
+-
+-void* __cdecl operator new(unsigned int size)
+-{
+-    return 0;
+-}
+ 
+ struct GrassRecord
+ {

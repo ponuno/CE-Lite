@@ -1,0 +1,6 @@
+# trap	kind	address	name   (crash PC = __fnv_traps + 4 * trap)
+0	import	0040205c	kernel32.dll!GetTickCount
+1	import	00402060	kernel32.dll!Sleep
+2	function_not_compiled	00401020	__fnv_F_00401020
+3	code_not_in_units	00401003	
+4	code_not_in_units	00401054	

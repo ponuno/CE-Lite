@@ -1,0 +1,79 @@
+diff --git a/src/gamebryo2.2/corelibs/nisystem/nistandardallocator.cpp b/src/gamebryo2.2/corelibs/nisystem/nistandardallocator.cpp
+index 0846079..49d95ed 100644
+--- a/src/gamebryo2.2/corelibs/nisystem/nistandardallocator.cpp
++++ b/src/gamebryo2.2/corelibs/nisystem/nistandardallocator.cpp
+@@ -1,3 +1,11 @@
++// Virtual slots of the standard allocator: the exe passes `this`, the decompilation left it out (see bsniallocator.cpp).
++#if defined(__clang__)
++#define FNV_VSLOT_THIS void* fnv_unused_this,
++#define FNV_VSLOT_SYM(n) __asm__("\01" n)
++#else
++#define FNV_VSLOT_THIS
++#define FNV_VSLOT_SYM(n)
++#endif
+ 
+ // src/gamebryo2.2/corelibs/nisystem/nistandardallocator.cpp - unit created 2026-10-16 from the whole-binary attribution (360 source path: d:/_fallout3/platforms/common/code/gamebryo2.2/corelibs/nisystem/nistandardallocator.cpp).
+ // Functions are listed by their @fnv annotations; compile flags inferred from the PC code.
+@@ -24,7 +32,10 @@ struct P03MM
+ extern P03MM g_memoryManager;
+ 
+ // @fnv 0x00aa3370
+-void __stdcall FUN_00aa3370(void* apBlock, int e, unsigned int s)
++#if defined(__clang__)
++void __stdcall FUN_00aa3370(FNV_VSLOT_THIS void* apBlock, int e, unsigned int s) FNV_VSLOT_SYM("?FUN_00aa3370@@YGXPAXHI@Z");
++#endif
++void __stdcall FUN_00aa3370(FNV_VSLOT_THIS void* apBlock, int e, unsigned int s)
+ {
+     if (apBlock)
+     {
+@@ -88,7 +99,10 @@ extern SmallAlloc* DAT_011f622c;
+ unsigned int __cdecl ReadUInt32(void* p);
+ void __cdecl FreeAllocatorBlock(void* p);
+ // @fnv 0x00aa3150
+-void __stdcall FUN_00aa3150(void* pvMemory, int aiAllocationType, unsigned int stSizeInBytes)
++#if defined(__clang__)
++void __stdcall FUN_00aa3150(FNV_VSLOT_THIS void* pvMemory, int aiAllocationType, unsigned int stSizeInBytes) FNV_VSLOT_SYM("?FUN_00aa3150@@YGXPAXHI@Z");
++#endif
++void __stdcall FUN_00aa3150(FNV_VSLOT_THIS void* pvMemory, int aiAllocationType, unsigned int stSizeInBytes)
+ {
+     if (pvMemory)
+     {
+@@ -131,7 +145,11 @@ union Pun
+ // 0x00aa30c0: writes a 4-byte count into a buffer obtained from the memory
+ // manager, when the record is a 4-byte type and the caller's flag is clear.
+ // @fnv 0x00aa30c0
+-unsigned char* __stdcall FUN_00aa30c0(unsigned int* pCount, int* pType, int eType, unsigned char bFlag, int a4, int a5,
++#if defined(__clang__)
++unsigned char* __stdcall FUN_00aa30c0(FNV_VSLOT_THIS unsigned int* pCount, int* pType, int eType, unsigned char bFlag, int a4, int a5,
++                                      int a6) FNV_VSLOT_SYM("?FUN_00aa30c0@@YGPAEPAIPAHHEHHH@Z");
++#endif
++unsigned char* __stdcall FUN_00aa30c0(FNV_VSLOT_THIS unsigned int* pCount, int* pType, int eType, unsigned char bFlag, int a4, int a5,
+                                       int a6)
+ {
+     bool bWriteCount = false;
+@@ -436,7 +454,11 @@ void* _fnv_zlib_memset(void* pvDest, int iValue, int iCount);
+ 
+ // Allocates memory via the memory manager, applying alignment for type 0xe and zeroing the returned block.
+ // @fnv 0x00aa33a0
+-void* __stdcall FUN_00aa33a0(void* pvMem, unsigned int* puiSize, unsigned char* pucAlign, int iType, int iUnk,
++#if defined(__clang__)
++void* __stdcall FUN_00aa33a0(FNV_VSLOT_THIS void* pvMem, unsigned int* puiSize, unsigned char* pucAlign, int iType, int iUnk,
++                             int iUnkCur, int iUnkValue, int iNewUnk, int iTmpUnk) FNV_VSLOT_SYM("?FUN_00aa33a0@@YGPAXPAXPAIPAEHHHHHH@Z");
++#endif
++void* __stdcall FUN_00aa33a0(FNV_VSLOT_THIS void* pvMem, unsigned int* puiSize, unsigned char* pucAlign, int iType, int iUnk,
+                              int iUnkCur, int iUnkValue, int iNewUnk, int iTmpUnk)
+ {
+     void* pNewMem;
+@@ -498,7 +520,11 @@ struct MMHeap
+ 
+ // Allocates and zeroes a block, applying the requested alignment when iType is 0xd.
+ // @fnv 0x00aa3300
+-void* __stdcall FUN_00aa3300(unsigned int puiSize, unsigned char* pucAlign, int iType, int iUnk, int iUnkCur,
++#if defined(__clang__)
++void* __stdcall FUN_00aa3300(FNV_VSLOT_THIS unsigned int puiSize, unsigned char* pucAlign, int iType, int iUnk, int iUnkCur,
++                             int iUnkValue, int iNewUnk) FNV_VSLOT_SYM("?FUN_00aa3300@@YGPAXIPAEHHHHH@Z");
++#endif
++void* __stdcall FUN_00aa3300(FNV_VSLOT_THIS unsigned int puiSize, unsigned char* pucAlign, int iType, int iUnk, int iUnkCur,
+                              int iUnkValue, int iNewUnk)
+ {
+     MMHeap* pkHeap = (MMHeap*)&_g_memoryManager;

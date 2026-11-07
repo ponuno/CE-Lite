@@ -1,0 +1,15 @@
+diff --git a/src/fallout/misc/saveload/bgssaveloadhistory.cpp b/src/fallout/misc/saveload/bgssaveloadhistory.cpp
+index c5bf3ff..4512bdd 100644
+--- a/src/fallout/misc/saveload/bgssaveloadhistory.cpp
++++ b/src/fallout/misc/saveload/bgssaveloadhistory.cpp
+@@ -93,6 +93,10 @@ struct FUN_0084ded0 : public HArr
+ // @fnv 0x0084ded0
+ FUN_0084ded0::FUN_0084ded0()
+ {
++    // the base ctor (0x00822600) only sets the vtable; the array fields must be cleared before the reserve
++    ((unsigned int*)this)[1] = 0;
++    ((unsigned int*)this)[2] = 0;
++    ((unsigned int*)this)[3] = 0;
+     GrowCapacity(0x40);
+ }
+ 

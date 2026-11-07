@@ -1,0 +1,135 @@
+diff --git a/include/fnv_asm_helpers.h b/include/fnv_asm_helpers.h
+index 19a6272..660704e 100644
+--- a/include/fnv_asm_helpers.h
++++ b/include/fnv_asm_helpers.h
+@@ -9,6 +9,35 @@
+ // forbidden. In units compiled with inlining enabled (/Ob1, /O2) the compiler inlines them like the originals.
+ #pragma once
+ 
++#if !defined(_M_IX86)
++// CoolEngine3DS: portable versions of the x87 helpers for non-x86 targets (same results, plain C++).
++#include <math.h>
++__forceinline void fnv_SinCos(float fRadians, float& fSin, float& fCos) { fSin = sinf(fRadians); fCos = cosf(fRadians); }
++__forceinline int fnv_FloatToInt(float fValue) { return (int)__builtin_rintf(fValue); }  // current rounding mode (nearest)
++#define fnv_TransformVectors(n,src,dst,matrix) do { \
++    const float* fnv_s_ = (const float*)(src); float* fnv_d_ = (float*)(dst); const float* fnv_m_ = (const float*)(matrix); \
++    for (unsigned fnv_i_ = (unsigned)(n); fnv_i_; --fnv_i_, fnv_s_ += 3, fnv_d_ += 3) { \
++        float fnv_x_ = fnv_s_[0], fnv_y_ = fnv_s_[1], fnv_z_ = fnv_s_[2]; \
++        fnv_d_[0] = fnv_x_ * fnv_m_[0] + fnv_y_ * fnv_m_[1] + fnv_z_ * fnv_m_[2]; \
++        fnv_d_[1] = fnv_x_ * fnv_m_[3] + fnv_y_ * fnv_m_[4] + fnv_z_ * fnv_m_[5]; \
++        fnv_d_[2] = fnv_x_ * fnv_m_[6] + fnv_y_ * fnv_m_[7] + fnv_z_ * fnv_m_[8]; } } while (0)
++#define fnv_TransformPoints(n,src,dst,matrix,tx,ty,tz) do { \
++    const float* fnv_s_ = (const float*)(src); float* fnv_d_ = (float*)(dst); const float* fnv_m_ = (const float*)(matrix); \
++    for (unsigned fnv_i_ = (unsigned)(n); fnv_i_; --fnv_i_, fnv_s_ += 3, fnv_d_ += 3) { \
++        float fnv_x_ = fnv_s_[0], fnv_y_ = fnv_s_[1], fnv_z_ = fnv_s_[2]; \
++        fnv_d_[0] = fnv_x_ * fnv_m_[0] + fnv_y_ * fnv_m_[1] + fnv_z_ * fnv_m_[2] + (tx); \
++        fnv_d_[1] = fnv_x_ * fnv_m_[3] + fnv_y_ * fnv_m_[4] + fnv_z_ * fnv_m_[5] + (ty); \
++        fnv_d_[2] = fnv_x_ * fnv_m_[6] + fnv_y_ * fnv_m_[7] + fnv_z_ * fnv_m_[8] + (tz); } } while (0)
++extern "C" unsigned long long __fnv_read_ticks64(void);  // platform layer
++#define fnv_ReadTicks64(ticks) (*(unsigned long long*)&(ticks) = __fnv_read_ticks64())
++#define fnv_CpuidMaxExtended(result) ((result) = 0x80000000u)
++#define fnv_CpuidLegacyExtended(result) ((result) = 0)
++#define fnv_CpuidFeatures(result) ((result) = 0x02000000u | 0x04000000u)  // report SSE/SSE2 (emulated by SIMDe)
++#define fnv_Breakpoint() __builtin_trap()
++#define fnv_AddWeightedPoint(out,point,weight) do { float* fnv_o_ = (float*)(out); const float* fnv_p_ = (const float*)(point); \
++    fnv_o_[0] += fnv_p_[0] * (weight); fnv_o_[1] += fnv_p_[1] * (weight); fnv_o_[2] += fnv_p_[2] * (weight); } while (0)
++#else
++
+ __forceinline void fnv_SinCos(float fRadians, float& fSin, float& fCos)
+ {
+     float s, c;
+@@ -201,3 +230,5 @@ __asm fxch st(1) \
+ __asm fstp dword ptr [eax + 4] \
+ __asm fstp dword ptr [eax + 8] \
+ }
++
++#endif  // !_M_IX86
+diff --git a/include/layout_support.h b/include/layout_support.h
+index 07c3922..d5748c9 100644
+--- a/include/layout_support.h
++++ b/include/layout_support.h
+@@ -367,6 +367,22 @@ template <class T> class BSStringT
+     void SetMaxLength(unsigned int length);
+     BSStringT<T>& operator=(const T* text);
+ };
++#if defined(_MSC_VER) && !defined(__clang__)
++#define FNV_NIREF_INC(p) (p)->IncRefCount()
++#define FNV_NIREF_DEC(p) (p)->DecRefCount()
++#else
++// CoolEngine3DS: NiPointer<T> is instantiated by Clang for types the unit never completes (MSVC did not);
++// the reference count lives in NiRefObject at offset 0 of every Gamebryo object, so go through it directly.
++struct FNVNiRefObjectView
++{
++    virtual ~FNVNiRefObjectView();
++    virtual void DeleteThis();
++    volatile long m_uiRefCount;
++};
++#define FNV_NIREF_INC(p) ((void)__sync_add_and_fetch(&reinterpret_cast<FNVNiRefObjectView*>(p)->m_uiRefCount, 1))
++#define FNV_NIREF_DEC(p) ((void)(__sync_sub_and_fetch(&reinterpret_cast<FNVNiRefObjectView*>(p)->m_uiRefCount, 1) == 0 \
++                                  ? reinterpret_cast<FNVNiRefObjectView*>(p)->DeleteThis() : (void)0))
++#endif
+ template <class T> class NiPointer
+ {
+   public:
+@@ -375,18 +391,18 @@ template <class T> class NiPointer
+     {
+         m_pObject = object;
+         if (m_pObject)
+-            m_pObject->IncRefCount();
++            FNV_NIREF_INC(m_pObject);
+     }
+     NiPointer(const NiPointer<T>& other)
+     {
+         m_pObject = other.m_pObject;
+         if (m_pObject)
+-            m_pObject->IncRefCount();
++            FNV_NIREF_INC(m_pObject);
+     }
+     ~NiPointer()
+     {
+         if (m_pObject)
+-            m_pObject->DecRefCount();
++            FNV_NIREF_DEC(m_pObject);
+     }
+     operator T*() const
+     {
+@@ -401,10 +417,10 @@ template <class T> class NiPointer
+         if (m_pObject != object)
+         {
+             if (m_pObject)
+-                m_pObject->DecRefCount();
++                FNV_NIREF_DEC(m_pObject);
+             m_pObject = object;
+             if (m_pObject)
+-                m_pObject->IncRefCount();
++                FNV_NIREF_INC(m_pObject);
+         }
+         return *this;
+     }
+@@ -413,10 +429,10 @@ template <class T> class NiPointer
+         if (m_pObject != other.m_pObject)
+         {
+             if (m_pObject)
+-                m_pObject->DecRefCount();
++                FNV_NIREF_DEC(m_pObject);
+             m_pObject = other.m_pObject;
+             if (m_pObject)
+-                m_pObject->IncRefCount();
++                FNV_NIREF_INC(m_pObject);
+         }
+         return *this;
+     }
+@@ -496,11 +512,11 @@ FNV_STATIC_ASSERT(offsetof(TESFileThreadMap, m_kItemCount) == 12);
+ extern "C" __declspec(dllimport) long __stdcall InterlockedDecrement(volatile long* value);
+ extern "C" __declspec(dllimport) long __stdcall InterlockedIncrement(volatile long* value);
+ #else
+-FNV_FORCEINLINE long InterlockedDecrement(volatile long* value)
++extern "C" FNV_FORCEINLINE long InterlockedDecrement(volatile long* value)
+ {
+     return __sync_sub_and_fetch(value, 1);
+ }
+-FNV_FORCEINLINE long InterlockedIncrement(volatile long* value)
++extern "C" FNV_FORCEINLINE long InterlockedIncrement(volatile long* value)
+ {
+     return __sync_add_and_fetch(value, 1);
+ }

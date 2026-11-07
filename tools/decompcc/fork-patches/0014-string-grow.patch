@@ -1,0 +1,51 @@
+diff --git a/src/staging/blk_00ac0000_od_ob1_variant.cpp b/src/staging/blk_00ac0000_od_ob1_variant.cpp
+index fb2e8c6..c9f9a49 100644
+--- a/src/staging/blk_00ac0000_od_ob1_variant.cpp
++++ b/src/staging/blk_00ac0000_od_ob1_variant.cpp
+@@ -41069,6 +41069,35 @@ bool S5540_Stream::FUN_00ac5540(S5540_String name, bool flag)
+     return (bool)(m_40 != 0);
+     HeaderCleanupScratch();
+ }
++// MSVC9 std::string::_Grow (never decompiled as a standalone function; it was inlined/COMDAT in the exe).
++// Without it AssignSubstring wrote past the 16 byte SSO buffer.
++bool S5540_String::_Grow(unsigned int size, bool trim)
++{
++    if (_Myres < size)
++    {
++        unsigned int newres = size | 15;
++        if (newres / 3 < _Myres / 2)
++            newres = _Myres + _Myres / 2;
++        char* p = (char*)::operator new(newres + 1);  // same allocator as _Alval.deallocate (::operator delete)
++        unsigned int oldlen = _Mysize;
++        if (oldlen)
++            __builtin_memcpy(p, _Myptr(), oldlen);
++        if (16 <= _Myres)
++            _Alval.deallocate(_Bx._Ptr, _Myres + 1);
++        _Bx._Ptr = p;
++        _Myres = newres;
++        _Eos(oldlen);
++    }
++    else if (trim && size < 16)
++    {
++        FUN_0044a730(true, size < _Mysize ? size : _Mysize);
++    }
++    else if (size == 0)
++    {
++        _Eos(0);
++    }
++    return 0 < size;
++}
+ }  // namespace fnv_00ac5540
+ 
+ template <class T> inline T* ByteAllocate(unsigned int count, T*)
+@@ -44013,6 +44042,10 @@ inline void __cdecl _Fill_n(_OutIt _First, _Diff _Count, const _Ty& _Val, random
+ }
+ }
+ namespace rstdext {
++#if !defined(_MSC_VER) || defined(__clang__)
++template <class _InIt, class _FwdIt, class _Alloc>
++inline _FwdIt unchecked_uninitialized_copy(_InIt _First, _InIt _Last, _FwdIt _Dest, _Alloc& _Al);
++#endif
+ template <class _InIt, class _OutIt> inline _OutIt __cdecl unchecked_copy(_InIt _First, _InIt _Last, _OutIt _Dest)
+ {
+     return (::rstd::_Copy_opt(::rstd::_Checked_base(_First), ::rstd::_Checked_base(_Last), _Dest,

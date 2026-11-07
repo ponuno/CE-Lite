@@ -1,0 +1,18 @@
+--- /tmp/claude-0/blk_00a40000_o2.cpp.orig	2026-11-06 21:26:49.098998687 +0300
++++ src/staging/blk_00a40000_o2.cpp	2026-11-06 21:26:49.104314802 +0300
+@@ -5670,7 +5670,6 @@
+ 
+ struct ThreadedTable
+ {
+-    unsigned int __thiscall FUN_00a5b270(const char* key, unsigned int flags);
+     void __thiscall FUN_00a5b5a0(const char** key, unsigned int flags);
+ };
+ 
+@@ -5805,7 +5804,6 @@
+     unsigned int unk2078;
+     unsigned int unk207c;
+     CRITICAL_SECTION_STUB lock;
+-    unsigned int FUN_00a5b270(const char*, unsigned int);
+     char* FUN_00a5b300(const char* key, unsigned int length);
+ };
+ // Hashes key, locks the table, scans the bucket's entries for an exact match, and returns the stored string or null.

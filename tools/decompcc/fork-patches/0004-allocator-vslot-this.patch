@@ -1,0 +1,88 @@
+diff --git a/src/gamebryo2.2/corelibs/nisystem/bsniallocator.cpp b/src/gamebryo2.2/corelibs/nisystem/bsniallocator.cpp
+index 7851707..a3c9be9 100644
+--- a/src/gamebryo2.2/corelibs/nisystem/bsniallocator.cpp
++++ b/src/gamebryo2.2/corelibs/nisystem/bsniallocator.cpp
+@@ -2,6 +2,17 @@
+ // src/gamebryo2.2/corelibs/nisystem/bsniallocator.cpp - unit created 2026-10-16 from the whole-binary attribution (360 source path: d:/_fallout3/platforms/common/code/gamebryo2.2/corelibs/nisystem/bsniallocator.cpp).
+ // Functions are listed by their @fnv annotations; compile flags inferred from the PC code.
+ 
++// The functions below are virtual methods of the allocators (vtable slots): the exe passes `this` (ecx) and the decompilation left
++// it out, which is harmless for MSVC (__stdcall ignores ecx). Where `this` travels as the first argument (ARM, thiscall in r0)
++// the missing parameter shifts every other one by one: AllocateZeroedMemory read its size from *this (the vtable pointer).
++#if defined(__clang__)
++#define FNV_VSLOT_THIS void* fnv_unused_this,
++#define FNV_VSLOT_SYM(n) __asm__("\01" n)
++#else
++#define FNV_VSLOT_THIS
++#define FNV_VSLOT_SYM(n)
++#endif
++
+ struct MM
+ {
+     void _DeallocateAlias(void*);
+@@ -36,7 +47,10 @@ struct MemoryManager
+ };
+ extern MemoryManager g_memoryManager;
+ // @fnv 0x00aa23e0
+-void __stdcall FUN_00aa23e0(void* pvMemory, int aiAllocationType, unsigned int stSizeInBytes)
++#if defined(__clang__)
++void __stdcall FUN_00aa23e0(FNV_VSLOT_THIS void* pvMemory, int aiAllocationType, unsigned int stSizeInBytes) FNV_VSLOT_SYM("?FUN_00aa23e0@fnv_00aa23e0@@YAXPAXHI@Z");
++#endif
++void __stdcall FUN_00aa23e0(FNV_VSLOT_THIS void* pvMemory, int aiAllocationType, unsigned int stSizeInBytes)
+ {
+     if (aiAllocationType == 0x10)
+     {
+@@ -82,7 +96,11 @@ extern MM g_memoryManager;
+ 
+ // For eType 8, reallocates pBlock with extra *pAdjust bytes and fixes the header offset; otherwise forwards to FUN_00aa4200.
+ // @fnv 0x00aa22f0
+-char* __stdcall ResizeHeapBlock(char* pBlock, int* pSize, unsigned char* pAdjust, int eType, int a5, int a6, int a7,
++#if defined(__clang__)
++char* __stdcall ResizeHeapBlock(FNV_VSLOT_THIS char* pBlock, int* pSize, unsigned char* pAdjust, int eType, int a5, int a6, int a7,
++                                int a8, int a9) FNV_VSLOT_SYM("?ResizeHeapBlock@@YAPADPADPAHPAEHHHHHH@Z");
++#endif
++char* __stdcall ResizeHeapBlock(FNV_VSLOT_THIS char* pBlock, int* pSize, unsigned char* pAdjust, int eType, int a5, int a6, int a7,
+                                 int a8, int a9)
+ {
+     SpawnHeap_cls* heap = reinterpret_cast<SpawnHeap_cls*>(&g_memoryManager);
+@@ -117,7 +135,11 @@ extern NiAllocGlobal DAT_011f6238;
+ void FUN_00ec61c0(unsigned int p, int zero, unsigned int v);
+ 
+ // @fnv 0x00aa2370
+-unsigned int __stdcall AllocateAlignedBuffer(unsigned int* puiSize, unsigned char* pucAlignByte, int aiAlignMode,
++#if defined(__clang__)
++unsigned int __stdcall AllocateAlignedBuffer(FNV_VSLOT_THIS unsigned int* puiSize, unsigned char* pucAlignByte, int aiAlignMode,
++                                             int aiUnused, int a5, int a6, int a7) FNV_VSLOT_SYM("?AllocateAlignedBuffer@@YAIPAIPAEHHHHH@Z");
++#endif
++unsigned int __stdcall AllocateAlignedBuffer(FNV_VSLOT_THIS unsigned int* puiSize, unsigned char* pucAlignByte, int aiAlignMode,
+                                              int aiUnused, int a5, int a6, int a7)
+ {
+     unsigned int r;
+@@ -163,7 +185,12 @@ enum NiMemEventTypeAA2
+ 
+ // Allocates memory (aligned or plain) via g_kMemoryManagerAA2, zeroes stSizeInBytes bytes, and returns the pointer.
+ // @fnv 0x00aa2240
+-void* __stdcall AllocateZeroedMemory(unsigned int& stSizeInBytes, unsigned int& stAlignment,
++#if defined(__clang__)
++void* __stdcall AllocateZeroedMemory(FNV_VSLOT_THIS unsigned int& stSizeInBytes, unsigned int& stAlignment,
++                                     NiMemEventTypeAA2 eMemEventType, bool bProvideAccurateSizeOnDeallocate,
++                                     const char* pcFile, int iLine, const char* pcFunction) FNV_VSLOT_SYM("?AllocateZeroedMemory@@YAPAXAAI0W4NiMemEventTypeAA2@@_NPBDH3@Z");
++#endif
++void* __stdcall AllocateZeroedMemory(FNV_VSLOT_THIS unsigned int& stSizeInBytes, unsigned int& stAlignment,
+                                      NiMemEventTypeAA2 eMemEventType, bool bProvideAccurateSizeOnDeallocate,
+                                      const char* pcFile, int iLine, const char* pcFunction)
+ {
+@@ -196,7 +223,12 @@ class BAA2420MemoryManager
+ extern BAA2420MemoryManager g_kAA2420MemoryManager;
+ 
+ // @fnv 0x00aa2420
+-void* __stdcall FUN_00aa2420(void* pvMem, unsigned int& uiSize, unsigned char& ucAlignment, int aiAllocationType,
++#if defined(__clang__)
++void* __stdcall FUN_00aa2420(FNV_VSLOT_THIS void* pvMem, unsigned int& uiSize, unsigned char& ucAlignment, int aiAllocationType,
++                             bool bProvideSize, unsigned int uiCurrentSize, const char* pcFile, int iLine,
++                             const char* pcFunction) FNV_VSLOT_SYM("?FUN_00aa2420@@YAPAXPAXAAIAAEH_NIPBDH4@Z");
++#endif
++void* __stdcall FUN_00aa2420(FNV_VSLOT_THIS void* pvMem, unsigned int& uiSize, unsigned char& ucAlignment, int aiAllocationType,
+                              bool bProvideSize, unsigned int uiCurrentSize, const char* pcFile, int iLine,
+                              const char* pcFunction)
+ {
