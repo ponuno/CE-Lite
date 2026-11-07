@@ -163,21 +163,19 @@ static int fnv_heap_ptr(uintptr_t p) { return p >= 0x01000000 && p < 0x12000000;
 void* __fnv_F_005d43c0(void* ref)
 {
     void* list = (char*)ref + 0x44;
-    uintptr_t vt = *(uintptr_t*)list;
-    if (vt >= 0x00a00000 && vt < 0x00e00000)             /* rodata vtable: looks like a real BaseExtraList */
+    /* The compiled walkers read the head at list+4 and the next link at node+8; some links are a form-flags word
+     * (0x550000E2 / 0x900000E5) rather than a pointer. Truncate at the first value outside the mapped heap/image. */
+    uintptr_t node = *(uintptr_t*)((char*)list + 4);
+    if (node && !fnv_heap_ptr(node))
+        *(uintptr_t*)((char*)list + 4) = 0;
+    else
     {
-        uintptr_t node = *(uintptr_t*)((char*)list + 4);
-        if (node && !fnv_heap_ptr(node))
-            *(uintptr_t*)((char*)list + 4) = 0;
-        else
+        int guard = 0;
+        while (node && guard++ < 4096)
         {
-            int guard = 0;
-            while (node && guard++ < 4096)
-            {
-                uintptr_t next = *(uintptr_t*)((char*)node + 8);
-                if (next && !fnv_heap_ptr(next)) { *(uintptr_t*)((char*)node + 8) = 0; break; }
-                node = next;
-            }
+            uintptr_t next = *(uintptr_t*)((char*)node + 8);
+            if (next && !fnv_heap_ptr(next)) { *(uintptr_t*)((char*)node + 8) = 0; break; }
+            node = next;
         }
     }
     return list;
