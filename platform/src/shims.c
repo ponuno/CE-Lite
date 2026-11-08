@@ -1316,3 +1316,42 @@ void* shim_ExtraLevCreaModifierCtor(void* self)
     *(int*)((char*)self + 12) = 4;
     return self;
 }
+
+/* ---------------- lock-free case-insensitive string map wrappers ----------------
+ * modelloader.cpp 0x00449530 / 0x00449580 / 0x004495d0 lost the (key, value) arguments of the
+ * virtual call: the decompiled C++ says `InvokeWithArgs()` / `Pop()` with no arguments, so the
+ * recompiled wrapper leaves r1-r3 to 0x00449f80, which clobbers them (it sets r1 = self, r2 = 0).
+ * On the emulator (-O1) the stale registers happen to be pointer-like, so lookups miss and the
+ * modelloader cache is just useless; on the 3DS (-O2) r1 is NULL and 0x00449750 GetBucketIndex
+ * dereferences it: data abort far=0 inside TESNPC::ResetFormData -> BSFaceGenManager while loading
+ * FalloutNV.esm (crash_dump_00000030, PC 0x0043833c). Pass the arguments through explicitly. */
+extern void  __fnv_F_0040fbf0(void* lock, int name);     /* BSSpinLock::Lock */
+extern void  __fnv_F_0040fba0(void* lock);                /* BSSpinLock::Unlock */
+extern void* __fnv_F_00449f80(void* self);                /* map -> lock-free interface */
+extern int   __fnv_F_006ec830(void* iface, const char* key, void* out);              /* lookup */
+extern int   __fnv_F_0044a130(void* iface, const char* key, void* value, int flag);  /* set */
+extern int   __fnv_F_00665f20(void* iface, const char* key);                          /* remove */
+int __fnv_F_00449530(void* self, const char* key, void* out)
+{
+    __fnv_F_0040fbf0((char*)self + 0x20, 0);
+    void* iface = __fnv_F_00449f80(self);
+    int r = __fnv_F_006ec830(iface, key, out);
+    __fnv_F_0040fba0((char*)self + 0x20);
+    return r;
+}
+int __fnv_F_00449580(void* self, const char* key, void* value, int flag)
+{
+    __fnv_F_0040fbf0((char*)self + 0x20, 0);
+    void* iface = __fnv_F_00449f80(self);
+    int r = __fnv_F_0044a130(iface, key, value, flag);
+    __fnv_F_0040fba0((char*)self + 0x20);
+    return r;
+}
+int __fnv_F_004495d0(void* self, const char* key)
+{
+    __fnv_F_0040fbf0((char*)self + 0x20, 0);
+    void* iface = __fnv_F_00449f80(self);
+    int r = __fnv_F_00665f20(iface, key);
+    __fnv_F_0040fba0((char*)self + 0x20);
+    return r;
+}

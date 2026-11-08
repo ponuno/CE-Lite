@@ -121,6 +121,14 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   `operator new` до `plat_run_boot` (data abort PC=`__fnv_F_00aa1070`, LR=`__fnv_F_00405630`).
   Makefile теперь переименовывает `.init_array` во **всех** `obj/*.o`; в новом ELF `.init_array`
   содержит только 3 платформенных конструктора, игра — в `fnv_unit_init`.
+- **Второй краш на железе (08.11, 17:xx):** stage 3 дошёл до настоящего ESM (`Data/` найден,
+  master file `0x817a7e0`, 245 650 747 байт), но упал в `TESNPC::ResetFormData` → `BSFaceGenManager`
+  → lock-free string map. Дамп `crash_dump_00000030`: data abort, `FAR=0`, `PC=0x0043833c`
+  (`GetBucketIndex`, чтение `*key`, `key=NULL`). Причина — потерянные аргументы в декомпиляции
+  обёрток `modelloader.cpp` `0x00449530`/`0x00449580`/`0x004495d0`: перекомпилированный код
+  полагался на `r1`/`r2` после `0x00449f80`, а он их затирает; на 3DS (`-O2`) в `r1` оказался 0.
+  Шимы с явной передачей `key`/`value` добавлены в `shims.c`. Проверено на эмуляторе с корнем,
+  где есть только `FalloutNV.esm` (без BSA, как на SD): `LoadDataFiles returned 1`, heap 36 270 KiB.
 - Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
   при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
   вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
@@ -169,13 +177,14 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 
 ## 5. Следующие шаги
 
-1. **Стадия 3 закрыта.** Зафиксировать успех в git и перейти к следующему этапу:
-   - прогнать ту же сборку на **New 3DS** (последний прогон на железе был до fix11); проверить,
-     что эмуляторные range-проверки (`0x01000000..0x12000000`, vtable `0x00A00000..0x00E78000`)
-     соответствуют раскладке 3DS или вынести их под `#ifdef FNV_EMU`;
+1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий
+   прогон на железе должен пройти `LoadDataFiles` (проверено на эмуляторе с ESM-only корнем):
+   - после успеха — ассеты: BSA/текстуры/модели (`Fallout - Meshes.bsa` 1 ГБ, `Fallout - Misc.bsa`
+     1.9 МБ и т.д.), затем рендер на citro3d;
    - вернуться к настоящей idle-группировке: `ClearIdleData` (`0x00600170`) и `SetWeaponFiles`
      (`0x005FF950`) сейчас no-op, потому что ModelLoader отдаёт несовместимые списки;
-   - потоковая загрузка ESM (память 3DS: ~72 МБ свободно против ~240 МБ ESM);
+   - потоковая загрузка ESM **не нужна** на этом этапе: живая память после `LoadDataFiles` 36 МиБ,
+     newlib-куча на 3DS 72 МиБ (см. §2);
 2. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
    `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
    (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.
