@@ -133,6 +133,9 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
   `Stage 3 finished.` Прогон занял ~187 с. Последующие `MISSING` — только
   деструкторы при завершении (`_InitObj`, `AF3980`, `_obj_00af35e0` и т.п.),
   на stage 3 они не влияют.
+- **Контрольный native `fnvemu`** с теми же обёртками (`tools/fnvemu/build.sh`
+  теперь передаёт четыре `--wrap`) прошёл stage 3: `LoadDataFiles returned 1`,
+  `result: exited normally`, **359.92 с** (без обёрток было ~588 с).
 - Цепочка 3DS-специфичных падений и исправлений (все проверены в Azahar):
   - `__RTDynamicCast` теперь проверяет vtable и её первый слот (иначе был
     прыжок в `defaultConsole`, `PC=0x00CBCB68`).
