@@ -97,7 +97,12 @@ C (`inline`/`__forceinline`), D (`unmatched_name`), E (слот vtable-заго�
   `SetWeaponFiles` (`0x005FF950`) — защита от несовместимого ModelLoader;
 - `crt.c`: низкие указатели в `strcpy_s`/`strcat_s`/`strncpy_s` дают `EINVAL`;
   `strlen`/`strcmp`/`strrchr`/`strchr`/`strstr`/`strncmp` переживают null;
-- `tools/emu/find_literal_vtables.py` — поиск класса ошибок №4 (адрес в 3-символьном литерале).
+- `tools/emu/find_literal_vtables.py` — поиск класса ошибок №4 (адрес в 3-символьном литерале);
+- `shims.c`: `0x004812F0` = `strstr` (MISSING #29);
+- `shims.c`: `_Deallocate` для `fnv_0041fd80`/`fnv_00411c50` → `operator delete` (MISSING #21/#28);
+- `shims.c`: пустой dtor `S_0041fe10_Item` (MISSING #20);
+- `shims.c`: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`) при `g_thePlayer == NULL`
+  (последняя строка `LoadDataFiles`, иначе `this+0x878` → SIGSEGV).
 
 `platform/src/shims.c`:
 - `__fnv_F_00469860` — `TESDataHandler::FormIDExists`

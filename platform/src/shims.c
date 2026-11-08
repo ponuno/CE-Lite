@@ -324,6 +324,40 @@ void* __fnv_F_00600170(void* self, const char* directory, void* files, int force
     return 0;
 }
 
+/* 0x004812f0: substring search used by ModelLoader/idle path classification and by script functions
+ * (FUN_004812f0(name, "\\armor\\") etc.). It was an undefined trap (MISSING #29) and returned the first
+ * argument, which callers treated as a match. It is plain strstr. */
+char* __fnv_F_004812f0(const char* s, const char* t)
+{
+    return s && t ? strstr(s, t) : 0;
+}
+
+/* _Deallocate in two decompiled units (0x00411C50 and 0x0041FD80 scopes): the units only declare it, so
+ * stitch emitted MISSING traps (#21/#28) that returned the pointer without freeing it. It is the game's
+ * operator delete (0x00401030); the 0x0041FD80 form returns void* in the mangled name, so return the
+ * pointer after freeing as the trap did. */
+extern void __fnv_F_00401030(void* p);                    /* operator delete */
+void* shim_Deallocate_41fd80(void* p) __asm__("\"?_Deallocate~fnv_0041fd80~~YAPAXPAX~Z\"");
+void* shim_Deallocate_41fd80(void* p)
+{
+    if (p) __fnv_F_00401030(p);
+    return p;
+}
+void shim_Deallocate_411c50(void* p) __asm__("\"?_Deallocate~fnv_00411c50~~YAXPAX~Z\"");
+void shim_Deallocate_411c50(void* p)
+{
+    if (p) __fnv_F_00401030(p);
+}
+
+/* ??1S_0041fe10_Item: a virtual-base item whose destructor body is not in the decompilation (MISSING #20).
+ * It is called 73k times while references load; an empty strong destructor is enough for the base object
+ * (the derived storage is released by S_0041fe10_Owner::ReleaseStorage_0041fe10). */
+void shim_S_0041fe10_Item_dtor(void* self) __asm__("\"??1S_0041fe10_Item~~QAA~XZ\"");
+void shim_S_0041fe10_Item_dtor(void* self)
+{
+    (void)self;
+}
+
 /* 0x00464e10 PlayerCharacter::GetCharacterProgressionInfo(): `return this + 0x878`. The tail of
  * TESDataHandler::LoadDataFiles does `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_
  * InitializeData()`; the emulator never creates the player (g_thePlayer is null), so the member call
