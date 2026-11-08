@@ -95,8 +95,14 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
 - Azahar установлен: `C:\Program Files\Azahar\azahar.exe` (2126.1.2, MXE). В
   `%APPDATA%\Azahar\config\qt-config.ini` уже `is_new_3ds=true` и `use_cpu_jit=true`.
 - SD эмулятора: `%APPDATA%\Azahar\sdmc\`. Для прогона создана папка
-  `3ds\fnv\`, в ней `Data` — junction на `H:\3ds\fnv\Data` (ESM не копируется),
-  `Fallout.ini`, `auto.txt` и `Data\FalloutNV.esm`.
+  `3ds\fnv\`, в ней `Fallout.ini`, `auto.txt` и **локальная** копия
+  `Data\FalloutNV.esm` (245 650 747 байт, SHA256
+  `50991D36804B7D1E70DF1AFD7471B72F0E29D1B456EE2516A9717C002564E7C1`,
+  совпадает с PC). Junction на `H:\3ds\fnv\Data` больше не используется:
+  первый прогон Azahar через нестабильную SD-связь дошёл до `LoadForm 23800`
+  за ~40 с, затем получил ошибку чтения, вызвал `FormatMessageA` и упал в
+  `TESFile::NextChunk` на пустом слоте виртуального метода (`PC=0`,
+  `LR=0x004E74AC`). Локальная копия убирает этот фактор.
 - `auto.txt` — opt-in: `main.cpp` пропускает ожидание A/B и сразу запускает stage 3.
   На аппаратном SD этого файла нет, поэтому поведение железной сборки не меняется.
 - Запуск: `azahar.exe %APPDATA%\Azahar\sdmc\3ds\fnvload.3dsx`.
@@ -106,6 +112,10 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
   проверку на железе: тайминги, неинициализированная память и поведение SD
   могут отличаться. Он полезен как промежуточный слой между `fnvemu` и 3DS:
   `fnvemu` быстрее для логики, Azahar проверяет libctru/newlib/3DS-память.
+- Замер первого прогона: `LoadForm 23800` за ~40 с (12 MiB) против 66 552 форм
+  за ~33 минуты на железе; для воспроизведения 3DS-специфичных падений это
+  на порядки быстрее. Azahar пишет огромный лог при исключении (первый раз
+  получилось ~100 МБ) — перед прогоном его лучше удалять/ограничивать.
 - На SD записана сборка `2026-11-08T20:37:02Z-d7a6c15ffb95` (UTC; локально 23:37),
   `H:\3ds\fnvload.3dsx`, 12 653 488 байт; SHA256:
   `620053D8DB45D45D9CA6714872AC493DBC86BF109D48C3B4C529581AB6D9413D`.
