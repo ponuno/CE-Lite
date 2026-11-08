@@ -15,6 +15,9 @@ UNITS     ?= units.json
 CFLAGS    := $(ARCH) -std=gnu11 -O2 -ffunction-sections -fdata-sections -Wall -Wno-unused-parameter -D__3DS__ -I$(CTRU)/include
 PLAT      := core sync thread timemem file misc msvcrt crt init shims os_3ds
 PLATOBJ   := $(PLAT:%=build/%.o)
+# imports.o is linked as an OBJECT, not from the archive: fnv_data.o defines every __fnv_imp_* as a weak trap,
+# which would keep an archive member from being loaded (and the weak trap would win).
+IMPOBJ    := build/imports.o
 
 all: fnvload.3dsx
 
@@ -43,6 +46,10 @@ fnv_data.o: data_defs.local.tsv data_refs.local.tsv data_alias.ld inputs/vt_over
 	$(PYTHON) tools/dataextract.py --exe "$(EXE)" --scan-initterm
 
 build/%.o: platform/src/%.c platform/src/plat.h platform/src/os.h
+	@mkdir -p build
+	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
+
+$(IMPOBJ): platform/src/imports.c
 	@mkdir -p build
 	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
 
@@ -83,14 +90,14 @@ tls_own.o: inputs/tls_own.txt tools/gen_tls_stubs.py
 LIBS = $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libc.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libm.a) \
        $(shell $(PREFIX)gcc $(ARCH) -print-libgcc-file-name) $(CTRU)/lib/libctru.a \
        $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libsysbase.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=3dsx_crt0.o)
-named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o libfnvplat.a main.o tools/gen_named_traps.py
+named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o tools/gen_named_traps.py
 	$(PYTHON) tools/gen_named_traps.py --nm $(PREFIX)nm --tls inputs/tls_own.txt --provided inputs/aliases.ld fnv_data.ld data_alias.ld --out named_traps.s \
-	    @objs.txt fnv_data.o tls_own.o libfnvplat.a main.o $(LIBS)
+	    @objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(LIBS)
 	$(PREFIX)as -march=armv6k named_traps.s -o $@
 
-fnvload.elf: main.o objs.txt fnv_data.o tls_own.o named_traps.o libfnvplat.a
+fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a
 	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,-Map,fnvload.map \
-	    main.o build/shims.o @objs.txt fnv_data.o tls_own.o named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld \
+	    main.o build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld \
 	    -L$(CTRU)/lib -lctru -lm -o $@
 
 fnvload.3dsx: fnvload.elf
