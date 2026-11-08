@@ -508,7 +508,15 @@ extern volatile unsigned long long fnv_io_read;
 unsigned __fnv_F_00aa1750(void* self, void* buf, unsigned n)
 {
     FILE* f = *(FILE**)((char*)self + 0x24);
+#ifdef __3DS__
+    static int s_big;
+    int trace = n >= 0x100000 && s_big < 40;
+    if (trace) { ++s_big; plat_log("NiFile read begin: self=%p n=%u\n", self, n); }
+#endif
     unsigned got = f ? (unsigned)fread(buf, 1, n, f) : 0;
+#ifdef __3DS__
+    if (trace) plat_log("NiFile read end: got=%u\n", got);
+#endif
 #ifdef FNV_EMU
     if (got)
     {

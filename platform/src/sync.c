@@ -90,8 +90,11 @@ int32_t InterlockedCompareExchange(volatile int32_t* p, int32_t xchg, int32_t cm
     __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return cmp;  /* the old value */
 }
-void _ReadBarrier(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); }
-void _ReadWriteBarrier(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+/* x86 needs only a compiler barrier; the 3DS (ARMv6K) is weakly ordered, so the lock-free code
+ * that calls these (shaders, object refs, render queues) needs a real DMB or it can spin on stale data. */
+void _ReadBarrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+void _ReadWriteBarrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+void _WriteBarrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 /* ---------------- waitable objects ----------------
  * One global lock and condition variable: a signal broadcasts, every waiter re-checks its objects.
@@ -179,6 +182,13 @@ BOOL ReleaseSemaphore(HANDLE h, int32_t n, int32_t* prev)
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE* hs, BOOL all, DWORD ms)
 {
     if (!n || n > 64) { plat_set_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+#ifdef __3DS__
+    /* A hang after the last game log line is either an I/O read or one of these waits; trace the
+     * first few so the last log line tells which. */
+    static int s_waits;
+    int trace = ms == INFINITE && s_waits < 24;
+    if (trace) { ++s_waits; plat_log("wait begin: n=%u hs=%p,%p all=%u\n", (unsigned)n, (void*)hs[0], n > 1 ? (void*)hs[1] : 0, (unsigned)all); }
+#endif
     plat_obj* o[64];
     for (DWORD i = 0; i < n; ++i)
         if (!(o[i] = plat_obj_get(hs[i], 0))) return WAIT_FAILED;
@@ -220,6 +230,9 @@ DWORD WaitForMultipleObjects(DWORD n, const HANDLE* hs, BOOL all, DWORD ms)
         os_cond_wait(&g_wait_cond, &g_wait_lock, left);
     }
     os_lock_release(&g_wait_lock);
+#ifdef __3DS__
+    if (trace) plat_log("wait end: r=%u\n", (unsigned)r);
+#endif
     return r;
 }
 

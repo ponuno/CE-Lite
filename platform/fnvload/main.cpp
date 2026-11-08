@@ -19,6 +19,8 @@ unsigned long long os_mem_used(void);
 unsigned long long os_mem_peak(void);
 unsigned long long os_mem_heap_left(void);
 const char* os_game_root(void);
+int os_thread_start(void (*fn)(void*), void* arg, unsigned stack, int priority_delta, int core);
+void os_sleep_ns(long long ns);
 void fnv_hkshim_init(void);
 // game functions / data used by stage 3 (linked from the stitched objects and fnv_data.o)
 void* __fnv_F_0044fb20(void* self, const char* dataDir, void* cb, void* owner, void* extra, void* user);  // the TES constructor
@@ -86,6 +88,20 @@ static int wait_start(const char* msg)
     return 0;
 }
 
+/* A low-priority heartbeat: if the console stops while LoadDataFiles runs, the next watchdog line
+ * separates "the whole process/scheduler is stuck" from "the main thread is blocked in one place". */
+static volatile int g_watchdog_stop;
+static void watchdog(void*)
+{
+    unsigned n = 0;
+    while (!g_watchdog_stop)
+    {
+        os_sleep_ns(5000000000LL);
+        if (g_watchdog_stop) break;
+        plat_log("watchdog: alive %u\n", ++n);
+    }
+}
+
 static void stage3()
 {
     SAY("-- stage 3: TES constructor + TESDataHandler::LoadDataFiles\n");
@@ -109,7 +125,10 @@ static void stage3()
           SAY("skipping LoadDataFiles: without a master file it runs on an empty file list\n");
           return;
       } }
+    g_watchdog_stop = 0;
+    os_thread_start(watchdog, 0, 64 * 1024, 6, -2);   // lower priority than the main thread
     int r = __fnv_F_00463070(__fnv_D_011c3f2c, 0);
+    g_watchdog_stop = 1;
     SAY("LoadDataFiles returned %d\n", r);
     say_mem("after LoadDataFiles");
 }

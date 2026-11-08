@@ -131,6 +131,15 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   полагался на `r1`/`r2` после `0x00449f80`, а он их затирает; на 3DS (`-O2`) в `r1` оказался 0.
   Шимы с явной передачей `key`/`value` добавлены в `shims.c`. Проверено на эмуляторе с корнем,
   где есть только `FalloutNV.esm` (без BSA, как на SD): `LoadDataFiles returned 1`, heap 36 270 KiB.
+- **Зависание после `MISSING #18`** (08.11, 18:xx): лог обрывается на `?Size~AIList_CreatureInit`
+  / `??1ItemChangeListNode`, дампа нет; консоль не реагирует. На эмуляторе сразу после этих
+  вызовов идёт чтение ESM, поэтому добавлена диагностика для следующего прогона:
+  - `watchdog: alive N` каждые 5 с (отличить «завис весь процесс» от «главный поток ждёт»);
+  - `NiFile read begin/end` для чтений ≥1 МиБ (застряли в `fread`/SD или нет);
+  - `wait begin/end` для `WaitForMultipleObjects(INFINITE)` (дедлок IO-потока);
+  - `_ReadBarrier`/`_ReadWriteBarrier` теперь настоящий `DMB` (`__atomic_thread_fence`), а не
+    только compiler barrier: lock-free map на ARMv6K иначе может крутиться на устаревших данных;
+  - на New 3DS вызывается `osSetSpeedupEnable(true)` (804 МГц + L2).
 - Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
   при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
   вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
