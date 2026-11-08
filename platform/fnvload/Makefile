@@ -18,6 +18,8 @@ PLATOBJ   := $(PLAT:%=build/%.o)
 # imports.o is linked as an OBJECT, not from the archive: fnv_data.o defines every __fnv_imp_* as a weak trap,
 # which would keep an archive member from being loaded (and the weak trap would win).
 IMPOBJ    := build/imports.o
+BUILDID   := build/build_id.o
+.DELETE_ON_ERROR:
 
 all: fnvload.3dsx
 
@@ -60,6 +62,13 @@ libfnvplat.a: $(PLATOBJ)
 main.o: main.cpp
 	$(PREFIX)g++ $(ARCH) -O2 -fno-rtti -fno-exceptions -D__3DS__ -I$(CTRU)/include -c $< -o $@
 
+$(BUILDID): FORCE tools/gen_build_id.py
+	@mkdir -p build
+	$(PYTHON) tools/gen_build_id.py --out build/build_id.c
+	$(PREFIX)gcc $(CFLAGS) -c build/build_id.c -o $@
+
+FORCE:
+
 # the units' own global constructors run from main, after the exe's start-up code (see platform/src/init.c).
 # Rename in every object, like build.sh does: stitch replaces obj/*.o, so a one-shot list goes stale and a new
 # object's .init_array would run before plat_run_boot (allocator not ready -> operator new data abort on 3DS).
@@ -90,19 +99,20 @@ tls_own.o: inputs/tls_own.txt tools/gen_tls_stubs.py
 LIBS = $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libc.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libm.a) \
        $(shell $(PREFIX)gcc $(ARCH) -print-libgcc-file-name) $(CTRU)/lib/libctru.a \
        $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libsysbase.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=3dsx_crt0.o)
-named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o tools/gen_named_traps.py
-	$(PYTHON) tools/gen_named_traps.py --nm $(PREFIX)nm --tls inputs/tls_own.txt --provided inputs/aliases.ld fnv_data.ld data_alias.ld --out named_traps.s \
-	    @objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(LIBS)
+named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) tools/gen_named_traps.py runtime.ld
+	$(PYTHON) tools/gen_named_traps.py --nm $(PREFIX)nm --tls inputs/tls_own.txt --provided inputs/aliases.ld fnv_data.ld data_alias.ld runtime.ld --out named_traps.s \
+	    @objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(LIBS)
 	$(PREFIX)as -march=armv6k named_traps.s -o $@
 
-fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a
+fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a $(BUILDID) tools/verify_boot.py runtime.ld
 	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,--wrap=free -Wl,--wrap=realloc -Wl,-Map,fnvload.map \
-	    main.o build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld \
+	    main.o $(BUILDID) build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld runtime.ld \
 	    -L$(CTRU)/lib -lctru -lm -o $@
+	$(PYTHON) tools/verify_boot.py --nm $(PREFIX)nm --elf $@ --traps named_traps.o
 
 fnvload.3dsx: fnvload.elf
 	$(DEVKITPRO)/tools/bin/3dsxtool $< $@
 
 clean:
 	rm -rf .fixobjs.done data_defs.local.tsv data_refs.local.tsv defined.txt undef_d.txt have.txt .initobjs.done build libfnvplat.a main.o objs.txt tls_own.s tls_own.o named_traps.s named_traps.o fnvload.elf fnvload.3dsx fnvload.map
-.PHONY: all data clean
+.PHONY: all data clean FORCE

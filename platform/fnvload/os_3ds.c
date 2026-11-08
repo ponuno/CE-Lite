@@ -188,7 +188,7 @@ uint64_t os_unix_ms(void) { return osGetTime() - 2208988800000ull; }
 static const char* s_root = "sdmc:/3ds/fnv/";
 static char s_root_line[512];
 static int s_root_picked;
-static int s_root_probe_allowed;   /* only after main: sdmc: is not registered during constructors */
+static int s_root_probe_allowed;   /* probe once main has explicitly enabled file/console logging */
 
 static int dir_present(const char* p)
 {
@@ -222,17 +222,16 @@ static void pick_root(void)
 
 const char* os_game_root(void)
 {
-    /* Before main (constructors) any stat/fopen on sdmc: crashes inside newlib's FindDevice: the
-     * device is registered by libctru later. Report the default then and probe in os_log_open. */
+    /* Keep constructor logging independent of path probing; resolve the root in os_log_open. */
     if (!s_root_picked && s_root_probe_allowed) pick_root();
     return s_root;
 }
 void os_set_game_root(const char* root) { s_root = root; s_root_picked = 1; }
 
-/* The log file lives on sdmc:, and any stdio call on a device that libctru has not registered yet
- * crashes inside newlib's FindDevice (it indexes devoptab_list with -1). Constructors (including
- * plat_init and a missing-function trap called from one) run before main, so the file is opened
- * only from os_log_open() in main; until then lines are buffered in memory and flushed there. */
+/* Buffer constructor output until main has initialised the console and explicitly opened the log.
+ * Dump 32 reached mkdir without sdmc: because initSystem was replaced by a generated trap, NOT
+ * because normal libctru initialisation registers devices after constructors. Buffering alone
+ * cannot repair a missing runtime; the build's boot audit checks that separately. */
 static FILE* s_log;
 static int s_log_tried;
 static int s_console_ready;        /* consoleInit has run: stdout is a real device */
@@ -246,11 +245,11 @@ void os_log_open(void)
     s_console_ready = 1;
     if (s_log_n) { fwrite(s_log_buf, 1, s_log_n, stdout); fflush(stdout); }   /* lines from before main */
     s_root_probe_allowed = 1;          /* from here on the file system may be touched */
-    if (!s_root_picked) pick_root();
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/fnv", 0777);
     s_log = fopen("sdmc:/3ds/fnv/fnvplat.log", "w");
     if (s_log && s_log_n) { fwrite(s_log_buf, 1, s_log_n, s_log); fflush(s_log); s_log_n = 0; }
+    if (!s_root_picked) pick_root();
 }
 
 void os_log_write(const char* text, size_t len)

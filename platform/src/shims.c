@@ -641,6 +641,18 @@ int __fnv_F_0094df60(void* self)
     return self && *(int*)((char*)self + 0x654) > 0;
 }
 
+/* 0x0089f4e0 PlayerCharacter::GetGrabObject: `return *(TESObjectREFR**)(this + 0x638)`. TESObjectREFR's deleting
+ * destructor asks for it unconditionally (`if (g_thePlayer->GetGrabObject() == this)`) and g_thePlayer (exe
+ * 0x011dea3c) is still null during LoadDataFiles: the game creates the player after the data pass. Dump 35 faulted
+ * at `ldr r0,[r0,#0x638]` (FAR 0x638) while destroying a reference, so return null for a null/invalid player; the
+ * following ClearGrabObject call is then skipped. */
+void* __fnv_F_0089f4e0(void* self)
+{
+    uintptr_t v = (uintptr_t)self;
+    if (v < 0x01000000 || v >= 0x40000000) return 0;
+    return *(void**)((char*)self + 0x638);
+}
+
 /* 0x00458400 is a folded `return *(void**)(this + 0xd0)` getter (TESWorldSpace::FindEncounterZone and
  * several other GetFieldD0 aliases). The REFR loader reached it with a parent-worldspace pointer that is
  * still garbage (0xe5970000), so keep the getter but reject a base that cannot be a game-heap object. This is a
@@ -964,6 +976,7 @@ void* __fnv_F_00884350(void* self)
                      bv >= 0x01000000 && bv < 0x12000000 ? *(void**)base : 0,
                      bv >= 0x01000000 && bv < 0x12000000 ? __fnv_F_00401170(base) : -1,
                      bv >= 0x01000000 && bv < 0x12000000 ? *(void**)((char*)base + 0x130) : 0, cls);
+        plat_log("\n");
         return 0;
     }
     return cls;

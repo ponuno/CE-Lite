@@ -145,10 +145,9 @@ int __fnv_F_00eca4a6(const char* s, const char* f, ...)
 }
 
 /* ---------------- memory ---------------- */
-/* The exe's own allocator (VirtualAlloc pools) hands out zeroed pages, and several decompiled
- * constructors rely on that: e.g. TESObjectCELL's RecursiveSpinLock is never initialised, so with
- * newlib/glibc malloc (recycled memory) the lock held 0x20/0x10000010 and ConstructObject spun
- * forever in BSSpinLock::Lock. Zero every block the game allocates, and zero the grown tail. */
+/* Compatibility workaround: zero game allocations and grown tails. This let the emulator finish
+ * LoadDataFiles, but does not prove an allocator mismatch caused the observed spinlock waits.
+ * Keep allocation behaviour unchanged while repairing the independently confirmed boot regression. */
 size_t _msize(void* p);
 static void* game_alloc(size_t n) { return calloc(1, n ? n : 1); }
 static void* game_realloc(void* p, size_t n)
@@ -371,12 +370,8 @@ double _fabs(double x) { return fabs(x); }
 float  _logf(float x) { return logf(x); }
 
 /* ---------------- stdio: game paths ---------------- */
-/* The game reads the ESM in small chunks and newlib's default buffer is tiny (BUFSIZ), so every chunk
- * became several SD transactions; the 3DS FS layer is the bottleneck (a few hundred KB/s for small
- * reads). Give big read-only files a large buffer; newlib discards it on fseek, so seeking stays
- * correct. Small files keep a modest buffer so a run does not waste memory on them. */
-#define GAME_FILE_BUFFER_BIG  (128 * 1024)
-#define GAME_FILE_BUFFER_SMALL (8 * 1024)
+/* Use libc-owned stdio buffers. The previous malloc + setvbuf path leaked the caller-owned buffer
+ * at fclose; its performance benefit on hardware was never measured. */
 static FILE* game_fopen(const char* name, const char* mode)
 {
     char path[512], m[8];
@@ -387,13 +382,6 @@ static FILE* game_fopen(const char* name, const char* mode)
     if (!plat_map_path(name, path, sizeof path)) return NULL;
     FILE* f = fopen(path, m);
     if (!f && (m[0] == 'w' || m[0] == 'a')) plat_log("fopen(%s, %s) failed: %d\n", path, mode, errno);
-    if (f && m[0] == 'r' && !strchr(m, '+'))
-    {
-        struct stat st;
-        size_t want = (stat(path, &st) == 0 && st.st_size >= (1024 * 1024)) ? GAME_FILE_BUFFER_BIG : GAME_FILE_BUFFER_SMALL;
-        void* buf = malloc(want);
-        if (buf && setvbuf(f, (char*)buf, _IOFBF, want) != 0) free(buf);
-    }
     return f;
 }
 FILE* __fnv_F_00ec9a47(const char* name, const char* mode) { return game_fopen(name, mode); }
@@ -530,8 +518,8 @@ long long _time64(long long* t) { long long v = (long long)time(NULL); if (t) *t
 #ifdef FNV_EMU
 extern volatile unsigned long long fnv_io_read;
 #endif
-/* Counters the watchdog prints: growing read counters mean the loader is I/O-bound (slow SD), frozen
- * ones mean it is stuck in code. */
+/* Completed libc reads, not physical SD transactions. These counters show progress, not whether
+ * the loader is I/O-bound; the watchdog samples them approximately across threads. */
 volatile unsigned fnv_read_calls;
 volatile unsigned long long fnv_read_bytes;
 volatile unsigned fnv_read_small, fnv_read_mid, fnv_read_big;

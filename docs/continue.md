@@ -49,6 +49,55 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
 
 Проверено 2026-11-08: сборка с этими шимами проходит (`fnvload.3dsx`, devkitARM/libctru).
 
+#### Исправление немедленного падения (после 21:48)
+
+- **Подтверждённая причина:** `gen_named_traps.py` передавал `/opt/devkitpro/libctru/lib/libctru.a`
+  внутри response-файла нативному Windows `nm`. MSYS не преобразует пути внутри файла; `nm`
+  возвращал ошибку и частичный stdout. Генератор игнорировал код возврата и превращал
+  `initSystem`, `consoleInit`, `gfxInitDefault`, `__system_argc/argv` в ловушки.
+  В сохранённом ELF `initSystem` — `ldr ip; b plat_missing_tramp`, а не старт libctru.
+- Дампы 32–34 падают в `mkdir` с `FindDevice == -1`, `FAR=0x34`. Отсутствие устройства
+  объясняется пропущенным `initSystem`, **не нормальным порядком конструкторов**.
+  Перенос логирования сам по себе не исправлял запуск; прежние объяснения были ошибочными.
+- Теперь пути нормализуются через `cygpath` для Windows/MSYS Python; ошибка `nm` останавливает
+  сборку. Символы границ секций и `__real_*` не превращаются в ловушки. `runtime.ld` задаёт
+  отсутствующий в `3dsx.ld` `__data_start = ADDR(.data)` для RTTI-проверки указателей.
+- `tools/verify_boot.py` вызывается после линковки: запрещает runtime-ловушки и проверяет
+  данные startup/Hunger. Проверка отвергает сохранённый сломанный ELF, принимает исправленный.
+  10 unit-тестов: `python -B -m unittest discover -s tools -p 'test_*.py'` из папки fnvload.
+- Каждый relink создаёт уникальный `fnvload build <UTC timestamp>-<ID>`, независимо от возраста
+  `main.o`. Перед заменой бинарника сохранять парные ELF/map/3dsx вне репозитория.
+- Убраны malloc-owned буферы `setvbuf`: они не освобождались при `fclose`; ускорение на железе
+  не было измерено. Оставлены штатные буферы libc. Зануление игровых аллокаций пока сохранено
+  как workaround, а не доказанное исправление spinlock; stage 3 и его порядок не менялись.
+- Исправленный ELF собран и статически проверен. **Аппаратный запуск ещё не подтверждён.**
+- Сборка `2026-11-08T19:04:18Z-32a908aa49ac` **запустилась на железе** и дошла до stage 3:
+  `LoadForm 66552`, 27 MiB прочитано, лог создан, падения до `main` больше нет.
+  Парные ELF/map/3dsx/дампы 32–34 сохранены в
+  `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-08T190418Z-32a908aa49ac\` и
+  `fnv-before-startup-fix\`.
+- **Дамп 35 (следующий баг):** `PC=0x00173484` (`__fnv_F_0089f4e0`,
+  `PlayerCharacter::GetGrabObject`: `ldr r0,[r0,#0x638]`), `r0=0`, `FAR=0x638`,
+  `LR=0x0051dd90` — внутри `TESObjectREFR` deleting-destructor (`0x0055a430`).
+  Причина: `g_thePlayer` (exe `0x011dea3c`) ещё null, потому что игрок создаётся
+  **после** `LoadDataFiles`; деструктор вызывает геттер без проверки.
+  Исправление: `__fnv_F_0089f4e0` в `shims.c` возвращает null для null/невалидного
+  `this`; следующий за ним `ClearGrabObject` тогда не вызывается.
+  Заодно добавлен `\n` в диагностическую строку `class: ... dropped`.
+- **Не подтверждено:** перед дампом 35 `LoadForm` стоял на 66552 ~33 минуты
+  (watchdog alive 399), при этом счётчик libc-чтений медленно рос (~1–5 KiB/s,
+  почти все чтения <4K). Это может быть медленная очистка/скрипты или ожидание
+  блокировки; причина не доказана. Счётчик чтений не равен физическим SD-операциям.
+- На SD записана сборка `2026-11-08T19:53:25Z-ce8db20184f3` (UTC; локально 22:53),
+  `H:\3ds\fnvload.3dsx`, 12 653 292 байт; SHA256:
+  `08529C00F405875F3B7312D0890153BC6466BE2E15ECCC662FD2403218C9A6B9`.
+  Парные ELF/map/traps — в
+  `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-08T195325Z-ce8db20184f3\`.
+  `tools/verify_boot.py` теперь также требует, чтобы `__fnv_F_0089f4e0` был
+  **сильным** определением (T): иначе shim не перекрыл weak-тело юнита.
+  Эмуляторный прогон предыдущей сборки (`32a908aa49ac`) завершился
+  `LoadDataFiles returned 1`; прогон с новым shim ещё идёт.
+
 ```bash
 # из devkitPro MSYS2
 cd /c/Users/vasya/Downloads/fnvload/fnvload
@@ -61,11 +110,12 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   Если `Data/` там нет, загрузчик берёт тестовую площадку `sdmc:/3ds/fnvplat_test/` (пишет об этом в лог).
   Другую папку можно указать одной строкой в `sdmc:/3ds/fnv/root.txt` (путь с `/` на конце) — пересборка
   не нужна. Журнал всегда остаётся в `sdmc:/3ds/fnv/fnvplat.log`.
-- `main()` на New 3DS вызывает `osSetSpeedupEnable(true)` (804 МГц + L2): stage 3 упирается в CPU
-  (разбор ESM), а не в I/O; на старом 3DS остаётся 268 МГц.
+- `main()` на New 3DS вызывает `osSetSpeedupEnable(true)` (804 МГц + L2); соотношение времени
+  CPU и физических SD-операций не измерено. На старом 3DS остаётся 268 МГц.
 - В логе есть след памяти игры: `memory ...: free N KiB, heap+vm M KiB, heap left L KiB, peak P KiB`.
   `heap+vm` — `mallinfo().uordblks` (игра выделяет через `_malloc`, т.е. newlib-кучу) плюс
-  закоммиченные страницы `VirtualAlloc`; `heap left` — свободно в куче (`fordblks`), `peak` — максимум.
+  закоммиченные страницы `VirtualAlloc`; `heap left` — свободные блоки уже выделенной libc-кучи
+  (`fordblks`), не весь остаток её бюджета; `peak` — максимум редких замеров, не high-water mark.
   `os_mem_free` на 3DS не меняется при маппинге страниц `svcControlMemory`, поэтому раньше он показывал
   одно и то же число на всех стадиях; для оценки нехватки памяти смотреть на `heap+vm`/`heap left`.
 - **Важно:** MemoryManager игры в этом стартапе не инициализирует свои `VirtualAlloc`-арены
@@ -101,8 +151,8 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 - Адресные проверки шимов используют `#ifdef __3DS__`: text `0x00100000`, rodata/data
   `0x00996000..0x00CE9000`, heap `0x01000000..0x40000000`.
 - Память: замер на эмуляторе (2026-11-08) — после `LoadDataFiles` игра держит **36 383 KiB**
-  (`mallinfo().uordblks`), пик тот же. То есть ESM ~240 МБ целиком в память не читается;
-  потоковая загрузка на этом этапе не нужна. Под это в `os_3ds.c` newlib-куча поднята до 72 МиБ
+  (`mallinfo().uordblks`); настоящий пик не измерен. Размер ESM сам по себе не равен расходу RAM.
+  В `os_3ds.c` newlib-куча поднята до 72 МиБ
   (`CTRU_HEAP_SIZE`), linear heap уменьшен до 8 МиБ (было 16/24). Если на железе `heap+vm` подойдёт
   к 72 МиБ — поднимать до 88–92 МиБ (предел области `0x08000000..0x0E000000` — 96 МиБ вместе с linear).
 

@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 extern "C" {
+extern const char fnvload_build_id[];
 void plat_log(const char* fmt, ...);
 int plat_run_static_init(int first, int last);
 int plat_run_unit_ctors(int first, int last);
@@ -160,8 +161,8 @@ int main()
     os_log_open();                           // console is up and libctru has registered sdmc:
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    if (n3ds) osSetSpeedupEnable(true);       // 804 MHz + L2: the ESM pass is CPU-bound
-    SAY("fnvload build %s %s\n", __DATE__, __TIME__);
+    if (n3ds) osSetSpeedupEnable(true);       // 804 MHz + L2; no assumption about the loader's bottleneck
+    SAY("fnvload build %s\n", fnvload_build_id);
     SAY("New 3DS: %s\n", n3ds ? "speedup on (804 MHz)" : "not detected (268 MHz)");
     say_mem("at start");
 

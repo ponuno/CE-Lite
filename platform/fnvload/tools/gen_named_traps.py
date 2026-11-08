@@ -9,16 +9,17 @@ instead of an anonymous undefined instruction. Real implementations override the
 Pass the libraries too (libctru.a, libc.a, libm.a, libgcc.a): a weak trap would otherwise stop the
 linker from taking the real function out of the archive. Data (__fnv_D_*) and TLS are left alone.
 """
-import re, argparse, subprocess, sys
+import re, argparse, subprocess, sys, os
 
 RUNTIME_PREFIXES = ('__aeabi_', '__gnu_', '_Unwind_', '__cxa_', '__libc_', '__ctru_', '__tls_', '__tdata',
                     # array bounds the C runtime iterates over: the default linker script PROVIDEs them, and a weak
                     # trap would hide that definition (then __libc_start_main walks the trap thunks as an array and
                     # calls the instruction word 0xe51fc000). Let the linker script define them.
-                    '__init_array', '__preinit_array', '__fini_array')
+                    '__init_array', '__preinit_array', '__fini_array', '__real_')
 RUNTIME = set('''acos asin atan atan2 ceil ceilf cos cosf exp expf fabs floor floorf fmod fmodf log logf pow powf
 rint rintf sin sinf sqrt sqrtf strtod tan tanf memcpy memmove memset memcmp strlen malloc free realloc calloc
-abort exit atexit'''.split())
+abort exit atexit
+__bss_start__ __bss_end__ __data_start __end__ __exidx_start __exidx_end _init _fini'''.split())
 
 def expand(files):
     out = []
@@ -27,20 +28,28 @@ def expand(files):
     return out
 
 
+def native_path(path):
+    # MSYS converts command-line paths for native nm, but NOT paths inside an @response file.
+    # In particular /opt/devkitpro/libctru/lib/libctru.a must become C:/devkitPro/...
+    if path.startswith('/') and (os.name == 'nt' or sys.platform.startswith(('cygwin', 'msys'))):
+        return subprocess.run(['cygpath', '-m', path], check=True, capture_output=True, text=True).stdout.strip()
+    return path
+
+
 def symbols(nm, files):
     out = ''
     # one nm process through a response file: starting a process is what costs time on Windows (1900 objects in chunks of
     # 100 took minutes); an @file also keeps the command line short
-    import os
+    files = [native_path(p) for p in files]
     rsp = '.named_traps_nm.rsp'     # next to the build, a relative name: a native nm does not understand MSYS paths such as /tmp/x
     try:
         with open(rsp, 'w') as f:
             f.write('\n'.join('"%s"' % p if ' ' in p else p for p in files) + '\n')
-        r = subprocess.run([nm, '-P', '@' + rsp], capture_output=True, text=True)
+        r = subprocess.run([nm, '-P', '@' + rsp], check=True, capture_output=True, text=True)
         out = r.stdout
         if not out and files:   # an nm that does not read @files: fall back to chunks
             for i in range(0, len(files), 100):
-                out += subprocess.run([nm, '-P'] + files[i:i + 100], capture_output=True, text=True).stdout
+                out += subprocess.run([nm, '-P'] + files[i:i + 100], check=True, capture_output=True, text=True).stdout
     finally:
         if os.path.exists(rsp):
             os.unlink(rsp)
@@ -50,7 +59,10 @@ def symbols(nm, files):
         if len(p) < 2 or p[0].endswith(':'):
             continue
         name, kind = p[0], p[1]
-        (undefined if kind == 'U' else defined).add(name)
+        if kind == 'U':
+            undefined.add(name)
+        elif kind not in ('w', 'v'):  # undefined weak references are not implementations
+            defined.add(name)
     return defined, undefined
 
 def is_data_symbol(n):
@@ -94,4 +106,8 @@ def main():
     print('named traps: %d functions, %d data objects -> %s' % (len(funcs), len(data), a.out))
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        print(error.stderr or str(error), file=sys.stderr)
+        sys.exit(1)
