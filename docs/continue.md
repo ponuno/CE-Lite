@@ -347,6 +347,9 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      (`0x005FF950`) сейчас no-op, потому что ModelLoader отдаёт несовместимые списки;
    - потоковая загрузка ESM **не нужна** на этом этапе: живая память после `LoadDataFiles` 36 МиБ,
      newlib-куча на 3DS 72 МиБ (см. §2);
+   - готов первый шаг конвертера ассетов: `tools/assets/` читает BSA v104,
+     декодирует DXT1/3/5 и через `tex3ds` делает `.t3x` (ETC1, mipmaps,
+     `manifest.json`). Нормали `*_n.dds` пока пропускаются; NIF — следующий этап.
 2. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
    `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
    (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.
