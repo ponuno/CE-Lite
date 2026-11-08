@@ -105,7 +105,7 @@ named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.
 	$(PREFIX)as -march=armv6k named_traps.s -o $@
 
 fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a $(BUILDID) tools/verify_boot.py runtime.ld
-	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=__fnv_F_008a1760 -Wl,--wrap=__fnv_F_00445a10 -Wl,--wrap=__fnv_F_00410020 -Wl,--wrap=__fnv_F_005f0b00 -Wl,-Map,fnvload.map \
+	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=__fnv_F_00401170 -Wl,--wrap=__fnv_F_008a1760 -Wl,--wrap=__fnv_F_00445a10 -Wl,--wrap=__fnv_F_00410020 -Wl,--wrap=__fnv_F_005f0b00 -Wl,-Map,fnvload.map \
 	    main.o $(BUILDID) build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld runtime.ld \
 	    -L$(CTRU)/lib -lctru -lm -o $@
 	$(PYTHON) tools/verify_boot.py --nm $(PREFIX)nm --elf $@ --traps named_traps.o

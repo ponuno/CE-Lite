@@ -716,7 +716,7 @@ void* __fnv_F_005d43c0(void* ref)
 extern void* __fnv_F_00484e60(void* form, int index);        /* TESForm::GetFile */
 extern void __fnv_F_00485d50(void* id, void* file);          /* RemapFormIDForFile */
 extern void* __fnv_F_004839c0(unsigned int formID);          /* TESForm::GetFormByID */
-extern unsigned char __fnv_F_00401170(void* form);           /* TESForm::GetFormType */
+extern unsigned int __fnv_F_00401170(void* form);           /* TESForm::GetFormType */
 extern void* __RTDynamicCast(void* p, int d, void* s, void* t, int r);
 extern char rtti_TESForm[] __asm__("\"??_R0?AVTESForm~~~8\"");
 extern char rtti_TESObjectREFR[] __asm__("\"??_R0?AVTESObjectREFR~~~8\"");
@@ -979,7 +979,12 @@ size_t _BSStringLength(const char* s)
  * TESLevCreature (0x2c/0x2d) has no TESActorBaseData at +0x30: the field is unrelated data and, when it happened to
  * look like a type-44/45 form, TESActorBaseData::SetTemplateReference treated it as a template and passed a garbage
  * pointer to TESLeveledList::PopulateContainerWithLeveledItems (SIGSEGV in Populate +0x17c). For such a parent form
- * the answer is always false; other bases keep the original body. */
+ * the answer is always false; other bases keep the original body.
+ *
+ * The lazy init must only run for a real template: crash dump 37 has PC 0x004cb764 (TESForm::GetFormType, r0 = 0)
+ * reached from fnv_lazy_init_form -> InitReference. The +0x24 slot held a heap form whose InitItem was reference
+ * initialization, i.e. not a leveled actor at all; the original 0x0047cdd0 would have rejected it by form type.
+ * Read the type byte first (the same byte GetFormType returns) and lazy-init only the two accepted types. */
 extern int __fnv_F_0047cdd0(void* self);   /* real GetUsesLeveledTemplate body */
 int __fnv_F_0047cdb0(void* self)
 {
@@ -988,6 +993,8 @@ int __fnv_F_0047cdb0(void* self)
     uintptr_t tmpl = *(uintptr_t*)((char*)self + 0x24);                     /* m_ppTemplateForms */
     if (parentType == 0x2c || parentType == 0x2d) return 0;                 /* TESLevCreature / TESLevCharacter */
     if (tmpl < 0x01000000 || tmpl >= 0x12000000) return 0;                  /* unresolved form ID or garbage */
+    unsigned char tmplType = *(unsigned char*)(tmpl + 4);                   /* TESForm::GetFormType without a null form */
+    if (tmplType != 0x2c && tmplType != 0x2d) return 0;                     /* not a leveled actor template */
     fnv_lazy_init_form((void*)tmpl);                                        /* resolve the template's own data first */
     return __fnv_F_0047cdd0(self);
 }
@@ -1281,6 +1288,24 @@ int __fnv_F_00952830(void* self, int value, int param_3, int pad)
 void* __fnv_F_00464e30(void* self)
 {
     return self ? (char*)self + 0x6a8 : 0;
+}
+
+/* 0x00401170 TESForm::GetFormType. The body is just `ldrb r0, [r0, #4]`; every caller assumes a
+ * valid form. InitReference (0x0055d760) resolves the reference's base through the folded +0x20 getter
+ * and calls GetFormType without checking it: crash dump 37 (build 1ec8fc75ff96, LoadForm 66552) has
+ * PC 0x004cb764, LR 0x0051e6f8, r0 = 0, i.e. `ldrb r0, [r0, #4]` on a reference whose base form was
+ * never resolved. A null form has no type; return 0 so the caller's `== 0x29` test takes the ordinary
+ * "different form type" branch instead of faulting. Callers in this file already check for null. */
+extern unsigned int __real___fnv_F_00401170(void* form);
+unsigned int __wrap___fnv_F_00401170(void* form)
+{
+    if (!form)
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("GetFormType: null form, returning 0\n");
+        return 0;
+    }
+    return __real___fnv_F_00401170(form);
 }
 
 /* 0x00502430 TESActorBase::GetClass (also bound as TESActorBase::GetClass/GetSceneRoot in other units): folded * `return *(TESClass**)(this + 0x130)`. TESNPC::Load stores the raw CNAM form ID there and TESNPC::InitItem

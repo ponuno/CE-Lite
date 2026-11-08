@@ -28,6 +28,16 @@ MISSING entries, and suggestions. Paths are found automatically (`FNV_UNITS`, `F
 The exe address is taken from the `__fnv_F_xxxxxxxx` name in the report, so the runtime layout of `emu.elf`
 does not matter.
 
+## luma_dump.py: console crash dump -> symbols
+
+`python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvload.elf`
+parses the Luma3DS ARM11 dump (`0xDEADC0DE 0xDEADCAFE`), prints the registers,
+the ARM/Thumb code window around `pc`, and the stack words that land inside a
+function of the matching ELF. The ELF and dump must come from the same build
+(check the `fnvload build ...` line in `fnvplat.log`); `nm -S` supplies the
+function sizes, so random heap words are not printed. Add `--stack` to show
+every word.
+
 ## audit_symbols.py: the same address under many names
 
 `python3 tools/stitch/audit_symbols.py units.json --elf work/emu.elf --traps named_traps.s` groups
