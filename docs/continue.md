@@ -127,14 +127,37 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
   `is_new_3ds=true` прогон до того же краха занял **312,7 с** вместо ~780 с
   при 100% (~2,5x). После теста вернуть `default=true`, `=100`, чтобы не
   ускорять другие игры.
-- Следующий краш воспроизводится за ~5 минут: `PC=0x00CBCB68` — это
-  **`defaultConsole`** (данные libctru), `LR=0`, `SP=0x08007C58`; перед ним
-  `MISSING #25 AnimList` и `BAD free(0x1bb2)`. Похоже на порчу памяти/cleanup,
-  а не на медленное чтение; причина пока не установлена.
-- На SD записана сборка `2026-11-08T20:37:02Z-d7a6c15ffb95` (UTC; локально 23:37),
-  `H:\3ds\fnvload.3dsx`, 12 653 488 байт; SHA256:
-  `620053D8DB45D45D9CA6714872AC493DBC86BF109D48C3B4C529581AB6D9413D`.
-  Парные ELF/map/traps — в
+- **УСПЕХ в Azahar (2026-11-09):** сборка `2026-11-08T22:09:04Z-1ec8fc75ff96`
+  с локальным ESM и `cpu_clock_percentage=400` прошла stage 3 полностью:
+  `LoadDataFiles returned 1`, `memory after LoadDataFiles: heap+vm 38356 KiB`,
+  `Stage 3 finished.` Прогон занял ~187 с. Последующие `MISSING` — только
+  деструкторы при завершении (`_InitObj`, `AF3980`, `_obj_00af35e0` и т.п.),
+  на stage 3 они не влияют.
+- Цепочка 3DS-специфичных падений и исправлений (все проверены в Azahar):
+  - `__RTDynamicCast` теперь проверяет vtable и её первый слот (иначе был
+    прыжок в `defaultConsole`, `PC=0x00CBCB68`).
+  - `FindIdleArrayEntry` отклоняет невалидный указатель списка (`0x1bb2`).
+  - `--wrap __fnv_F_008a1760` / `__fnv_F_00445a10`: невалидный `actor=0x1bb2`
+    в `QueueModelAnimations` пропускается (был `HasHealth`/`GetGrabObject`
+    через null-vtable).
+  - `--wrap __fnv_F_00410020`: `BaseExtraList::RemoveExtra` не трогает
+    невалидный `apExtra` (`0x00C0E920`, нулевой .data-объект).
+  - `--wrap __fnv_F_005f0b00`: `TESActorBase::GetHealth` возвращает 0, если
+    holder `this+0xb0` ещё нулевой.
+  - `__fnv_F_00aa1460` заменён безопасным shim'ом с логом
+    `delete begin/end` (диагностика зависания/освобождения списка анимаций).
+- **GDB-стаб Azahar:** в `[Debugging]` поставить
+  `use_gdbstub\default=false` + `use_gdbstub=true`, порт `gdbstub_port=24689`;
+  `gdb-hang.cmd` делает `target remote`, затем блокирующий `continue` и при
+  SIGSEGV печатает регистры/`bt`. Именно так найдено
+  `#1 __fnv_F_008a1760 (Actor_GetCurrentWeaponAnimType)`, `#2 __fnv_F_00445a10`.
+  Не включать GDB-стаб в обычных прогонах: Azahar тогда ждёт клиента.
+- Успешная сборка **ещё не на SD**: `H:` был отмонтирован. Она сохранена в
+  `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-08T220904Z-1ec8fc75ff96\`;
+  SHA256 `fnvload.3dsx`:
+  `EC5B9A27558C690BBADBBCE480F658E08D6AAEF10291DC9E5703DDE178132701`.
+  Скопировать в `H:\3ds\fnvload.3dsx`, когда диск появится.
+- Предыдущая аппаратная сборка `d7a6c15ffb95` устарела; её артефакты лежат в
   `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-08T203702Z-d7a6c15ffb95\`.
 - Предыдущая сборка `ce8db20184f3` на железе дошла до того же `LoadForm 66552`,
   затем 33 минуты читала, прошла `MISSING #23/#24` и оставила 16 строк
