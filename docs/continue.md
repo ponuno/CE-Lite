@@ -58,6 +58,12 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 ```
 
 - `fnvload.3dsx` → SD `/3ds/fnvload.3dsx`; игра в `sdmc:/3ds/fnv/` (`Data/FalloutNV.esm`, `Fallout.ini`).
+- **Важно:** объекты игры содержат `.init_array`; их конструкторы должны запускаться только из
+  `plat_run_unit_ctors` после `plat_run_boot`. Правило `.initobjs.done` теперь переименовывает
+  `.init_array → fnv_unit_init` во **всех** `obj/*.o` (раньше список `inputs/init_objs.txt` устаревал,
+  и `_GLOBAL__sub_I_global_object_initializers_o2_variant` вызывал `operator new` до инициализации
+  аллокатора → data abort до `main`). Если такой краш повторился — удалить `.initobjs.done` и
+  пересобрать (или `make clean`).
 - Адресные проверки шимов используют `#ifdef __3DS__`: text `0x00100000`, rodata/data
   `0x00996000..0x00CE9000`, heap `0x01000000..0x40000000`.
 - На железе ESM ~240 МБ при ~72 МБ свободной памяти: `LoadDataFiles` целиком в память не влезет,

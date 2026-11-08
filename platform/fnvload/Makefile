@@ -53,9 +53,15 @@ libfnvplat.a: $(PLATOBJ)
 main.o: main.cpp
 	$(PREFIX)g++ $(ARCH) -O2 -fno-rtti -fno-exceptions -D__3DS__ -I$(CTRU)/include -c $< -o $@
 
-# the units' own global constructors run from main, after the exe's start-up code (see platform/src/init.c)
-.initobjs.done: inputs/init_objs.txt
-	for f in `cat inputs/init_objs.txt`; do $(PREFIX)objcopy --rename-section .init_array=fnv_unit_init,alloc,load,data,contents $$f; done
+# the units' own global constructors run from main, after the exe's start-up code (see platform/src/init.c).
+# Rename in every object, like build.sh does: stitch replaces obj/*.o, so a one-shot list goes stale and a new
+# object's .init_array would run before plat_run_boot (allocator not ready -> operator new data abort on 3DS).
+.initobjs.done: $(wildcard obj/*.o) inputs/init_objs.txt
+	@for f in obj/*.o; do \
+	  if $(PREFIX)objdump -h $$f 2>/dev/null | grep -q '\.init_array'; then \
+	    $(PREFIX)objcopy --rename-section .init_array=fnv_unit_init,alloc,load,data,contents $$f; \
+	  fi; \
+	done
 	touch $@
 
 # data alignment and room for statics with empty stand-in types (see tools/fix_sections.py); once, in place
