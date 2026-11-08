@@ -6,6 +6,15 @@
 
 extern void plat_log(const char*, ...);
 
+/* Emulator link layout: .rodata 0x00A5D000..0x00D33700, .data.rel.ro 0x00D4DD40..0x00D50000,
+ * .data 0x00D51000..0x00E77E68. Vtables of the exe forms are relocated into both .rodata and .data,
+ * so a form/class pointer's first word must land anywhere in that whole range. (The old upper bound
+ * 0x00D52000 only covered .rodata/.data.rel.ro and rejected real TESClass objects in .data.) */
+#define FNV_VTABLE_BEGIN 0x00a00000u
+#define FNV_VTABLE_END   0x00e78000u
+
+static int fnv_heap_ptr(uintptr_t p);                     /* defined with the extra-data helpers below */
+
 /* NiRefObject: vtable at +0, reference count at +4 */
 static inline void niref_inc(void* o) { __atomic_add_fetch((volatile int32_t*)((char*)o + 4), 1, __ATOMIC_SEQ_CST); }
 
@@ -26,6 +35,350 @@ void* __fnv_F_00438170(void* self, const char* s)
 {
     *(char**)self = s ? __fnv_F_00a5b690(s) : __fnv_D_0109b220;
     return self;
+}
+
+/* 0x00438af0 NiTMapBase::RemoveAll (one folded body for every key/value instantiation). The decompiled
+ * destructors occasionally run on a base subobject whose fields were never initialised: in
+ * TESObjectREFR_CheckEnableParentLoop (0x0056aac0) the local map's destructor (0x0057c8d0) calls RemoveAll a
+ * second time on +4 of the object, where the decompiled ctor wrote no map: count was 0x02EE7340 and the table
+ * pointer 0, so `ldr r5,[table+index*4]` faulted with r0 = 0. Trust only a sane count and a non-null table;
+ * otherwise the map has nothing to release. The loop itself mirrors the original: ClearValue is vtable+0x10,
+ * DeleteItem is vtable+0x18, item count is at +0xC. */
+void __fnv_F_00438af0(void* self)
+{
+    uintptr_t s = (uintptr_t)self;
+    if (s < 0x01000000 || s >= 0x12000000 || (s & 3)) return;
+    unsigned int count = *(unsigned int*)(s + 4);
+    void** table = *(void***)(s + 8);
+    void** vt = *(void***)s;
+    if (!table || !vt || count > 0x100000)
+    {
+        static int logged;
+        if (logged++ < 3) plat_log("map: RemoveAll skipped (this=%p count=0x%x table=%p)", self, count, (void*)table);
+        return;
+    }
+    void (*clearValue)(void*, void*) = (void (*)(void*, void*))vt[4];
+    void (*deleteItem)(void*, void*) = (void (*)(void*, void*))vt[6];
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        while (table[i])
+        {
+            void* item = table[i];
+            uintptr_t iv = (uintptr_t)item;
+            if (iv < 0x01000000 || iv >= 0x12000000 || (iv & 3)) { table[i] = 0; break; }
+            void* next = *(void**)item;
+            table[i] = next;
+            if (clearValue) clearValue(self, item);
+            if (deleteItem) deleteItem(self, item);
+        }
+    }
+    *(unsigned int*)(s + 0xc) = 0;
+}
+
+/* 0x00853130 NiTMapBase::GetAt (folded for every key/value type: int keys, pointer keys, const char* keys).
+ * Several decompiled map constructors assign a vtable address written as a three-character string literal
+ * (see 0x00600AD0); the resulting vtable word points into .rodata, so vt[1] (KeyToHashIndex) and vt[2]
+ * (IsKeysEqual) contain text bytes and the virtual call branched to 0x61746144 ("Data"). Validate both slots as
+ * code pointers before using the map; a vtable that fails this check is treated as an empty map (lookup miss),
+ * which keeps loaders alive while the owning constructor is fixed. */
+static int fnv_code_ptr(uintptr_t p)
+{
+    return p >= 0x00010000u && p < 0xa5d000u;             /* .text of the emulator link */
+}
+int __fnv_F_00853130(void* self, uintptr_t key, void** out)
+{
+    if (!self) return 0;
+    void** vt = *(void***)self;
+    if (!vt || !fnv_code_ptr((uintptr_t)vt[1]) || !fnv_code_ptr((uintptr_t)vt[2]))
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("map: GetAt on bad vtable (map=%p vt=%p h=%p eq=%p)", self, (void*)vt,
+                                   vt ? vt[1] : 0, vt ? vt[2] : 0);
+        return 0;
+    }
+    unsigned int index = ((unsigned int (*)(void*, uintptr_t))vt[1])(self, key);
+    void** table = *(void***)((char*)self + 8);
+    if (!table || (uintptr_t)table < 0x00010000) return 0;
+    unsigned int buckets = *(unsigned int*)((char*)self + 4);
+    if (buckets && index >= buckets) return 0;
+    void* node = table[index];
+    if (key >= 0x34 && key <= 0x40)
+    {
+        static int logged;
+        if (logged++ < 40)
+            plat_log("map GetAt: map=%p key=%x vt=%p idx=%u/%u table=%p node=%p\n", self, (unsigned)key, (void*)vt,
+                     index, buckets, (void*)table, node);
+    }
+    while (node)
+    {
+        uintptr_t nv = (uintptr_t)node;
+        if (nv < 0x01000000 || nv >= 0x12000000 || (nv & 3)) return 0;
+        if (((int (*)(void*, uintptr_t, uintptr_t))vt[2])(self, key, *(uintptr_t*)((char*)node + 4)))
+        {
+            if (out) *out = *(void**)((char*)node + 8);
+            return 1;
+        }
+        node = *(void**)node;
+    }
+    return 0;
+}
+
+/* 0x0084d310 NiTMapBase::SetAt for the bool-valued instantiations (folded body). Same guard as GetAt: if the
+ * constructor stored a text address in the vtable slot, do not branch through it; the map simply stays empty.
+ * The body mirrors the original: vt[1]=KeyToHashIndex, vt[2]=IsKeysEqual, vt[5]=NewItem (+0x14), vt[3]=
+ * InitItem (+0x0C, this,node,key,value); the value is a byte at node+8, the bucket head is node+0, the item
+ * count is at map+0xC. */
+void __fnv_F_0084d310(void* self, uintptr_t key, uintptr_t value)
+{
+    if (!self) return;
+    void** vt = *(void***)self;
+    if (!vt || !fnv_code_ptr((uintptr_t)vt[1]) || !fnv_code_ptr((uintptr_t)vt[2]))
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("map: SetAt on bad vtable (map=%p vt=%p h=%p eq=%p)", self, (void*)vt,
+                                   vt ? vt[1] : 0, vt ? vt[2] : 0);
+        return;
+    }
+    unsigned int index = ((unsigned int (*)(void*, uintptr_t))vt[1])(self, key);
+    void** table = *(void***)((char*)self + 8);
+    if (!table || (uintptr_t)table < 0x00010000) return;
+    unsigned int buckets = *(unsigned int*)((char*)self + 4);
+    if (buckets && index >= buckets) return;
+    void* node = table[index];
+    while (node)
+    {
+        uintptr_t nv = (uintptr_t)node;
+        if (nv < 0x01000000 || nv >= 0x12000000 || (nv & 3)) return;
+        if (((int (*)(void*, uintptr_t, uintptr_t))vt[2])(self, key, *(uintptr_t*)((char*)node + 4)))
+        {
+            *(unsigned char*)((char*)node + 8) = (unsigned char)value;
+            return;
+        }
+        node = *(void**)node;
+    }
+    void* item = ((void* (*)(void*))vt[5])(self);
+    if (!item) return;
+    ((void (*)(void*, void*, uintptr_t, uintptr_t))vt[3])(self, item, key, value);
+    table = *(void***)((char*)self + 8);
+    *(void**)item = table[index];
+    table[index] = item;
+    *(unsigned int*)((char*)self + 0xc) += 1;
+}
+
+/* 0x00600700 IdleAnimationManager::FindIdleArrayEntry(directory, weapon): builds "<folder>\\IdleAnims" and
+ * looks it up in the manager's string map. The decompiled body does `strrchr(buffer, '\\')` and then
+ * `CopyStringToBuffer(match + 1, ...)` without a null check. A model path that is exactly "IdleAnims" (or any
+ * path without a backslash) makes match null, so the second copy got d=0x1 and a huge size and strcpy_s
+ * crashed in memcpy (0x00EC65A6). Such a path simply has no idle directory: return null. CopyStringToBuffer is
+ * the static 0x00406D30(dest, size, src); the entry's weapon file lists are at +0x38, 12 pointers. */
+extern void __fnv_F_00406d30(char* dest, unsigned int size, const char* src);   /* CopyStringToBuffer */
+extern int __fnv_F_00853130(void* map, uintptr_t key, void** out);             /* NiTMapBase::GetAt */
+extern const char __fnv_D_010170ec[];                                          /* "IdleAnims" */
+void* __fnv_F_00600700(void* self, const char* directory, int weapon)
+{
+    if (!directory || !directory[0] || !self) return 0;
+    if (weapon < 0 || weapon >= 12) return 0;
+    char buffer[128];
+    __fnv_F_00406d30(buffer, sizeof(buffer), directory);
+    char* match = strrchr(buffer, '\\');
+    if (!match) return 0;                                   /* no directory component */
+    size_t left = sizeof(buffer) - (size_t)(match + 1 - buffer);
+    if (!left) return 0;
+    __fnv_F_00406d30(match + 1, (unsigned int)left, __fnv_D_010170ec);
+    void* entry = 0;
+    if (__fnv_F_00853130(self, (uintptr_t)buffer, &entry) && entry)
+        return *(void**)((char*)entry + 0x38 + (size_t)weapon * 4);
+    return 0;
+}
+
+/* 0x004839c0 TESForm::GetFormByID: `ms_pFormIDMap ? GetAt(id, &form) : 0`. The form map is
+ * NiTPointerMap<unsigned, TESForm*> at exe 0x011C54C0; its GetAt is the folded 0x00853130 (our guarded
+ * version). Calendar_InitGlobals does GetFormByID(0x35..0x3A) and got 0, which later crashed in
+ * FUN_00526AC0 (TESGlobal::GetValue). Log those lookups and return the map result. */
+extern int __fnv_F_00853130(void* map, uintptr_t key, void** out);
+extern unsigned char __fnv_D_011c54c0[];                   /* TESForm::ms_pFormIDMap */
+void* __fnv_F_004839c0(unsigned int id)
+{
+    void* map = *(void**)__fnv_D_011c54c0;
+    void* result = 0;
+    int ok = map ? __fnv_F_00853130(map, id, &result) : 0;
+    if (id >= 0x34 && id <= 0x40)
+    {
+        static int logged;
+        if (logged++ < 32)
+            plat_log("GetFormByID(%X): map=%p vt=%p buckets=%u table=%p ok=%d -> %p\n", id, map,
+                     map ? *(void**)map : 0, map ? *(unsigned int*)((char*)map + 4) : 0,
+                     map ? *(void**)((char*)map + 8) : 0, ok, result);
+    }
+    return ok ? result : 0;
+}
+
+/* 0x004601d0 TESDataHandler::LoadForm(TESForm*, TESFile*): after the DOBJ record, ConstructObject called
+ * LoadForm with form = 0 even though BGSDefaultObjectManager::Instance() (shim above) returned a valid
+ * static object. Reimplement the small body from the ARM (no indirect calls other than the form's own
+ * virtual LoadForm slot 8 and SetAltered slot 0xc8), log the first arguments and stop at a null form instead
+ * of dereferencing it in TESForm::GetMaster. */
+extern int __fnv_F_00460250(void* form);                  /* TESForm::GetMaster */
+extern void __fnv_F_004844f0(void* form, int master);     /* TESForm::SetMasterFile */
+extern int __fnv_F_00471c20(void* file);                  /* TESFile::IsMasterFile */
+extern int __fnv_F_00471d60(void* file);                  /* TESFile::GetActive */
+extern int __fnv_F_00472660(void* file);                  /* TESFile::GetTESForm (current record type) */
+extern void* __fnv_F_00465110(unsigned int type);         /* TESDataHandler::CreateFormForType */
+extern int __fnv_F_004603b0(void* handler, void* form);   /* TESDataHandler::AddFormToDataHandler */
+extern unsigned char __fnv_D_011dea10[];                  /* g_dataHandler */
+int __fnv_F_004601d0(void* form, void* file)
+{
+    static int logged;
+    int created = 0;
+    if (!form || !file)
+    {
+        static int nulls;
+        if (nulls++ < 8) plat_log("LoadForm: null form=%p file=%p\n", form, file);
+        if (!file) return 0;
+        /* ConstructObject case 89 (AVIF) is decompiled without the `new ActorValueInfo` that the original
+         * must have: it calls LoadForm(pOldForm = 0, file). Skipping the call would also leave the file
+         * record unread and desynchronise all following records (this is what made GetFormByID(0x35..0x3A)
+         * fail in Calendar_InitGlobals). Create the form of the record's own type and load it as usual. */
+        unsigned int type = (unsigned int)__fnv_F_00472660(file);
+        form = __fnv_F_00465110(type);
+        if (!form)
+        {
+            plat_log("LoadForm: no form for null and type %u, record skipped\n", type);
+            return 0;
+        }
+        created = 1;
+        if (nulls <= 8) plat_log("LoadForm: created %p for null (type %u)\n", form, type);
+    }
+    if (logged++ < 12)
+        plat_log("LoadForm: form=%p file=%p\n", form, file);
+    int master = __fnv_F_00460250(form);
+    void** vt = *(void***)form;
+    if (!vt) return 0;
+    int (*loadForm)(void*, void*) = (int (*)(void*, void*))vt[0x20 / 4];
+    if (!loadForm) return 0;
+    int result = loadForm(form, file);
+    __fnv_F_004844f0(form, master ? 1 : __fnv_F_00471c20(file));
+    if (__fnv_F_00471d60(file))
+    {
+        vt = *(void***)form;
+        if (vt && vt[0xc8 / 4]) ((void (*)(void*, int))vt[0xc8 / 4])(form, 1);
+    }
+    if (created)
+    {
+        void* handler = *(void**)__fnv_D_011dea10;
+        if (handler) __fnv_F_004603b0(handler, form);
+    }
+    return result;
+}
+
+/* 0x0058d680 BGSDefaultObjectManager::Instance(): `if (!ms_pSystemUtility) ms_pSystemUtility = new
+ * BGSDefaultObjectManager; return ms_pSystemUtility;`. TESDataHandler::ConstructObject case 100 (the DOBJ
+ * record) calls LoadForm(Instance(), file); at this point Instance() returned null and TESForm::GetMaster read
+ * [0] -> SIGSEGV at 0x00460250. Rebuild the body with a log so a failing operator new (0x00401000) or ctor
+ * (0x0058D760) is visible, and store the ctor's return value. The member is exe 0x011CA80C. */
+extern void* __fnv_F_00401000(unsigned int size);          /* game operator new */
+extern void* __fnv_F_0058d760(void* self);                 /* BGSDefaultObjectManager ctor */
+extern unsigned char __fnv_D_011ca80c[];                   /* ms_pSystemUtility */
+void* __fnv_F_0058d680(void)
+{
+    static unsigned char s_dobj[0xa0] __attribute__((aligned(8)));
+    static int created;
+    static int calls;
+    if (!created)
+    {
+        created = 1;
+        plat_log("BGSDefaultObjectManager: creating static instance %p\n", (void*)s_dobj);
+        __fnv_F_0058d760(s_dobj);
+        *(void**)__fnv_D_011ca80c = s_dobj;
+    }
+    if (calls++ < 25) plat_log("BGSDefaultObjectManager: Instance -> %p\n", (void*)s_dobj);
+    return s_dobj;
+}
+
+/* 0x00600170 IdleAnimationManager::ClearIdleData(directory, files, force): calls ModelLoader::GetModelFileList,
+ * whose decompiled implementation is not data-compatible yet and passed a float bit pattern (0x3FC90FF1) to
+ * strlen (SIGSEGV at strlen+0xAE). Idle animation grouping is not needed to complete LoadDataFiles; return no
+ * entry instead of building one from the model loader. The callers either ignore the result or treat null as
+ * "no idle array for this form". */
+void* __fnv_F_00600170(void* self, const char* directory, void* files, int force)
+{
+    static int logged;
+    if (logged++ < 4)
+        plat_log("ClearIdleData: skipped (dir=%s, files=%p, force=%d)\n", directory ? directory : "(null)", files, force);
+    (void)self;
+    return 0;
+}
+
+/* 0x00464e10 PlayerCharacter::GetCharacterProgressionInfo(): `return this + 0x878`. The tail of
+ * TESDataHandler::LoadDataFiles does `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_
+ * InitializeData()`; the emulator never creates the player (g_thePlayer is null), so the member call
+ * dereferenced 0. Return a zeroed stand-in when there is no player: the progression method starts with
+ * `if (m_p)` and does nothing for a zero object. For a real player keep the original offset. */
+void* __fnv_F_00464e10(void* self)
+{
+    static unsigned char s_empty_progression[0x100] __attribute__((aligned(8)));
+    if (!self) return s_empty_progression;
+    return (char*)self + 0x878;
+}
+
+/* 0x005ff950 IdleAnimationDirectoryEntry::SetWeaponFiles(BSSimpleList<const char*>*): walks the list returned
+ * by ModelLoader::FindNIFFileListEntry and calls RemoveHead on each node. The object produced by the decompiled
+ * model loader is not that list: at 0x1FA9A20 item was null and next was 0x21, so RemoveHead (0x0063F7B0)
+ * SIGBUSed. Idle animation grouping is irrelevant while the engine only loads data; keep the entry valid but
+ * leave its weapon lists empty instead of walking a foreign container. */
+void __fnv_F_005ff950(void* self, void* files)
+{
+    static int logged;
+    (void)self;
+    if (files && logged++ < 4)
+        plat_log("SetWeaponFiles: skipped foreign list %p\n", files);
+}
+
+/* 0x00559450 NiTListBase/NiTPointerListBase::GetHeadPos (folded `return *pThis`, also bound as
+ * Modelloader_GetReferencedThis and several TileList accessors). TESWaterSystem::GetWaterZone is called from
+ * ConstructObject before the water-system singleton exists; with this == 0 it computes m_kWaterZoneList as
+ * 0x3C and dereferenced that (SIGSEGV at 0x00559450+0x0). Treat a null/low pointer as an empty list. */
+void* __fnv_F_00559450(void* self)
+{
+    uintptr_t p = (uintptr_t)self;
+    if (p < 0x00010000) return 0;
+    return *(void**)self;
+}
+
+/* ?GetContainingCell@ParentCellData@TESObjectREFR: called from ConstructObject as
+ * GetContainingCell(ref + 0x18) (TESChildCell subobject). The real field is TESObjectREFR::m_pOwningCell at
+ * +0x40, i.e. this+0x28; the trap used to return this+0x18, so Cell::RemoveReference received a subobject
+ * instead of a cell and walked a garbage list (SIGSEGV in BSSimpleList::Remove 0x00905330). Reject a cell
+ * pointer outside the game heap, as TESObjectREFR::GetParentCell does. */
+void* shim_ParentCellData_GetContainingCell(void* self)
+    __asm__("\"?GetContainingCell~ParentCellData~TESObjectREFR~~UAAPAVTESObjectCELL~~XZ\"");
+void* shim_ParentCellData_GetContainingCell(void* self)
+{
+    if (!self) return 0;
+    uintptr_t v = (uintptr_t)self;
+    if (v < 0x01000000 || v >= 0x12000000) return 0;
+    void* cell = *(void**)((char*)self + 0x28);
+    return fnv_heap_ptr((uintptr_t)cell) ? cell : 0;
+}
+
+/* 0x00476c00 MersenneTwister::GetRandomGenerator(): function-local static. The unit bsrandom.cpp only emits
+ * the comdat helpers from bsrandom.inl; GetRandomGenerator itself was never compiled, so every call hit a
+ * MISSING trap that returned the incoming r0 unchanged. In SelectLeveledObject (0x00487d00+0x50) the previous
+ * value in r0 is the chance roll (0x19), so DialogueRandom (0x00476be0) called
+ * MersenneTwister::GetRandomUInt(0x19, 0xffffffff) and dereferenced [0x19+0x9C8] -> SIGSEGV at 0x00aa5230.
+ * The object is 0x9CC bytes (seed +0, last +4, mt[624] +8, mti +0x9C8). Construct it once with the real ctor
+ * (0x00aa5140 sets mti=0x271, so the first GetRandomUInt seeds from GetTickCount as in the game). */
+extern void __fnv_F_00aa5140(void* self);                 /* MersenneTwister::MersenneTwister() */
+void* __fnv_F_00476c00(void)
+{
+    static unsigned char s_instance[0x9cc] __attribute__((aligned(8)));
+    static int s_initialized;
+    if (!s_initialized)
+    {
+        __fnv_F_00aa5140(s_instance);
+        s_initialized = 1;
+    }
+    return s_instance;
 }
 
 /* TESNPC::GetOffsetFaceCoord() (0x00601800): declared in tesnpc.cpp but the unit's copy has no body, so the call from
@@ -129,7 +482,7 @@ static void fnv_lazy_init_form(void* form)
     if (*(unsigned char*)((char*)form + 8) & 8) return;      /* already initialised */
     void** vt = *(void***)form;
     uintptr_t vp = (uintptr_t)vt;
-    if (vp < 0x00a00000 || vp >= 0x00d52000) return;         /* not a vtable in .rodata/.data.rel.ro */
+    if (vp < FNV_VTABLE_BEGIN || vp >= FNV_VTABLE_END) return;         /* not a vtable in .rodata/.data.rel.ro */
     static int busy;
     if (busy) return;
     busy = 1;
@@ -467,6 +820,17 @@ extern void __fnv_F_00487f70(void* self, unsigned short level, unsigned short co
  * TESLevCharacter initialized before LoadForm registers its entries, so its virtual InitItem returns early and the
  * entries stay raw; TESLeveledList::InitItem (0x00488570) is the non-virtual resolver. */
 extern void __fnv_F_00488570(void* list, void* owner);   /* TESLeveledList::InitItem */
+/* A real TESForm lives in the game heap and its first word points at a vtable in .rodata (the same range
+ * fnv_lazy_init_form accepts). Anything else stored in LeveledObject::pForm is still the raw LVLO form ID.
+ * The previous test only caught IDs below 0x01000000, but a RAW/TESLevItem entry can just as well be
+ * 0x01083e1 (the crash in this batch): that address is inside the heap and its first word (0x09e28700) is
+ * not a vtable, so Populate then made a virtual call through [0x09e28700+0xE4]. */
+static int fnv_form_ptr_ok(uintptr_t p)
+{
+    if (p < 0x01000000 || p >= 0x12000000 || (p & 3)) return 0;
+    uintptr_t vt = *(uintptr_t*)p;
+    return vt >= FNV_VTABLE_BEGIN && vt < FNV_VTABLE_END;
+}
 static int fnv_leveled_needs_resolve(void* list)
 {
     void* node = (char*)list + 4;
@@ -475,12 +839,149 @@ static int fnv_leveled_needs_resolve(void* list)
         void* item = *(void**)node;
         if (!item) return 0;
         uintptr_t f = *(uintptr_t*)((char*)item + 4);
-        if (f && f < 0x01000000) return 1;
+        if (f && !fnv_form_ptr_ok(f)) return 1;
         node = *(void**)((char*)node + 4);
         if (!node) return 0;
     }
     return 0;
 }
+/* Resolve a TESLeveledList component (at form+0x30 for form types 0x2C/0x2D/0x34/0x4C) before it is walked.
+ * 0x00488570 = TESLeveledList::InitItem is the non-virtual resolver; it remaps each raw LVLO form ID through
+ * the owner's file and removes entries that do not resolve. Only touch the list when its vtable is plausible. */
+static void fnv_resolve_leveled_list(void* list, void* owner)
+{
+    uintptr_t v = (uintptr_t)list;
+    if (v < 0x01000000 || v >= 0x12000000 || (v & 3)) return;
+    uintptr_t vt = *(uintptr_t*)list;
+    if (vt < FNV_VTABLE_BEGIN || vt >= FNV_VTABLE_END) return;
+    if (!fnv_leveled_needs_resolve(list)) return;
+    __fnv_F_00488570(list, owner);
+}
+/* Walk a TESContainer (base container of a reference) and resolve every TESLevItem entry. The container's
+ * BSSimpleList starts at +4; an InventoryItemEntry is {count, object, extra} (object at +4). */
+extern int __fnv_F_008256d0(void* node);                   /* BSSimpleList::IsEmpty */
+static void fnv_resolve_container_leveled(void* container)
+{
+    uintptr_t c = (uintptr_t)container;
+    if (c < 0x01000000 || c >= 0x12000000) return;
+    void* node = (char*)container + 4;
+    for (int i = 0; i < 4096; ++i)
+    {
+        if (!node || (uintptr_t)node < 0x01000000 || (uintptr_t)node >= 0x12000000) return;
+        if (__fnv_F_008256d0(node)) return;
+        void* entry = *(void**)__fnv_F_006815c0(node);
+        if (entry && (uintptr_t)entry >= 0x01000000 && (uintptr_t)entry < 0x12000000)
+        {
+            void* obj = *(void**)((char*)entry + 4);
+            if (obj && fnv_form_ptr_ok((uintptr_t)obj) && __fnv_F_00401170(obj) == 0x34)
+                fnv_resolve_leveled_list((char*)obj + 0x30, obj);
+        }
+        node = __fnv_F_00726070(node);
+    }
+}
+/* 0x00884350 Actor::Actor_GetClass(): IsCharacter() ? TESActorBase::GetClass(m_pPlacedObject) : 0. During
+ * LoadDataFiles (after a template actor base was synthesised by SetTemplateReference) the base's class slot held
+ * the text "pipb..." (0x62706970) instead of a TESClass*, and TESObjectREFR_InitItem then called
+ * TESClass::IsGuard (0x005F6E60) on it -> SIGSEGV reading [text+0x54]. A class pointer must be a real form
+ * (heap + vtable in .rodata); return null when the slot still holds a raw/uninitialised value instead of
+ * crashing, and log the ref/base so the producer of the malformed base stays visible in report.txt. */
+extern void* __fnv_F_00502430(void* actorBase);            /* TESActorBase::GetClass */
+void* __fnv_F_00884350(void* self)
+{
+    uintptr_t sv = (uintptr_t)self;
+    if (!self || sv < 0x01000000 || sv >= 0x12000000 || (sv & 3)) return 0;
+    void** vt = *(void***)self;
+    if (!vt) return 0;
+    int (*isCharacter)(void*) = (int (*)(void*))vt[0x218 / 4];
+    if (!isCharacter || !isCharacter(self)) return 0;
+    void* base = __fnv_F_007af430(self);
+    if (!base) return 0;
+    void* cls = __fnv_F_00502430(base);
+    if (!fnv_form_ptr_ok((uintptr_t)cls))
+    {
+        static int logged;
+        uintptr_t bv = (uintptr_t)base;
+        if (logged++ < 5)
+            plat_log("class: ref=%p base=%p basevt=%p formType=%d field130=%p -> %p dropped", self, base,
+                     bv >= 0x01000000 && bv < 0x12000000 ? *(void**)base : 0,
+                     bv >= 0x01000000 && bv < 0x12000000 ? __fnv_F_00401170(base) : -1,
+                     bv >= 0x01000000 && bv < 0x12000000 ? *(void**)((char*)base + 0x130) : 0, cls);
+        return 0;
+    }
+    return cls;
+}
+
+/* 0x0056fa00 TESObjectREFR::GetRotation / GetRotationMatrix (BoundIntersectsCell, ragdoll, scripts...):
+ * builds a 3x3 rotation matrix from the reference's angles. The unit that defines it declares
+ * `M3 __fastcall TESObjectREFR_GetOrientation(char*)`, so clang emits (sret=r0, this=r1); every call site
+ * declares a member function returning the matrix, so clang emits (this=r0, sret=r1). At runtime the
+ * mismatched call passed the reference as the matrix buffer and the output stack slot as `this`; the virtual
+ * check at vtable+0x40 then read [0x05050505] (SIGSEGV 0x0056FA00+0x14). Rebuild the body with the caller's
+ * convention: this=r0, out=r1; vtable slot at byte +0x100 chooses the z-only path, 0x00A59540 fills the matrix. */
+extern void __fnv_F_00a59540(void* matrix, float x, float y, float z);   /* SetRotationFromEulerXYZ */
+void __fnv_F_0056fa00(void* self, void* out)
+{
+    if (!self || !out) return;
+    uintptr_t sv = (uintptr_t)self;
+    if (sv < 0x01000000 || sv >= 0x12000000 || (sv & 3)) return;
+    void** vt = *(void***)self;
+    if (!vt) return;
+    int (*useZOnly)(void*) = (int (*)(void*))vt[0x100 / 4];
+    float x = *(float*)((char*)self + 0x24);
+    float y = *(float*)((char*)self + 0x28);
+    float z = *(float*)((char*)self + 0x2c);
+    if (useZOnly && useZOnly(self)) x = y = 0.0f;
+    __fnv_F_00a59540(out, x, y, z);
+}
+
+/* 0x0056fb10 TESObjectREFR::GetMinBounds: same struct-return ABI split as 0x0056FA00. The definition unit
+ * writes it as a free function returning NiPoint3, which GCC/ARM returns in s0-s2; every decompiled caller is
+ * a member function and passes (this=r0, out=r1). Rebuild it with the member convention: get the 3D object,
+ * read the BSBound extra data and copy its minimum point into `out`, or copy NiPoint3::ZERO (exe 0x011f426c)
+ * when there is no such extra data. */
+extern void* __fnv_F_0043fcd0(void* ref);                 /* GetReferenceType / Get3D */
+extern void* __fnv_F_0050ea90(void);                       /* BSBound_Tag */
+extern void* __fnv_F_00a5bdd0(void* object, void* tag);    /* NiAVObject::GetExtraData */
+extern void __fnv_F_0050ea10(void* bound, void* out);      /* BSBound::GetBoundMin */
+extern unsigned char __fnv_D_011f426c[];                   /* NiPoint3::ZERO */
+extern unsigned char __fnv_D_011ca3b8[];                   /* g_011ca3b8 (min-bound scratch) */
+void __fnv_F_0056fb10(void* self, void* out)
+{
+    if (!out) return;
+    void* src = __fnv_D_011f426c;
+    void* p3d = self ? __fnv_F_0043fcd0(self) : 0;
+    if (p3d)
+    {
+        void* extra = __fnv_F_00a5bdd0(p3d, __fnv_F_0050ea90());
+        if (extra) { __fnv_F_0050ea10(extra, __fnv_D_011ca3b8); src = __fnv_D_011ca3b8; }
+    }
+    memcpy(out, src, 12);
+}
+
+/* 0x00600ad0 / 0x00600b00: the IdleAnimationManager's string-map ctor and dtor were decompiled with a vtable
+ * address written as a three-character string literal "@\r`" (bytes 40 0D 60 = 0x00600D40). Storing the
+ * literal's address (0x00A8D8E9 in .rodata, a real string) into the map's first word made
+ * NiTMapBase::GetAt (0x00853130) treat the string as a vtable: [vtable+4] was the ASCII "Data" of
+ * "Data\\Sound\\Voice..." and it branched there (SIGSEGV at 0x00853130+0x20). The base ctor 0x00600FD0 already
+ * installs the correct map vtable (exe 0x0104A0D0, ELF 0x00B920D0), so keep that vtable and do not overwrite it;
+ * the dtor restores the same base vtable before calling the base dtor 0x00600D70. */
+extern void __fnv_F_00600fd0(void* self, int a, int b);
+extern void __fnv_F_00600d70(void* self);
+extern unsigned char __fnv_D_0104a0d0[];
+void* __fnv_F_00600ad0(void* self, int a, int b)
+{
+    if (!self) return 0;
+    __fnv_F_00600fd0(self, a, b);
+    *(void**)self = __fnv_D_0104a0d0;
+    return self;
+}
+void __fnv_F_00600b00(void* self)
+{
+    if (!self) return;
+    *(void**)self = __fnv_D_0104a0d0;
+    __fnv_F_00600d70(self);
+}
+
 void __fnv_F_00488350(void* self, void* ref, void* container)
 {
     if (!ref || !container) return;
@@ -513,6 +1014,48 @@ void __fnv_F_00488350(void* self, void* ref, void* container)
             *(void**)((char*)container + 8) = 0;
         }
     }
+}
+
+/* 0x004bffb0 InventoryChanges::GetOriginalContainer(): pRef ? TESObjectREFR::GetContainer(pRef) : 0.
+ * 0x004d1440 (InventoryChanges::InitLeveledItems) calls it and then walks the container, looking for entries
+ * whose object is a TESLevItem (form type 0x34), and calls PopulateContainerWithLeveledItems on levItem+0x30.
+ * That path does not pass through the 0x00488350 shim above. If the ESM's LVLO entries are still raw form IDs
+ * (0x01083E1 here - TESLevItem was loaded but its own InitItem has not run yet), Populate dereferences the raw
+ * ID as a form: [raw] is a heap word, [raw+0xE4] is outside it -> SIGSEGV at 0x00487f70+0x17C.
+ * Resolve the leveled lists of the returned container before handing it to the caller; the walk itself is
+ * unchanged. This is a strong definition over stitch's weak one, so no re-stitch is needed. */
+extern void* __fnv_F_0055d310(void* ref);                  /* TESObjectREFR::GetContainer (base's container) */
+void* __fnv_F_004bffb0(void* self)
+{
+    if (!self) return 0;
+    void* ref = *(void**)((char*)self + 4);                 /* InventoryChanges::pRef */
+    if (!ref) return 0;
+    void* container = __fnv_F_0055d310(ref);
+    if (container)
+    {
+        static int busy;                                    /* InitItem's warnings may re-enter */
+        if (!busy) { busy = 1; fnv_resolve_container_leveled(container); busy = 0; }
+    }
+    return container;
+}
+
+/* 0x00487be0 TESLeveledList::GetFormAsLeveledList(TESForm*): form types 0x2C, 0x2D, 0x34 and 0x4C embed a
+ * TESLeveledList at +0x30. PopulateContainerWithLeveledItems calls this for a nested leveled form and recurses
+ * into the result, bypassing 0x004bffb0; resolve that list here too, otherwise a nested raw LVLO causes the
+ * same crash inside the recursion. Return null (as the original does for other form types) when the component
+ * is not a real leveled list. */
+void* __fnv_F_00487be0(void* form)
+{
+    if (!form) return 0;
+    uintptr_t v = (uintptr_t)form;
+    if (v < 0x01000000 || v >= 0x12000000) return 0;
+    unsigned int type = __fnv_F_00401170(form);
+    if (type != 0x2c && type != 0x2d && type != 0x34 && type != 0x4c) return 0;
+    void* list = (char*)form + 0x30;
+    uintptr_t vt = *(uintptr_t*)list;
+    if (vt < FNV_VTABLE_BEGIN || vt >= FNV_VTABLE_END) return 0;      /* no leveled-list component */
+    fnv_resolve_leveled_list(list, form);
+    return list;
 }
 
 /* 0x00952830 PlayerCharacter::AddTopic(int topicInfo, bool sort): the weak unit definition (blk_00940000_od.cpp)
@@ -556,14 +1099,17 @@ void* __fnv_F_00464e30(void* self)
  * replaces it with the resolved TESClass*. The reference initializer runs from the object array in LoadDataFiles
  * before every actor base has had its InitItem (a placed reference can sit before its NPC in the form array), so
  * the base still holds the ID (0x801 here) and IsGuard() dereferenced it. Run the base's virtual InitItem once on
- * demand and re-read the field; a guard keeps InitItem -> ... -> GetClass recursion out. */
+ * demand and re-read the field; a guard keeps InitItem -> ... -> GetClass recursion out.
+ * A later crash (0x005F6E60+0x0) had a text pointer here: [base+0x130] was "pipb" (0x62706970), i.e. the slot
+ * was overwritten, not just a raw ID. Treat any value that is not a real form (heap + vtable in .rodata) as
+ * unresolved, and do not run InitItem on `self` unless the actor base itself is a real form. */
 extern void plat_log(const char*, ...);
 extern unsigned int __fnv_F_0084e3a0(void* form);
 void* __fnv_F_00502430(void* self)
 {
-    if (!self) return 0;
+    if (!self || !fnv_form_ptr_ok((uintptr_t)self)) return 0;
     void* p = *(void**)((char*)self + 0x130);
-    if (p && (uintptr_t)p < 0x10000)
+    if (p && !fnv_form_ptr_ok((uintptr_t)p))
     {
         static int initializing;
         if (!initializing)
@@ -575,14 +1121,15 @@ void* __fnv_F_00502430(void* self)
             initializing = 0;
             p = *(void**)((char*)self + 0x130);
         }
-        if (p && (uintptr_t)p < 0x10000)
+        if (p && !fnv_form_ptr_ok((uintptr_t)p))
         {
             static int logged;
             if (logged < 16)
             {
                 ++logged;
-                plat_log("GetClass: actor base %p (form %08X, flags %02X) still has class %p after InitItem\n", self,
-                         __fnv_F_0084e3a0(self), *(unsigned char*)((char*)self + 8), p);
+                plat_log("GetClass: actor base %p (form %08X, flags %02X) class %p vt %p after InitItem\n", self,
+                         __fnv_F_0084e3a0(self), *(unsigned char*)((char*)self + 8), p,
+                         (uintptr_t)p >= 0x01000000 && (uintptr_t)p < 0x12000000 ? *(void**)p : 0);
             }
             return 0;
         }

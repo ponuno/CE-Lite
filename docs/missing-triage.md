@@ -64,7 +64,7 @@ C (`inline`/`__forceinline`), D (`unmatched_name`), E (слот vtable-заго�
 | 37 | `__fnv_F_00ec7d40` | A | `0x00ec7d40` = `abs(int)` | **Реализовано** в `crt.c` |
 | 38 | `__fnv_F_00ec6940` | A | `0x00ec6940` = `floor(double)` (появилась в следующем прогоне) | **Реализовано** в `crt.c` |
 | 39 | `__fnv_F_00ec9e10` | A | `0x00ec9e10` = `ceil(double)` | **Реализовано** в `crt.c` |
-| 40 | `__fnv_F_00476c00` | D | `0x00476c00`, `MersenneTwister::GetRandomGenerator()`; `@fnv` в `bsrandom.cpp` не найден | Нужен адрес/реализация синглтона; пока trap возвращает `this` |
+| 40 | `__fnv_F_00476c00` | D | `0x00476c00`, `MersenneTwister::GetRandomGenerator()`; `@fnv` в `bsrandom.cpp` не найден | **Реализовано** в `shims.c`: function-local static 0x9CC байт через настоящий ctor `0x00aa5140` (mti=0x271, первое обращение сидирует от `GetTickCount`) |
 | 41 | `?Size@AIList_CreatureInit@@UAAIXZ` | D/E | слот vtable-заготовки (`AIList_CreatureInit`) | Появился после закрытия 39; проверить vtable/класс, не реализовывать заглушкой |
 
 ## Что уже исправлено в этой итерации
@@ -78,6 +78,26 @@ C (`inline`/`__forceinline`), D (`unmatched_name`), E (слот vtable-заго�
 - `__fnv_F_00eca38d` — `sprintf_s`
 - `__fnv_F_00404d80` — `strcpy_s`
 - `_delete(void*, unsigned)` — sized `operator delete`
+
+Сессия 2026-11-08 (стадия 3, после extra-data):
+- `shims.c`: разрешение LVLO в путях `0x004BFFB0`/`0x00487BE0` (raw ID `0x01083E1`);
+- `shims.c`: `MersenneTwister::GetRandomGenerator` (`0x00476C00`);
+- `shims.c`: `NiTMapBase::RemoveAll` (`0x00438AF0`) с проверкой count/table;
+- `init.c`: stand-in `BSAudio` (`DAT_011F6D98`), `bInitialized = 0`;
+- `shims.c`: проверка `TESClass*` в `0x00884350`/`0x00502430`, диапазон vtable до `0x00E78000`;
+- `shims.c`: ABI-шимы возврата структур `0x0056FA00`, `0x0056FB10`;
+- `shims.c`: vtable `IdleAnimationManager` (`0x00600AD0`/`0x00600B00`);
+- `shims.c`: `GetAt`/`SetAt` (`0x00853130`/`0x0084D310`) — **ключ сравнения передаётся значением
+  `*(node+4)`**, иначе `TESForm::GetFormByID` всегда возвращал 0;
+- `shims.c`: `BGSDefaultObjectManager::Instance` (`0x0058D680`) — статический инстанс;
+- `shims.c`: `TESDataHandler::LoadForm` (`0x004601D0`) — реконструкция + создание формы для case 89;
+- `shims.c`: `ParentCellData::GetContainingCell` — `ref+0x40`, трап закрыт;
+- `shims.c`: `GetHeadPos` (`0x00559450`) — null/low this;
+- `shims.c`: `FindIdleArrayEntry` (`0x00600700`), `ClearIdleData` (`0x00600170`),
+  `SetWeaponFiles` (`0x005FF950`) — защита от несовместимого ModelLoader;
+- `crt.c`: низкие указатели в `strcpy_s`/`strcat_s`/`strncpy_s` дают `EINVAL`;
+  `strlen`/`strcmp`/`strrchr`/`strchr`/`strstr`/`strncmp` переживают null;
+- `tools/emu/find_literal_vtables.py` — поиск класса ошибок №4 (адрес в 3-символьном литерале).
 
 `platform/src/shims.c`:
 - `__fnv_F_00469860` — `TESDataHandler::FormIDExists`

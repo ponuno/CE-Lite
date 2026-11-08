@@ -61,14 +61,42 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
 
 ## 4. Текущее состояние
 
-- Стадии 0, 1a, 1b, 2 проходят. Стадия 3 (конструктор TES + `TESDataHandler::LoadDataFiles`)
-  доходит до инициализации форм/ссылок и падает примерно через 5–7 минут.
-- Последнее падение (после правки extra-data): `TESLeveledList::PopulateContainerWithLeveledItems`
-  (`0x00487f70+0x17c`), но вызов идёт из `InventoryChanges::FUN_004d1440` (`0x004d1440`).
-  Этот путь **не** проходит через шим `0x00488350`, поэтому проверка указателя leveled-списка там
-  не срабатывает.
-- MISSING: 25 записей (см. `docs/missing-triage.md`, там же реализованные и отложенные).
-- Уже сделано (кратко):
+- **Стадия 3 пройдена: `TESDataHandler::LoadDataFiles` вернул 1**, прогон завершился нормально
+  (`exited normally`, ~349 с, FalloutNV.esm). Стадии 0, 1a, 1b, 2 и 3 проходят.
+- Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
+  при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
+  вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
+- Ошибки декомпиляции/ABI, найденные и закрытые в этой сессии (подробности — в комментариях `shims.c`):
+  - путь `InventoryChanges::InitLeveledItems` (`0x004D1440`) не проходил через шим `0x00488350`:
+    сырые LVLO-ID (`0x01083E1`) разрешаются в `0x004BFFB0`/`0x00487BE0` до `Populate`;
+  - `MersenneTwister::GetRandomGenerator` (`0x00476C00`) — singleton через настоящий ctor;
+  - `NiTMapBase::RemoveAll` (`0x00438AF0`) не доверяет битым `count`/таблице;
+  - `BSAudio` (`DAT_011F6D98`) — нулевой stand-in в `init.c`, `Ready()` = false;
+  - `Actor_GetClass`/`TESActorBase::GetClass` (`0x00884350`/`0x00502430`): класс проверяется как
+    настоящая форма (heap + vtable), диапазон vtable расширен до конца `.data` (`0x00E78000`), иначе
+    `IsGuard` вызывался на строке `"pipb"`;
+  - ABI-рассинхрон возврата структур: `0x0056FA00` (GetRotation) и `0x0056FB10` (GetMinBounds)
+    вызываются как member (`this=r0, out=r1`), а определены как free `__fastcall` (sret=r0, arg=r1);
+    шимы реализуют member-конвенцию;
+  - `IdleAnimationManager` ctor/dtor (`0x00600AD0`/`0x00600B00`): адрес vtable был записан строкой
+    `"@\r`"`; шим оставляет vtable базового ctor (`0x0104A0D0` → ELF `0x00B920D0`);
+  - `NiTMapBase::GetAt`/`SetAt` (`0x00853130`/`0x0084D310`): **важно** — `IsKeysEqual` получает
+    значение ключа `*(node+4)`, а не адрес `node+4`; проверка vtable/таблицы; раньше все поиски в
+    картах (включая `TESForm::GetFormByID`) проваливались, из-за чего шли нулевые `LoadForm`;
+  - `BGSDefaultObjectManager::Instance` (`0x0058D680`) — статический инстанс (DOBJ);
+  - `ParentCellData::GetContainingCell` (трап): `this = ref+0x18`, ячейка `ref+0x40` (`this+0x28`);
+  - `NiTListBase::GetHeadPos` (`0x00559450`): null/low `this` → пустой список (водная система ещё null);
+  - `IdleAnimationManager::FindIdleArrayEntry` (`0x00600700`): путь без `\\` больше не даёт
+    `match+1 = 1` и `strcpy_s(d=1, ...)`; `ClearIdleData` (`0x00600170`) и
+    `SetWeaponFiles` (`0x005FF950`) пока no-op — ModelLoader не отдаёт совместимый список;
+  - `TESDataHandler::LoadForm` (`0x004601D0`): реконструкция тела + создание формы для `case 89`
+    (AVIF), которую декомпиляция потеряла (`LoadForm(pOldForm = 0)`); форма добавляется в data handler;
+  - `crt.c`: `strcpy_s`/`strcat_s`/`strncpy_s` отвергают указатели ниже нулевой страницы; строковые
+    функции (`strlen`/`strcmp`/`strrchr`/`strchr`/`strstr`/`strncmp`) переживают null.
+- MISSING в финальном прогоне: 28 записей (см. `docs/missing-triage.md`); `GetRandomGenerator`,
+  `GetContainingCell` и часть CRT закрыты. Появились `_Deallocate` (`0x00411c50`/`0x0041fd80`) и
+  `0x004812f0` (поиск подстроки в ModelLoader/idle).
+- Уже сделано ранее (кратко):
   - `gen_named_traps.py`: data-символы (`?name~~3…A`) получают BSS, а не code-thunk;
     исключены `__init_array*`/`__preinit_array*`/`__fini_array*`.
   - CRT: `fabs`, `abs`, `floor`, `ceil`, `vsprintf`, `sprintf_s`, `strcpy_s`, sized `_delete`.
@@ -83,16 +111,20 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
 
 ## 5. Следующие шаги
 
-1. Разобрать `InventoryChanges::FUN_004d1440` (`0x004d1440`): откуда берётся указатель
-   leveled-списка перед `PopulateContainerWithLeveledItems`.
-2. Добавить такую же проверку/ленивое разрешение, как в `0x00488350`:
-   - `this` должен быть настоящим `TESLeveledList` (vtable в `.rodata`, не просто «в куче»);
-   - если в записях LVLO остались сырые formID — вызвать `TESLeveledList::InitItem`
-     (`0x00488570`) с владеющей формой (`self - 0x30`).
-3. Пересобрать и прогнать, разобрать следующий отчёт.
-4. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
-   `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, vtable-слоты (`slotN`, `vfn_NN`),
-   SpeedTree random, Havok-заглушки.
+1. **Стадия 3 закрыта.** Зафиксировать успех в git и перейти к следующему этапу:
+   - прогнать ту же сборку на **New 3DS** (последний прогон на железе был до fix11); проверить,
+     что эмуляторные range-проверки (`0x01000000..0x12000000`, vtable `0x00A00000..0x00E78000`)
+     соответствуют раскладке 3DS или вынести их под `#ifdef FNV_EMU`;
+   - вернуться к настоящей idle-группировке: `ClearIdleData` (`0x00600170`) и `SetWeaponFiles`
+     (`0x005FF950`) сейчас no-op, потому что ModelLoader отдаёт несовместимые списки;
+   - потоковая загрузка ESM (память 3DS: ~72 МБ свободно против ~240 МБ ESM);
+2. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
+   `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
+   (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.
+3. CTDA (условия), затем рендер на citro3d и Havok → Jolt за слоем `bhk*`.
+4. Массово исправить остальные vtable-адреса, записанные строковыми литералами (класс ошибок №4);
+   список кандидатов: `python3 tools/emu/find_literal_vtables.py /tmp/fnv_decomp/src`. Сейчас такие
+   места защищены шимами `GetAt`/`SetAt` и двумя ctors.
 5. Долгосрочно: пересшивка устаревших объектов (полный пайплайн decompcc → stitch → fnvload),
    а не только шимы.
 

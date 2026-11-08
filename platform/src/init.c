@@ -89,6 +89,14 @@ extern void __fnv_F_00aa2020(void) __attribute__((weak));
 static unsigned char s_os_globals[0x28] __attribute__((aligned(8)));
 extern unsigned char __fnv_D_011dea0c[];
 
+/* BSAudio (exe 0x011f6d98): created by the engine's audio start-up, which we do not run. Dead-actor
+ * initialization (TESObjectREFR_InitItem -> Actor::SetActorLifeState(2) -> BSAudioManager_StopMovingSounds ->
+ * ComposeMessage 0x00ADB1A0) starts with Ready(), i.e. `((BSAudio*)DAT_011f6d98)->bInitialized` at +5, and
+ * dereferenced the null global (SIGSEGV at 0x00ADB1A0+0x24). A zeroed stand-in makes every Ready() false, so
+ * audio messages are dropped instead of crashing; bInitialized stays 0 unless the real audio init runs. */
+static unsigned char s_bs_audio[0x80] __attribute__((aligned(8)));
+extern unsigned char __fnv_D_011f6d98[];
+
 void plat_run_boot(void)
 {
     if (__fnv_F_00866690 && !is_trap((const void*)__fnv_F_00866690))
@@ -106,6 +114,11 @@ void plat_run_boot(void)
     *(void**)__fnv_D_011dea0c = s_os_globals;
     *(uint32_t*)(s_os_globals + 0x10) = plat_thread_id();
     plat_log("boot: g_osGlobals stand-in %p, main thread 0x%x\n", (void*)s_os_globals, plat_thread_id());
+    if (!*(void**)__fnv_D_011f6d98)
+    {
+        *(void**)__fnv_D_011f6d98 = s_bs_audio;             /* bInitialized (+5) stays 0 */
+        plat_log("boot: BSAudio stand-in %p (not initialized; audio messages are dropped)\n", (void*)s_bs_audio);
+    }
     plat_log("boot: done\n");
 }
 

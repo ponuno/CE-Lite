@@ -250,14 +250,14 @@ int __fnv_F_00ec7ce3(void* d, size_t dsz, const void* s, size_t n)   /* memmove_
 }
 
 /* ---------------- strings ---------------- */
-size_t __fnv_F_00ec6130(const char* s) { return strlen(s); }
+size_t __fnv_F_00ec6130(const char* s) { return s ? strlen(s) : 0; }
 char*  __fnv_F_00ec6370(char* d, const char* s) { return strcpy(d, s); }
 char*  __fnv_F_00ec6380(char* d, const char* s) { return strcat(d, s); }
-int    __fnv_F_00ec6da0(const char* a, const char* b) { return strcmp(a, b); }
-char*  __fnv_F_00ec6e30(const char* s, int c) { return strrchr(s, c); }
-char*  __fnv_F_00ec7690(const char* s, int c) { return strchr(s, c); }
-char*  __fnv_F_00ec7750(const char* s, const char* t) { return strstr(s, t); }
-int    __fnv_F_00ec8a19(const char* a, const char* b, size_t n) { return strncmp(a, b, n); }
+int    __fnv_F_00ec6da0(const char* a, const char* b) { if (!a || !b) return a ? 1 : b ? -1 : 0; return strcmp(a, b); }
+char*  __fnv_F_00ec6e30(const char* s, int c) { return s ? strrchr(s, c) : 0; }
+char*  __fnv_F_00ec7690(const char* s, int c) { return s ? strchr(s, c) : 0; }
+char*  __fnv_F_00ec7750(const char* s, const char* t) { return s && t ? strstr(s, t) : 0; }
+int    __fnv_F_00ec8a19(const char* a, const char* b, size_t n) { if (!a || !b) return a ? 1 : b ? -1 : 0; return strncmp(a, b, n); }
 long   __fnv_F_00ec8d08(const char* s, char** e, int base) { return strtol(s, e, base); }
 char*  __fnv_F_00ecbf20(const char* s, const char* set) { return strpbrk(s, set); }
 char*  __fnv_F_00ecc6e6(char* s, const char* d) { return strtok(s, d); }
@@ -279,10 +279,18 @@ int _tolower(int c) { return c + 32; }   /* MSVC _tolower: no check */
 int __fnv_F_00ec86e1(int c) { return (unsigned)c < 256 && isalpha(c); }
 int __fnv_F_00ec89e9(int c) { return (unsigned)c < 256 && isalnum(c); }
 
-/* the _s functions return an errno value; on failure MSVC empties the destination */
+/* the _s functions return an errno value; on failure MSVC empties the destination.
+ * A caller that computed a bad destination (e.g. strrchr returned null and the code passed match+1 = 0x1)
+ * must not take the process down inside memcpy: treat pointers below the null page as EINVAL, like the
+ * guarded printf above. Stack/heap addresses in the emulator are far above this threshold. */
 int __fnv_F_00ec65a6(char* d, size_t dsz, const char* s)   /* strcpy_s */
 {
-    if (!d || !dsz) return EINVAL;
+    if ((uintptr_t)d < 0x00010000 || (uintptr_t)s < 0x00010000 || !d || !dsz)
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("strcpy_s: bad pointer d=%p s=%p size=%u\n", (void*)d, (void*)s, (unsigned)dsz);
+        return EINVAL;
+    }
     size_t l = strlen(s);
     if (l >= dsz) { d[0] = 0; plat_log("strcpy_s: \"%.40s\" does not fit in %u\n", s, (unsigned)dsz); return ERANGE; }
     memcpy(d, s, l + 1);
@@ -291,7 +299,12 @@ int __fnv_F_00ec65a6(char* d, size_t dsz, const char* s)   /* strcpy_s */
 int _strcpy_s(char* d, unsigned int dsz, const char* s) { return __fnv_F_00ec65a6(d, dsz, s); }
 int __fnv_F_00ec6bd2(char* d, size_t dsz, const char* s)   /* strcat_s */
 {
-    if (!d || !dsz) return EINVAL;
+    if ((uintptr_t)d < 0x00010000 || (uintptr_t)s < 0x00010000 || !d || !dsz)
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("strcat_s: bad pointer d=%p s=%p size=%u\n", (void*)d, (void*)s, (unsigned)dsz);
+        return EINVAL;
+    }
     size_t dl = strnlen(d, dsz), l = strlen(s);
     if (dl == dsz || dl + l >= dsz) { d[0] = 0; plat_log("strcat_s: does not fit in %u\n", (unsigned)dsz); return ERANGE; }
     memcpy(d + dl, s, l + 1);
@@ -301,7 +314,7 @@ void _strcat_s(char* d, unsigned dsz, const char* s) { __fnv_F_00ec6bd2(d, dsz, 
 #define _TRUNCATE ((size_t)-1)
 int __fnv_F_00ec8d5f(char* d, size_t dsz, const char* s, size_t n)   /* strncpy_s */
 {
-    if (!d || !dsz) return EINVAL;
+    if ((uintptr_t)d < 0x00010000 || (uintptr_t)s < 0x00010000 || !d || !dsz) return EINVAL;
     size_t l = strnlen(s, n == _TRUNCATE ? dsz : n);
     if (n == _TRUNCATE && l >= dsz) { memcpy(d, s, dsz - 1); d[dsz - 1] = 0; return 80; /* STRUNCATE */ }
     if (l >= dsz) { d[0] = 0; return ERANGE; }
