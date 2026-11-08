@@ -2,10 +2,12 @@
  * Keep stage 3 in step with fnvload/main.cpp. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <signal.h>
 #include <unwind.h>
 #include <string.h>
+#include "os.h"
 #if defined(__linux__) && defined(__arm__)
 #include <ucontext.h>
 #include <sys/time.h>
@@ -163,14 +165,20 @@ int main(void)
     setvbuf(stderr, NULL, _IOLBF, 0);
     start_pc_sampler();
     int stop = getenv("FNVEMU_STAGE") ? atoi(getenv("FNVEMU_STAGE")) : 3;
+#define MEM(what) plat_log("memory %s: free %u KiB, heap+vm %u KiB, heap left %u KiB, peak %u KiB\n", what, \
+                           (unsigned)(os_mem_free() >> 10), (unsigned)(os_mem_used() >> 10), \
+                           (unsigned)(os_mem_heap_left() >> 10), (unsigned)(os_mem_peak() >> 10))
+    MEM("at start");
     plat_log("-- stage 0: boot\n");                      plat_run_boot();
     plat_log("-- stage 1a: C initializers\n");           plat_run_c_init();
     plat_log("-- stage 1b: C++ initializers\n");         plat_run_static_init(0, -1);
     plat_log("-- stage 2: unit constructors\n");         plat_run_unit_ctors(0, -1);
+    MEM("after unit constructors");
     plat_log("-- done\n");
     if (stop >= 3)
     {
         plat_log("-- stage 3: TES constructor + TESDataHandler::LoadDataFiles\n");
+        MEM("before stage 3");
         fnv_hkshim_init();
         __fnv_F_00a89cc0();
         plat_log("NiMain initialised\n");
@@ -180,10 +188,14 @@ int main(void)
         __fnv_F_0044fb20(tes, "Data\\", 0, 0, 0, 0);
         __fnv_D_011dea10 = tes;
         plat_log("TES constructed; data handler = %p\n", __fnv_D_011c3f2c);
-        { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, "FalloutNV.esm"); plat_log("master file FalloutNV.esm: %p\n", mf); if (mf) __fnv_F_00471d00(mf, 1); }
+        MEM("after TES ctor");
+        { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, "FalloutNV.esm"); plat_log("master file FalloutNV.esm: %p\n", mf); if (mf) __fnv_F_00471d00(mf, 1);
+          if (!mf) { plat_log("master file NOT FOUND: skipping LoadDataFiles\n"); goto finished; } }
         int r = __fnv_F_00463070(__fnv_D_011c3f2c, 0);
         plat_log("LoadDataFiles returned %d\n", r);
+        MEM("after LoadDataFiles");
     }
+finished:
     plat_log("fnvemu: finished\n");
     _exit(0);
 }

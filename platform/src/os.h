@@ -18,6 +18,12 @@ int   os_vm_decommit(void* addr, size_t size);       /* committed pages; 0 = ok 
 void  os_vm_release(void* base, size_t size);        /* whole reservation, after decommit */
 uint64_t os_mem_total(void);                         /* memory the game may use */
 uint64_t os_mem_free(void);
+/* bytes the game committed through VirtualAlloc (its real live footprint: os_mem_free on the 3DS
+ * does not change when committed pages are mapped) and its high-water mark */
+uint64_t os_mem_used(void);
+uint64_t os_mem_peak(void);
+uint64_t os_mem_heap_left(void);                     /* bytes still free in the newlib heap (0: unknown) */
+void     os_mem_reset_peak(void);
 
 /* ---- a non-recursive lock and a condition variable ---- */
 typedef struct { uint32_t opaque[2]; } os_lock;      /* 3DS LightLock = 4 bytes, posix: pointer */

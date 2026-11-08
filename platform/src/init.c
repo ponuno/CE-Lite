@@ -113,7 +113,7 @@ void plat_run_boot(void)
         plat_log("boot: nothing to run\n");
     *(void**)__fnv_D_011dea0c = s_os_globals;
     *(uint32_t*)(s_os_globals + 0x10) = plat_thread_id();
-    plat_log("boot: g_osGlobals stand-in %p, main thread 0x%x\n", (void*)s_os_globals, plat_thread_id());
+    plat_log("boot: g_osGlobals stand-in %p, main thread 0x%x\n", (void*)s_os_globals, (unsigned)plat_thread_id());
     if (!*(void**)__fnv_D_011f6d98)
     {
         *(void**)__fnv_D_011f6d98 = s_bs_audio;             /* bInitialized (+5) stays 0 */

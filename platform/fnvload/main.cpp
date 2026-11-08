@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 extern "C" {
 void plat_log(const char* fmt, ...);
@@ -14,6 +15,10 @@ int plat_run_unit_ctors(int first, int last);
 int plat_run_c_init(void);
 void plat_run_boot(void);
 unsigned long long os_mem_free(void);
+unsigned long long os_mem_used(void);
+unsigned long long os_mem_peak(void);
+unsigned long long os_mem_heap_left(void);
+const char* os_game_root(void);
 void fnv_hkshim_init(void);
 // game functions / data used by stage 3 (linked from the stitched objects and fnv_data.o)
 void* __fnv_F_0044fb20(void* self, const char* dataDir, void* cb, void* owner, void* extra, void* user);  // the TES constructor
@@ -50,6 +55,21 @@ void* __wrap_realloc(void* p, size_t n)
 
 #define SAY(...) do { printf(__VA_ARGS__); fflush(stdout); plat_log(__VA_ARGS__); } while (0)
 
+static int is_dir(const char* p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
+static unsigned long long file_size(const char* p) { struct stat st; return stat(p, &st) == 0 ? (unsigned long long)st.st_size : 0; }
+static void root_path(char* out, size_t n, const char* tail) { snprintf(out, n, "%s%s", os_game_root(), tail); }
+static int data_dir_present(void) { char p[512]; root_path(p, sizeof p, "Data/"); return is_dir(p); }
+static unsigned long long master_size(void) { char p[512]; root_path(p, sizeof p, "Data/FalloutNV.esm"); return file_size(p); }
+
+/* live memory the game holds: newlib heap in use plus committed VirtualAlloc pages; os_mem_free on the
+ * 3DS does not move when the game takes memory, so this is the number that shows the footprint */
+static void say_mem(const char* what)
+{
+    SAY("memory %s: free %u KiB, heap+vm %u KiB, heap left %u KiB, peak %u KiB\n", what,
+        (unsigned)(os_mem_free() >> 10), (unsigned)(os_mem_used() >> 10),
+        (unsigned)(os_mem_heap_left() >> 10), (unsigned)(os_mem_peak() >> 10));
+}
+
 // returns 1 when B was pressed (run stage 3), 0 on START
 static int wait_start(const char* msg)
 {
@@ -69,7 +89,9 @@ static int wait_start(const char* msg)
 static void stage3()
 {
     SAY("-- stage 3: TES constructor + TESDataHandler::LoadDataFiles\n");
-    SAY("memory free: %u KiB\n", (unsigned)(os_mem_free() >> 10));
+    SAY("game root: %s (Data/ %s)\n", os_game_root(), data_dir_present() ? "found" : "MISSING");
+    if (data_dir_present()) SAY("master file on disk: %llu bytes\n", master_size());
+    say_mem("before stage 3");
     fnv_hkshim_init();                         // Havok memory system / base-system state stand-ins
     __fnv_F_00a89cc0();
     SAY("NiMain initialised\n");
@@ -78,10 +100,18 @@ static void stage3()
     void* tes = calloc(1, 0x400);
     __fnv_F_0044fb20(tes, "Data\\", 0, 0, 0, 0);
     __fnv_D_011dea10 = tes;                    // what the caller of the constructor does with the result
-    SAY("TES constructed; data handler = %p; memory free: %u KiB\n", __fnv_D_011c3f2c, (unsigned)(os_mem_free() >> 10));
-    { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, "FalloutNV.esm"); plat_log("master file FalloutNV.esm: %p\n", mf); if (mf) __fnv_F_00471d00(mf, 1); }
+    SAY("TES constructed; data handler = %p\n", __fnv_D_011c3f2c);
+    say_mem("after TES ctor");
+    { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, "FalloutNV.esm"); plat_log("master file FalloutNV.esm: %p\n", mf); if (mf) __fnv_F_00471d00(mf, 1);
+      if (!mf)
+      {
+          SAY("master file NOT FOUND - check %sData/ (or put the game folder in sdmc:/3ds/fnv/root.txt)\n", os_game_root());
+          SAY("skipping LoadDataFiles: without a master file it runs on an empty file list\n");
+          return;
+      } }
     int r = __fnv_F_00463070(__fnv_D_011c3f2c, 0);
-    SAY("LoadDataFiles returned %d; memory free: %u KiB\n", r, (unsigned)(os_mem_free() >> 10));
+    SAY("LoadDataFiles returned %d\n", r);
+    say_mem("after LoadDataFiles");
 }
 
 int main()
@@ -90,7 +120,7 @@ int main()
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer
     SAY("fnvload build %s %s\n", __DATE__, __TIME__);
-    SAY("memory free: %u KiB\n", (unsigned)(os_mem_free() >> 10));
+    say_mem("at start");
 
     // a moment to attach the debugger (Luma3DS Rosalina GDB server, see README): game code has not run yet
     printf("\nAttach GDB now if you want (see README),\nthen press A to start.\n");
@@ -108,11 +138,13 @@ int main()
     plat_run_c_init();
     SAY("-- stage 1b: C++ initializers (exe table)\n");
     int ran = plat_run_static_init(0, -1);
-    SAY("memory free: %u KiB; %d initializers ran\n", (unsigned)(os_mem_free() >> 10), ran);
+    SAY("%d initializers ran\n", ran);
+    say_mem("after initializers");
 
     SAY("-- stage 2: the units' own global constructors\n");
     int ctors = plat_run_unit_ctors(0, -1);
-    SAY("memory free: %u KiB; %d unit constructors ran\n", (unsigned)(os_mem_free() >> 10), ctors);
+    SAY("%d unit constructors ran\n", ctors);
+    say_mem("after unit constructors");
 
     SAY("-- done\n");
     if (wait_start("Done. Log: sdmc:/3ds/fnv/fnvplat.log"))

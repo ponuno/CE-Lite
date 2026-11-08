@@ -58,6 +58,21 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 ```
 
 - `fnvload.3dsx` → SD `/3ds/fnvload.3dsx`; игра в `sdmc:/3ds/fnv/` (`Data/FalloutNV.esm`, `Fallout.ini`).
+  Если `Data/` там нет, загрузчик берёт тестовую площадку `sdmc:/3ds/fnvplat_test/` (пишет об этом в лог).
+  Другую папку можно указать одной строкой в `sdmc:/3ds/fnv/root.txt` (путь с `/` на конце) — пересборка
+  не нужна. Журнал всегда остаётся в `sdmc:/3ds/fnv/fnvplat.log`.
+- В логе теперь есть реальный след памяти игры: `memory ...: free N KiB, heap+vm M KiB, heap left L KiB, peak P KiB`.
+  `heap+vm` — `mallinfo().uordblks` (игра выделяет через `_malloc`, т.е. newlib-кучу) плюс
+  закоммиченные страницы `VirtualAlloc`; `heap left` — свободно в куче (`fordblks`), `peak` — максимум.
+  `os_mem_free` на 3DS не меняется при маппинге страниц `svcControlMemory`, поэтому раньше он показывал
+  одно и то же число на всех стадиях; для оценки нехватки памяти смотреть на `heap+vm`/`heap left`.
+- **Важно:** MemoryManager игры в этом стартапе не инициализирует свои `VirtualAlloc`-арены
+  (`InitializeHeaps`/`Initialize` — трапы), поэтому `operator new`/`FormHeap_Allocate` уходят в
+  `_malloc` → newlib `malloc`. Значит, на 3DS узкое место — `__ctru_heap_size` (`CTRU_HEAP_SIZE`
+  в `os_3ds.c`), а не арена `VirtualAlloc`. При нехватке памяти увеличивать newlib-кучу и
+  уменьшать linear heap.
+- Если мастер-файл не найден, stage 3 теперь **не вызывает** `LoadDataFiles`: пишет `master file NOT FOUND`
+  с подсказкой про `root.txt` и выходит. Раньше пустой список файлов доводил загрузчик до падения.
 - **Важно:** объекты игры содержат `.init_array`; их конструкторы должны запускаться только из
   `plat_run_unit_ctors` после `plat_run_boot`. Правило `.initobjs.done` теперь переименовывает
   `.init_array → fnv_unit_init` во **всех** `obj/*.o` (раньше список `inputs/init_objs.txt` устаревал,
@@ -73,8 +88,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   в репозиторной копии Makefile и восстановлены 2026-11-08.
 - Адресные проверки шимов используют `#ifdef __3DS__`: text `0x00100000`, rodata/data
   `0x00996000..0x00CE9000`, heap `0x01000000..0x40000000`.
-- На железе ESM ~240 МБ при ~72 МБ свободной памяти: `LoadDataFiles` целиком в память не влезет,
-  нужна потоковая загрузка (в эмуляторе она пока не нужна).
+- Память: замер на эмуляторе (2026-11-08) — после `LoadDataFiles` игра держит **36 383 KiB**
+  (`mallinfo().uordblks`), пик тот же. То есть ESM ~240 МБ целиком в память не читается;
+  потоковая загрузка на этом этапе не нужна. Под это в `os_3ds.c` newlib-куча поднята до 72 МиБ
+  (`CTRU_HEAP_SIZE`), linear heap уменьшен до 8 МиБ (было 16/24). Если на железе `heap+vm` подойдёт
+  к 72 МиБ — поднимать до 88–92 МиБ (предел области `0x08000000..0x0E000000` — 96 МиБ вместе с linear).
 
 ## 3. Triage отчёта
 

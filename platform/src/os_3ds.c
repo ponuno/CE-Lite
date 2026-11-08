@@ -1,6 +1,7 @@
 /* os_3ds.c: the os_* backend on the 3DS (libctru). */
 #include <sys/stat.h>
 #include <3ds.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,10 +12,15 @@
  * (newlib malloc) at the start. We keep that small and use the rest as address space for
  * VirtualAlloc: a reservation takes address space, a commit maps pages with MEMOP_ALLOC.
  * The linear heap (GPU) is separate. */
-u32 __ctru_heap_size = 16u << 20;          /* newlib malloc: CRT, libctru, our handles */
-u32 __ctru_linear_heap_size = 24u << 20;   /* GPU buffers (later: textures) */
+/* Heap sizes. The game allocates every form through operator new -> MemoryManager -> _malloc, i.e. the
+ * newlib heap, so this is the budget that LoadDataFiles has to fit in. libctru maps both heaps in the
+ * 96 MiB heap area (0x08000000..0x0E000000); VM_BEGIN is where the VirtualAlloc address space starts. */
+#define CTRU_HEAP_SIZE   (72u << 20)   /* newlib malloc: CRT, libctru, our handles, the game */
+#define CTRU_LINEAR_SIZE (8u << 20)    /* GPU buffers (later: textures) */
+u32 __ctru_heap_size = CTRU_HEAP_SIZE;
+u32 __ctru_linear_heap_size = CTRU_LINEAR_SIZE;
 
-#define VM_BEGIN (OS_HEAP_AREA_BEGIN + (16u << 20))
+#define VM_BEGIN (OS_HEAP_AREA_BEGIN + CTRU_HEAP_SIZE + CTRU_LINEAR_SIZE)
 #define VM_END   OS_HEAP_AREA_END
 #define VM_PAGES ((VM_END - VM_BEGIN) / OS_PAGE)
 
@@ -57,19 +63,46 @@ void* os_vm_reserve(size_t size, size_t align)
     return r;
 }
 
+/* The game allocates through its MemoryManager, and with the heaps it initialises here that path ends in
+ * newlib malloc (`_malloc`); svcControlMemory is counted too, in case a later path uses VirtualAlloc.
+ * mallinfo().uordblks is the live heap, so the log shows the real footprint even though osGetMemRegionFree
+ * stays flat once libctru has carved the heap out of the application region. */
+static uint64_t s_committed, s_peak;
+static uint64_t mem_now(void) { return (uint64_t)mallinfo().uordblks + __atomic_load_n(&s_committed, __ATOMIC_SEQ_CST); }
+uint64_t os_mem_used(void) { return mem_now(); }
+uint64_t os_mem_heap_left(void) { return (uint64_t)mallinfo().fordblks; }
+uint64_t os_mem_peak(void)
+{
+    uint64_t now = mem_now();
+    uint64_t peak = __atomic_load_n(&s_peak, __ATOMIC_SEQ_CST);
+    while (now > peak && !__atomic_compare_exchange_n(&s_peak, &peak, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        ;
+    return __atomic_load_n(&s_peak, __ATOMIC_SEQ_CST);
+}
+void os_mem_reset_peak(void) { __atomic_store_n(&s_peak, mem_now(), __ATOMIC_SEQ_CST); }
+static void mem_committed_add(size_t size)
+{
+    uint64_t now = __atomic_add_fetch(&s_committed, size, __ATOMIC_SEQ_CST);
+    uint64_t peak = __atomic_load_n(&s_peak, __ATOMIC_SEQ_CST);
+    if (now > peak) __atomic_store_n(&s_peak, now, __ATOMIC_SEQ_CST);   /* sampling also refreshes the peak */
+}
+
 int os_vm_commit(void* addr, size_t size)
 {
     u32 out = 0;
     Result rc = svcControlMemory(&out, (u32)addr, 0, (u32)size, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE);
     if (R_FAILED(rc)) return -1;
     memset(addr, 0, size);  /* Win32 guarantees zeroed pages */
+    mem_committed_add(size);
     return 0;
 }
 
 int os_vm_decommit(void* addr, size_t size)
 {
     u32 out = 0;
-    return R_FAILED(svcControlMemory(&out, (u32)addr, 0, (u32)size, MEMOP_FREE, 0)) ? -1 : 0;
+    if (R_FAILED(svcControlMemory(&out, (u32)addr, 0, (u32)size, MEMOP_FREE, 0))) return -1;
+    __atomic_sub_fetch(&s_committed, size, __ATOMIC_SEQ_CST);
+    return 0;
 }
 
 void os_vm_release(void* base, size_t size)
@@ -149,9 +182,49 @@ uint64_t os_tick_freq(void) { return SYSCLOCK_ARM11; }
 uint64_t os_unix_ms(void) { return osGetTime() - 2208988800000ull; }
 
 /* ---- paths, log ---- */
+/* The game folder. Default sdmc:/3ds/fnv/; sdmc:/3ds/fnv/root.txt (one line, a folder ending with '/')
+ * points it at any other copy without rebuilding. If the default has no Data/ but the platform-test
+ * fixture does, use the fixture and say so: that makes a pass over the loader possible on a small SD card. */
 static const char* s_root = "sdmc:/3ds/fnv/";
-const char* os_game_root(void) { return s_root; }
-void os_set_game_root(const char* root) { s_root = root; }
+static char s_root_line[512];
+static int s_root_picked;
+
+static int dir_present(const char* p)
+{
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void pick_root(void)
+{
+    s_root_picked = 1;
+    FILE* f = fopen("sdmc:/3ds/fnv/root.txt", "rb");
+    if (f)
+    {
+        if (fgets(s_root_line, sizeof s_root_line, f))
+        {
+            size_t n = strlen(s_root_line);
+            while (n && strchr("\r\n \t", s_root_line[n - 1])) s_root_line[--n] = 0;
+            if (n && s_root_line[n - 1] != '/') { s_root_line[n++] = '/'; s_root_line[n] = 0; }
+            if (n) { s_root = s_root_line; fclose(f); return; }
+        }
+        fclose(f);
+    }
+    if (!dir_present("sdmc:/3ds/fnv/Data") && dir_present("sdmc:/3ds/fnvplat_test/Data"))
+    {
+        static const char fallback[] =
+            "fnvload: sdmc:/3ds/fnv/Data not found, using the test fixture sdmc:/3ds/fnvplat_test/\n";
+        s_root = "sdmc:/3ds/fnvplat_test/";
+        os_log_write(fallback, sizeof fallback - 1);
+    }
+}
+
+const char* os_game_root(void)
+{
+    if (!s_root_picked) pick_root();
+    return s_root;
+}
+void os_set_game_root(const char* root) { s_root = root; s_root_picked = 1; }
 
 static FILE* s_log;
 void os_log_write(const char* text, size_t len)

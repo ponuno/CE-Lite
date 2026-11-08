@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -21,11 +22,40 @@ void* os_vm_reserve(size_t size, size_t align)
     if (p + total > a + size) munmap(a + size, p + total - (a + size));
     return a;
 }
-int os_vm_commit(void* addr, size_t size) { return mprotect(addr, size, PROT_READ | PROT_WRITE); }
+/* committed-by-the-game footprint: newlib/glibc heap in use plus pages committed through VirtualAlloc
+ * (the 3DS backend reports the same pair; os_mem_free here is a fixed test value) */
+static uint64_t s_committed, s_peak;
+static uint64_t mem_now(void) { return (uint64_t)mallinfo().uordblks + __atomic_load_n(&s_committed, __ATOMIC_SEQ_CST); }
+uint64_t os_mem_used(void) { return mem_now(); }
+uint64_t os_mem_heap_left(void) { return (uint64_t)mallinfo().fordblks; }
+uint64_t os_mem_peak(void)
+{
+    uint64_t now = mem_now();
+    uint64_t peak = __atomic_load_n(&s_peak, __ATOMIC_SEQ_CST);
+    while (now > peak && !__atomic_compare_exchange_n(&s_peak, &peak, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        ;
+    return __atomic_load_n(&s_peak, __ATOMIC_SEQ_CST);
+}
+void os_mem_reset_peak(void) { __atomic_store_n(&s_peak, mem_now(), __ATOMIC_SEQ_CST); }
+static void mem_committed_add(size_t size)
+{
+    uint64_t now = __atomic_add_fetch(&s_committed, size, __ATOMIC_SEQ_CST);
+    uint64_t peak = __atomic_load_n(&s_peak, __ATOMIC_SEQ_CST);
+    if (now > peak) __atomic_store_n(&s_peak, now, __ATOMIC_SEQ_CST);
+}
+
+int os_vm_commit(void* addr, size_t size)
+{
+    if (mprotect(addr, size, PROT_READ | PROT_WRITE)) return -1;
+    mem_committed_add(size);
+    return 0;
+}
 int os_vm_decommit(void* addr, size_t size)
 {
     madvise(addr, size, MADV_DONTNEED);  /* the next commit sees zeroes again */
-    return mprotect(addr, size, PROT_NONE);
+    if (mprotect(addr, size, PROT_NONE)) return -1;
+    __atomic_sub_fetch(&s_committed, size, __ATOMIC_SEQ_CST);
+    return 0;
 }
 void os_vm_release(void* base, size_t size) { munmap(base, size); }
 uint64_t os_mem_total(void) { return 256ull << 20; }
