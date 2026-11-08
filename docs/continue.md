@@ -91,6 +91,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   `fnvload.3dsx` без ошибок. Адресные проверки вынесены в макросы `FNV_VTABLE_*`/`FNV_HEAP_*`/
   `FNV_CODE_*` (`#ifdef __3DS__`: text 0x00100000, rodata/data 0x00996000..0x00CE9000,
   heap 0x01000000..0x40000000).
+- Первый запуск на железе (08.11, 12:xx) падал **до `main`**: старый `.initobjs.done` не переименовывал
+  `.init_array` у новых объектов, и `_GLOBAL__sub_I_global_object_initializers_o2_variant` вызывал
+  `operator new` до `plat_run_boot` (data abort PC=`__fnv_F_00aa1070`, LR=`__fnv_F_00405630`).
+  Makefile теперь переименовывает `.init_array` во **всех** `obj/*.o`; в новом ELF `.init_array`
+  содержит только 3 платформенных конструктора, игра — в `fnv_unit_init`.
 - Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
   при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
   вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
