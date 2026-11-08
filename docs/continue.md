@@ -97,7 +97,9 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
   `tools/verify_boot.py` теперь также требует, чтобы `__fnv_F_0089f4e0` был
   **сильным** определением (T): иначе shim не перекрыл weak-тело юнита.
   Эмуляторный прогон предыдущей сборки (`32a908aa49ac`) завершился
-  `LoadDataFiles returned 1`; прогон с новым shim ещё идёт.
+  `LoadDataFiles returned 1`. Контрольный прогон **с новым null-player shim** тоже
+  завершился нормально: `LoadDataFiles returned 1`, `result: exited normally`.
+  Аппаратный запуск сборки `ce8db20184f3` пока не подтверждён.
   Коммит с этими изменениями: `14c1228` (`main`).
 
 ```bash
