@@ -74,9 +74,24 @@ static void say_mem(const char* what)
         (unsigned)(os_mem_heap_left() >> 10), (unsigned)(os_mem_peak() >> 10));
 }
 
+/* Opt-in unattended run: sdmc:/3ds/fnv/auto.txt skips the A/B prompts and runs stage 3 once.
+ * Useful for Azahar and for a long hardware run that should start without a person at the console. */
+static int auto_run(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/auto.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v;
+}
+
 // returns 1 when B was pressed (run stage 3), 0 on START
 static int wait_start(const char* msg)
 {
+    if (auto_run()) { SAY("%s (auto.txt: running stage 3)\n", msg); return 1; }
     printf("\n%s\nPress B for stage 3 (TES + LoadDataFiles),\nSTART to exit.\n", msg);
     while (aptMainLoop())
     {
@@ -159,6 +174,7 @@ int main()
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer
     os_log_open();                           // console is up and libctru has registered sdmc:
+    if (auto_run()) SAY("auto.txt found: no button prompts\n");
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     if (n3ds) osSetSpeedupEnable(true);       // 804 MHz + L2; no assumption about the loader's bottleneck
@@ -167,14 +183,17 @@ int main()
     say_mem("at start");
 
     // a moment to attach the debugger (Luma3DS Rosalina GDB server, see README): game code has not run yet
-    printf("\nAttach GDB now if you want (see README),\nthen press A to start.\n");
-    while (aptMainLoop())
+    if (!auto_run())
     {
-        hidScanInput();
-        if (hidKeysDown() & KEY_A) break;
-        gfxFlushBuffers();
-        gfxSwapBuffers();
-        gspWaitForVBlank();
+        printf("\nAttach GDB now if you want (see README),\nthen press A to start.\n");
+        while (aptMainLoop())
+        {
+            hidScanInput();
+            if (hidKeysDown() & KEY_A) break;
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+            gspWaitForVBlank();
+        }
     }
     SAY("-- stage 0: boot (allocator holder)\n");
     plat_run_boot();

@@ -89,17 +89,39 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
   Пользователь подтвердил (2026-11-08): это было **долгое чтение**, а не зависание.
   Счётчик чтений показывает завершённые вызовы libc, а не физические SD-операции;
   скорость чтения на железе остаётся низкой, но отдельного «зависания» здесь нет.
-- На SD записана сборка `2026-11-08T19:53:25Z-ce8db20184f3` (UTC; локально 22:53),
-  `H:\3ds\fnvload.3dsx`, 12 653 292 байт; SHA256:
-  `08529C00F405875F3B7312D0890153BC6466BE2E15ECCC662FD2403218C9A6B9`.
+
+#### Azahar: быстрый прогон настоящего 3dsx
+
+- Azahar установлен: `C:\Program Files\Azahar\azahar.exe` (2126.1.2, MXE). В
+  `%APPDATA%\Azahar\config\qt-config.ini` уже `is_new_3ds=true` и `use_cpu_jit=true`.
+- SD эмулятора: `%APPDATA%\Azahar\sdmc\`. Для прогона создана папка
+  `3ds\fnv\`, в ней `Data` — junction на `H:\3ds\fnv\Data` (ESM не копируется),
+  `Fallout.ini`, `auto.txt` и `Data\FalloutNV.esm`.
+- `auto.txt` — opt-in: `main.cpp` пропускает ожидание A/B и сразу запускает stage 3.
+  На аппаратном SD этого файла нет, поэтому поведение железной сборки не меняется.
+- Запуск: `azahar.exe %APPDATA%\Azahar\sdmc\3ds\fnvload.3dsx`.
+  Лог приложения пишется в `%APPDATA%\Azahar\sdmc\3ds\fnv\fnvplat.log`,
+  лог самого Azahar — в `%APPDATA%\Azahar\log\azahar_log.txt`.
+- Azahar ускоряет именно **I/O и CPU** (JIT + файлы на SSD), но не заменяет
+  проверку на железе: тайминги, неинициализированная память и поведение SD
+  могут отличаться. Он полезен как промежуточный слой между `fnvemu` и 3DS:
+  `fnvemu` быстрее для логики, Azahar проверяет libctru/newlib/3DS-память.
+- На SD записана сборка `2026-11-08T20:37:02Z-d7a6c15ffb95` (UTC; локально 23:37),
+  `H:\3ds\fnvload.3dsx`, 12 653 488 байт; SHA256:
+  `620053D8DB45D45D9CA6714872AC493DBC86BF109D48C3B4C529581AB6D9413D`.
   Парные ELF/map/traps — в
+  `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-08T203702Z-d7a6c15ffb95\`.
+- Предыдущая сборка `ce8db20184f3` на железе дошла до того же `LoadForm 66552`,
+  затем 33 минуты читала, прошла `MISSING #23/#24` и оставила 16 строк
+  `GetClass: actor base ... after InitItem` без `LoadDataFiles returned`.
+  Дамп к ней не приложен, поэтому причина остановки не установлена; Azahar
+  нужен, чтобы воспроизвести это за минуты, а не за 33 минуты.
+- Предыдущая сборка `ce8db20184f3` и её ELF/map/3dsx сохранены в
   `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-08T195325Z-ce8db20184f3\`.
-  `tools/verify_boot.py` теперь также требует, чтобы `__fnv_F_0089f4e0` был
-  **сильным** определением (T): иначе shim не перекрыл weak-тело юнита.
-  Эмуляторный прогон предыдущей сборки (`32a908aa49ac`) завершился
-  `LoadDataFiles returned 1`. Контрольный прогон **с новым null-player shim** тоже
-  завершился нормально: `LoadDataFiles returned 1`, `result: exited normally`.
-  Аппаратный запуск сборки `ce8db20184f3` пока не подтверждён.
+  `tools/verify_boot.py` требует, чтобы `__fnv_F_0089f4e0` был **сильным**
+  определением (T): иначе shim не перекрыл weak-тело юнита.
+  Эмуляторные прогоны (старый и с null-player shim) дали
+  `LoadDataFiles returned 1`, `result: exited normally`.
   Коммит с этими изменениями: `14c1228` (`main`).
 
 ```bash
