@@ -6,6 +6,26 @@
  * __fnv_xc_begin/__fnv_xc_end; its pointers are relocated like any other, so an entry is either a compiled
  * function or a numbered trap (code that is not compiled yet) - traps are skipped and counted. */
 #include "plat.h"
+#include <stdio.h>
+
+#ifdef __3DS__
+/* The per-slot log is what makes stages 1b/2 slow on the 3DS (tens of thousands of console + SD
+ * writes). Keep the initializers themselves, drop the per-slot lines: default quiet, verbose only
+ * when sdmc:/3ds/fnv/verbose.txt exists (needed when a crash in stage 1 must name the slot). */
+static int s_init_verbose = -1;
+static int init_verbose(void)
+{
+    if (s_init_verbose < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/verbose.txt", "rb");
+        s_init_verbose = f != NULL;
+        if (f) fclose(f);
+    }
+    return s_init_verbose;
+}
+#else
+#define init_verbose() 1
+#endif
 
 extern void (*const __fnv_xc_begin[])(void) __attribute__((weak));
 extern void (*const __fnv_xc_end[])(void) __attribute__((weak));
@@ -41,10 +61,13 @@ int plat_run_static_init(int first, int last)
         if (is_trap(f))
         {
             ++skipped_trap;
-            plat_log("static init %d/%d: %p is not compiled yet (trap #%d), skipped\n", i, total, (void*)f,
+            if (init_verbose()) plat_log("static init %d/%d: %p is not compiled yet (trap #%d), skipped\n", i, total, (void*)f,
                      (int)(((const char*)f - __fnv_traps) / 4));
             continue;
         }
+#ifdef __3DS__
+        if (init_verbose() || (i & 1023) == 0)
+#endif
         plat_log("static init %d/%d: %p\n", i, total, (void*)f);   /* the last line before a crash names the culprit */
         f();
         ++ran;

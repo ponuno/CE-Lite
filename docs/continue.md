@@ -81,6 +81,10 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   и `_GLOBAL__sub_I_global_object_initializers_o2_variant` вызывал `operator new` до инициализации
   аллокатора → data abort до `main`). Если такой краш повторился — удалить `.initobjs.done` и
   пересобрать (или `make clean`).
+- Стадии 1b/2 на 3DS замедляла не работа конструкторов, а лог каждой из 51 230 ячеек
+  (десятки тысяч записей на SD и в консоль). Теперь по умолчанию пишется только каждая 1024-я
+  ячейка; чтобы вернуть подробный лог (например, для поиска упавшего static init), создайте
+  `sdmc:/3ds/fnv/verbose.txt`. Сами инициализаторы выполняются всегда — пропускать их нельзя.
 - **Важно:** `build/imports.o` должен линковаться **как объект** (а не из `libfnvplat.a`), иначе
   `fnv_data.o` оставляет `__fnv_imp_*` UDF-ловушками. Без него первый же
   `InterlockedCompareExchange` в глобальном конструкторе падает (`PC = 0x9474e0` в старом ELF).
