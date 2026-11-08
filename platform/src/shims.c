@@ -241,10 +241,18 @@ extern int __fnv_F_00472660(void* file);                  /* TESFile::GetTESForm
 extern void* __fnv_F_00465110(unsigned int type);         /* TESDataHandler::CreateFormForType */
 extern int __fnv_F_004603b0(void* handler, void* form);   /* TESDataHandler::AddFormToDataHandler */
 extern unsigned char __fnv_D_011dea10[];                  /* g_dataHandler */
+
+/* Progress counter for the ESM pass: the watchdog in main.cpp prints it, so a hang can be told from a
+ * slow load without a debugger, and the last "LoadForm progress" line names the record type that hung. */
+volatile unsigned fnv_loadform_calls;
+volatile unsigned fnv_loadform_type;
 int __fnv_F_004601d0(void* form, void* file)
 {
     static int logged;
     int created = 0;
+    unsigned int call = ++fnv_loadform_calls;    if (file) fnv_loadform_type = (unsigned)__fnv_F_00472660(file);
+    if ((call % 200) == 0)
+        plat_log("LoadForm progress: calls=%u type=%u\n", call, (unsigned)fnv_loadform_type);
     if (!form || !file)
     {
         static int nulls;
@@ -1354,4 +1362,41 @@ int __fnv_F_004495d0(void* self, const char* key)
     int r = __fnv_F_00665f20(iface, key);
     __fnv_F_0040fba0((char*)self + 0x20);
     return r;
+}
+
+/* 0x0040fbf0 RecursiveSpinLock::BSSpinLock_Lock(char* name): same body as the exe, plus a log line
+ * after a second of spinning. A lock whose owner field was never initialised (decompiled ctors rely
+ * on the exe's zeroed pages) or whose owner thread is gone spins forever in the decompiled code;
+ * this names the owner in fnvplat.log. */
+extern void Sleep(unsigned int ms);
+extern int32_t InterlockedCompareExchange(volatile int32_t* p, int32_t xchg, int32_t cmp);
+extern uint32_t plat_thread_id(void);
+void __fnv_F_0040fbf0(void* lock, int name)
+{
+    (void)name;
+    uint32_t me = plat_thread_id();
+    volatile int32_t* owner = (volatile int32_t*)lock;
+    if ((uint32_t)*owner == me)
+    {
+        ++*(uint32_t*)((char*)lock + 4);
+        return;
+    }
+    unsigned spins = 0;
+    while (InterlockedCompareExchange(owner, (int32_t)me, 0) != 0)
+    {
+        if (spins > 10000)
+        {
+            if (spins == 10001)
+            {
+                static int logged;
+                if (logged++ < 20)
+                    plat_log("spinlock stuck: lock=%p owner=0x%x me=0x%x\n", lock, (unsigned)*owner, (unsigned)me);
+            }
+            Sleep(1);
+        }
+        else
+            Sleep(0);
+        ++spins;
+    }
+    *(uint32_t*)((char*)lock + 4) = 1;
 }

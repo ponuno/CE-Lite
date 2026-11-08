@@ -517,6 +517,10 @@ long long _time64(long long* t) { long long v = (long long)time(NULL); if (t) *t
 #ifdef FNV_EMU
 extern volatile unsigned long long fnv_io_read;
 #endif
+/* Counters the watchdog prints: growing read counters mean the loader is I/O-bound (slow SD), frozen
+ * ones mean it is stuck in code. */
+volatile unsigned fnv_read_calls;
+volatile unsigned long long fnv_read_bytes;
 unsigned __fnv_F_00aa1750(void* self, void* buf, unsigned n)
 {
     FILE* f = *(FILE**)((char*)self + 0x24);
@@ -526,6 +530,8 @@ unsigned __fnv_F_00aa1750(void* self, void* buf, unsigned n)
     if (trace) { ++s_big; plat_log("NiFile read begin: self=%p n=%u\n", self, n); }
 #endif
     unsigned got = f ? (unsigned)fread(buf, 1, n, f) : 0;
+    ++fnv_read_calls;
+    fnv_read_bytes += got;
 #ifdef __3DS__
     if (trace) plat_log("NiFile read end: got=%u\n", got);
 #endif

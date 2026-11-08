@@ -91,14 +91,27 @@ static int wait_start(const char* msg)
 /* A low-priority heartbeat: if the console stops while LoadDataFiles runs, the next watchdog line
  * separates "the whole process/scheduler is stuck" from "the main thread is blocked in one place". */
 static volatile int g_watchdog_stop;
+extern volatile unsigned fnv_loadform_calls, fnv_loadform_type;
+extern volatile unsigned fnv_wait_calls, fnv_wait_last;
+extern volatile unsigned fnv_read_calls;
+extern volatile unsigned long long fnv_read_bytes;
 static void watchdog(void*)
 {
-    unsigned n = 0;
+    unsigned n = 0, last = 0, last_wait = 0, last_read = 0;
+    unsigned long long last_bytes = 0;
     while (!g_watchdog_stop)
     {
         os_sleep_ns(5000000000LL);
         if (g_watchdog_stop) break;
-        plat_log("watchdog: alive %u\n", ++n);
+        unsigned calls = fnv_loadform_calls, waits = fnv_wait_calls, reads = fnv_read_calls;
+        unsigned long long bytes = fnv_read_bytes;
+        plat_log("watchdog: alive %u, LoadForm %u (+%u), waits %u (+%u), reads %u (+%u) %u MiB, last type %u\n",
+                 ++n, calls, calls - last, waits, waits - last_wait, reads, reads - last_read,
+                 (unsigned)(bytes >> 20), (unsigned)fnv_loadform_type);
+        last = calls;
+        last_wait = waits;
+        last_read = reads;
+        last_bytes = bytes;
     }
 }
 

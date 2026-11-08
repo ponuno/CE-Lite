@@ -179,9 +179,16 @@ BOOL ReleaseSemaphore(HANDLE h, int32_t n, int32_t* prev)
     return 1;
 }
 
+/* Counters the watchdog in main.cpp prints: they separate "the main thread is waiting on an object"
+ * from "it is spinning in game code" without a debugger. */
+volatile unsigned fnv_wait_calls;
+volatile unsigned fnv_wait_last;
+
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE* hs, BOOL all, DWORD ms)
 {
     if (!n || n > 64) { plat_set_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    ++fnv_wait_calls;
+    fnv_wait_last = (unsigned)(uintptr_t)hs[0];
 #ifdef __3DS__
     /* A hang after the last game log line is either an I/O read or one of these waits; trace the
      * first few so the last log line tells which. */
