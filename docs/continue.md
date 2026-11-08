@@ -97,6 +97,7 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
   **сильным** определением (T): иначе shim не перекрыл weak-тело юнита.
   Эмуляторный прогон предыдущей сборки (`32a908aa49ac`) завершился
   `LoadDataFiles returned 1`; прогон с новым shim ещё идёт.
+  Коммит с этими изменениями: `14c1228` (`main`).
 
 ```bash
 # из devkitPro MSYS2
