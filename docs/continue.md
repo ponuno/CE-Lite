@@ -61,7 +61,9 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   Если `Data/` там нет, загрузчик берёт тестовую площадку `sdmc:/3ds/fnvplat_test/` (пишет об этом в лог).
   Другую папку можно указать одной строкой в `sdmc:/3ds/fnv/root.txt` (путь с `/` на конце) — пересборка
   не нужна. Журнал всегда остаётся в `sdmc:/3ds/fnv/fnvplat.log`.
-- В логе теперь есть реальный след памяти игры: `memory ...: free N KiB, heap+vm M KiB, heap left L KiB, peak P KiB`.
+- `main()` на New 3DS вызывает `osSetSpeedupEnable(true)` (804 МГц + L2): stage 3 упирается в CPU
+  (разбор ESM), а не в I/O; на старом 3DS остаётся 268 МГц.
+- В логе есть след памяти игры: `memory ...: free N KiB, heap+vm M KiB, heap left L KiB, peak P KiB`.
   `heap+vm` — `mallinfo().uordblks` (игра выделяет через `_malloc`, т.е. newlib-кучу) плюс
   закоммиченные страницы `VirtualAlloc`; `heap left` — свободно в куче (`fordblks`), `peak` — максимум.
   `os_mem_free` на 3DS не меняется при маппинге страниц `svcControlMemory`, поэтому раньше он показывал

@@ -119,7 +119,11 @@ int main()
     gfxInitDefault();
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    if (n3ds) osSetSpeedupEnable(true);       // 804 MHz + L2: the ESM pass is CPU-bound
     SAY("fnvload build %s %s\n", __DATE__, __TIME__);
+    SAY("New 3DS: %s\n", n3ds ? "speedup on (804 MHz)" : "not detected (268 MHz)");
     say_mem("at start");
 
     // a moment to attach the debugger (Luma3DS Rosalina GDB server, see README): game code has not run yet
