@@ -67,12 +67,15 @@
 
 ## 4. Где остановились
 
-Цель текущего этапа: `TESDataHandler::LoadDataFiles` с настоящим FalloutNV.esm должен вернуться без падения. Чиним падение за падением.
+**Стадия 3 пройдена (2026-11-08): `TESDataHandler::LoadDataFiles` возвращает 1, эмулятор завершается
+нормально (~349 с).** Сборка для 3DS (`fnvload.3dsx`) с этими же шимами собирается без ошибок.
+Подробный список правок этой сессии и следующие шаги — в `docs/continue.md` §4–§5 и
+`docs/missing-triage.md`.
 
-Путь сейчас: `LoadDataFiles` → `0x46a370` (+0x18d8) → `0x601170` → `ResetFormData<TESNPC>` → `0x6521e0` → **конструктор BSFaceGenManager `0x650ea0`**.
-- `FACEGEN\SI.CTL` уже читается без `BAD FREE` (fix28).
-- Последнее падение: `strlen` в `NiGlobalStringTable::AddString`. Причина: `NiFixedString(const char*)` (`0x00438170`) не скомпилирован — он `__forceinline` в `bsfadenode.cpp`, а эта единица в сборку не входит.
-- Исправление: реализация в `platform/src/shims.c`, отправлена как `fnvemu_fix29.zip`. **Результат пока не получен** — следующий шаг: пользователь пересобирает (`build.sh`) и запускает (`run.sh`).
+Ключевые находки сессии: `NiTMapBase::GetAt/SetAt` передавали в `IsKeysEqual` адрес ключа вместо
+значения (из-за чего `GetFormByID` всегда возвращал 0); ABI-рассинхрон возврата структур
+(`0x0056FA00`/`0x0056FB10`); vtable, записанные строковыми литералами; `ParentCellData::
+GetContainingCell`; null-игрок в конце `LoadDataFiles`.
 
 Исправления этой сессии (zip отправлены пользователю):
 
