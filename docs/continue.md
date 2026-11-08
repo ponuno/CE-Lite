@@ -149,7 +149,12 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   `TESObjectCELL`/его `RecursiveSpinLock` не инициализируется декомпилированным ctor'ом; оригинальный
   аллокатор игры отдавал нулевые страницы, а newlib `malloc` — переиспользованную память. Исправление:
   `_malloc`/CRT `malloc` → `calloc(1, n)`, у `realloc` зануляется хвост (`crt.c`). Это же закрывает
-  класс «объект создан, но поля — мусор»; проверить control-прогоном на эмуляторе.
+  класс «объект создан, но поля — мусор»; проверено control-прогоном на эмуляторе.
+- **Зависание после этого сместилось** (спинлок больше не крутится), поэтому в watchdog добавлены
+  счётчики — по строке `watchdog: alive N, LoadForm X (+d), waits Y (+d), reads Z (+d) M MiB, last type T`
+  сразу видно причину: растёт `reads` — I/O (медленная SD); стоит `reads`, растёт `waits` — ожидание
+  объекта (дедлок с IO-потоком); стоят все — цикл в коде игры (нужен GDB). Шим
+  `BSSpinLock::Lock` (`0x0040FBF0`) при спине >1 с пишет `spinlock stuck: lock=… owner=… me=…`.
 - Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
   при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
   вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
