@@ -75,6 +75,12 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   уменьшать linear heap.
 - Если мастер-файл не найден, stage 3 теперь **не вызывает** `LoadDataFiles`: пишет `master file NOT FOUND`
   с подсказкой про `root.txt` и выходит. Раньше пустой список файлов доводил загрузчик до падения.
+- **Важно:** `platform/fnvload/tools/` — источник истины. В рабочей папке сборки
+  (`C:\Users\vasya\Downloads\fnvload\fnvload\tools\`) копия `gen_named_traps.py` устарела
+  (3376 байт вместо 5364): она делала trap-функцию из **любого** неопределённого символа, включая
+  MSVC-данные (`?gHungerStages~~3PA…A`). Чтение такого «глобала» возвращало слово инструкции
+  `0xe51fc000` → data abort (дамп 31: `InsertHungerStage`, `FAR=0xe51fc000`). Новая версия кладёт
+  данные в BSS (168 объектов). **Перед сборкой 3DS синхронизировать `tools/` из репозитория.**
 - **Важно:** объекты игры содержат `.init_array`; их конструкторы должны запускаться только из
   `plat_run_unit_ctors` после `plat_run_boot`. Правило `.initobjs.done` теперь переименовывает
   `.init_array → fnv_unit_init` во **всех** `obj/*.o` (раньше список `inputs/init_objs.txt` устаревал,
