@@ -296,18 +296,19 @@ extern void* __fnv_F_0058d760(void* self);                 /* BGSDefaultObjectMa
 extern unsigned char __fnv_D_011ca80c[];                   /* ms_pSystemUtility */
 void* __fnv_F_0058d680(void)
 {
-    static unsigned char s_dobj[0xa0] __attribute__((aligned(8)));
-    static int created;
-    static int calls;
-    if (!created)
+    void* existing = *(void**)__fnv_D_011ca80c;
+    if (existing) return existing;
+    void* memory = __fnv_F_00401000(0xa0);
+    if (!memory)
     {
-        created = 1;
-        plat_log("BGSDefaultObjectManager: creating static instance %p\n", (void*)s_dobj);
-        __fnv_F_0058d760(s_dobj);
-        *(void**)__fnv_D_011ca80c = s_dobj;
+        plat_log("BGSDefaultObjectManager: operator new(0xA0) returned null\n");
+        return 0;
     }
-    if (calls++ < 25) plat_log("BGSDefaultObjectManager: Instance -> %p\n", (void*)s_dobj);
-    return s_dobj;
+    void* object = __fnv_F_0058d760(memory);
+    if (!object) object = memory;
+    *(void**)__fnv_D_011ca80c = object;
+    plat_log("BGSDefaultObjectManager: created %p\n", object);
+    return object;
 }
 
 /* 0x00600170 IdleAnimationManager::ClearIdleData(directory, files, force): calls ModelLoader::GetModelFileList,
