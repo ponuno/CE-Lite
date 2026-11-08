@@ -154,10 +154,10 @@ static void stage3()
 
 int main()
 {
-    os_log_open();                           // libctru has registered sdmc: by now (see os_3ds.c)
     gfxInitDefault();
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer
+    os_log_open();                           // console is up and libctru has registered sdmc:
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     if (n3ds) osSetSpeedupEnable(true);       // 804 MHz + L2: the ESM pass is CPU-bound

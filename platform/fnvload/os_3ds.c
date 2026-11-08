@@ -188,6 +188,7 @@ uint64_t os_unix_ms(void) { return osGetTime() - 2208988800000ull; }
 static const char* s_root = "sdmc:/3ds/fnv/";
 static char s_root_line[512];
 static int s_root_picked;
+static int s_root_probe_allowed;   /* only after main: sdmc: is not registered during constructors */
 
 static int dir_present(const char* p)
 {
@@ -221,7 +222,9 @@ static void pick_root(void)
 
 const char* os_game_root(void)
 {
-    if (!s_root_picked) pick_root();
+    /* Before main (constructors) any stat/fopen on sdmc: crashes inside newlib's FindDevice: the
+     * device is registered by libctru later. Report the default then and probe in os_log_open. */
+    if (!s_root_picked && s_root_probe_allowed) pick_root();
     return s_root;
 }
 void os_set_game_root(const char* root) { s_root = root; s_root_picked = 1; }
@@ -232,6 +235,7 @@ void os_set_game_root(const char* root) { s_root = root; s_root_picked = 1; }
  * only from os_log_open() in main; until then lines are buffered in memory and flushed there. */
 static FILE* s_log;
 static int s_log_tried;
+static int s_console_ready;        /* consoleInit has run: stdout is a real device */
 static char s_log_buf[64 * 1024];
 static size_t s_log_n;
 
@@ -239,6 +243,10 @@ void os_log_open(void)
 {
     if (s_log_tried) return;
     s_log_tried = 1;
+    s_console_ready = 1;
+    if (s_log_n) { fwrite(s_log_buf, 1, s_log_n, stdout); fflush(stdout); }   /* lines from before main */
+    s_root_probe_allowed = 1;          /* from here on the file system may be touched */
+    if (!s_root_picked) pick_root();
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/fnv", 0777);
     s_log = fopen("sdmc:/3ds/fnv/fnvplat.log", "w");
@@ -247,7 +255,7 @@ void os_log_open(void)
 
 void os_log_write(const char* text, size_t len)
 {
-    fwrite(text, 1, len, stdout);
+    if (s_console_ready) fwrite(text, 1, len, stdout);
     if (s_log) { fwrite(text, 1, len, s_log); fflush(s_log); return; }
     if (s_log_tried) return;                       /* the file could not be opened: console only */
     size_t room = sizeof s_log_buf - s_log_n;
