@@ -6,12 +6,27 @@
 
 extern void plat_log(const char*, ...);
 
-/* Emulator link layout: .rodata 0x00A5D000..0x00D33700, .data.rel.ro 0x00D4DD40..0x00D50000,
- * .data 0x00D51000..0x00E77E68. Vtables of the exe forms are relocated into both .rodata and .data,
- * so a form/class pointer's first word must land anywhere in that whole range. (The old upper bound
- * 0x00D52000 only covered .rodata/.data.rel.ro and rejected real TESClass objects in .data.) */
+/* Address ranges for the sanity checks below. The emulator link and the 3DS ELF place the image in
+ * different regions: emulator .text 0x000101C0..0x00A5CC50, .rodata 0x00A5D000..0x00D33700, .data
+ * 0x00D51000..0x00E77E68, game heap 0x01000000..0x12000000. The New 3DS ELF (readelf -l) has text at
+ * 0x00100000..0x00995D2C, rodata 0x00996000..0x00BC7000 and data 0x00BC7000..0x00CE9000; its heap is
+ * above 0x01000000. Keep the numbers in macros so the same shims are not silently disabled by the other
+ * platform's layout. */
+#if defined(__3DS__)
+#define FNV_VTABLE_BEGIN 0x00100000u
+#define FNV_VTABLE_END   0x00d00000u
+#define FNV_HEAP_BEGIN   0x01000000u
+#define FNV_HEAP_END     0x40000000u
+#define FNV_CODE_BEGIN   0x00100000u
+#define FNV_CODE_END     0x00a00000u
+#else
 #define FNV_VTABLE_BEGIN 0x00a00000u
 #define FNV_VTABLE_END   0x00e78000u
+#define FNV_HEAP_BEGIN   0x01000000u
+#define FNV_HEAP_END     0x12000000u
+#define FNV_CODE_BEGIN   0x00010000u
+#define FNV_CODE_END     0x00a5d000u
+#endif
 
 static int fnv_heap_ptr(uintptr_t p);                     /* defined with the extra-data helpers below */
 

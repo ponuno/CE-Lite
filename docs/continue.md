@@ -63,6 +63,10 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
 
 - **Стадия 3 пройдена: `TESDataHandler::LoadDataFiles` вернул 1**, прогон завершился нормально
   (`exited normally`, ~349 с, FalloutNV.esm). Стадии 0, 1a, 1b, 2 и 3 проходят.
+- **3DS-сборка с этими шимами также проходит**: `make` в `fnvload/` (devkitARM, libctru) собрал
+  `fnvload.3dsx` без ошибок. Адресные проверки вынесены в макросы `FNV_VTABLE_*`/`FNV_HEAP_*`/
+  `FNV_CODE_*` (`#ifdef __3DS__`: text 0x00100000, rodata/data 0x00996000..0x00CE9000,
+  heap 0x01000000..0x40000000).
 - Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
   при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
   вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
