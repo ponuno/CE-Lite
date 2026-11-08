@@ -45,6 +45,24 @@ FNVEMU_TIMEOUT=900 ./run.sh "/mnt/d/SteamLibrary/steamapps/common/Fallout New Ve
 - `run.sh` пишет `report.txt` (кратко) и `run.log` (полностью).
 - Для длинных пауз можно поднять `FNVEMU_TIMEOUT`; по умолчанию 900 с.
 
+### 3DS (New 3DS)
+
+Проверено 2026-11-08: сборка с этими шимами проходит (`fnvload.3dsx`, devkitARM/libctru).
+
+```bash
+# из devkitPro MSYS2
+cd /c/Users/vasya/Downloads/fnvload/fnvload
+# синхронизировать platform/src из репозитория перед сборкой
+make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/FalloutNV.exe' \
+         UNITS='C:/Users/vasya/Downloads/units.json'
+```
+
+- `fnvload.3dsx` → SD `/3ds/fnvload.3dsx`; игра в `sdmc:/3ds/fnv/` (`Data/FalloutNV.esm`, `Fallout.ini`).
+- Адресные проверки шимов используют `#ifdef __3DS__`: text `0x00100000`, rodata/data
+  `0x00996000..0x00CE9000`, heap `0x01000000..0x40000000`.
+- На железе ESM ~240 МБ при ~72 МБ свободной памяти: `LoadDataFiles` целиком в память не влезет,
+  нужна потоковая загрузка (в эмуляторе она пока не нужна).
+
 ## 3. Triage отчёта
 
 ```bash
