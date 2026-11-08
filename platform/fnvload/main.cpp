@@ -95,6 +95,7 @@ extern volatile unsigned fnv_loadform_calls, fnv_loadform_type;
 extern volatile unsigned fnv_wait_calls, fnv_wait_last;
 extern volatile unsigned fnv_read_calls;
 extern volatile unsigned long long fnv_read_bytes;
+extern volatile unsigned fnv_read_small, fnv_read_mid, fnv_read_big;
 static void watchdog(void*)
 {
     unsigned n = 0, last = 0, last_wait = 0, last_read = 0;
@@ -105,9 +106,13 @@ static void watchdog(void*)
         if (g_watchdog_stop) break;
         unsigned calls = fnv_loadform_calls, waits = fnv_wait_calls, reads = fnv_read_calls;
         unsigned long long bytes = fnv_read_bytes;
-        plat_log("watchdog: alive %u, LoadForm %u (+%u), waits %u (+%u), reads %u (+%u) %u MiB, last type %u\n",
+        unsigned long long delta = bytes - last_bytes;
+        plat_log("watchdog: alive %u, LoadForm %u (+%u), waits %u (+%u), reads %u (+%u) %u MiB, %u KiB/s, "
+                 "size <4K %u / <64K %u / big %u, last type %u\n",
                  ++n, calls, calls - last, waits, waits - last_wait, reads, reads - last_read,
-                 (unsigned)(bytes >> 20), (unsigned)fnv_loadform_type);
+                 (unsigned)(bytes >> 20), (unsigned)(delta / 5 >> 10),
+                 (unsigned)fnv_read_small, (unsigned)fnv_read_mid, (unsigned)fnv_read_big,
+                 (unsigned)fnv_loadform_type);
         last = calls;
         last_wait = waits;
         last_read = reads;

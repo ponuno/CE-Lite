@@ -371,6 +371,12 @@ double _fabs(double x) { return fabs(x); }
 float  _logf(float x) { return logf(x); }
 
 /* ---------------- stdio: game paths ---------------- */
+/* The game reads the ESM in small chunks and newlib's default buffer is tiny (BUFSIZ), so every chunk
+ * became several SD transactions; the 3DS FS layer is the bottleneck (a few hundred KB/s for small
+ * reads). Give big read-only files a large buffer; newlib discards it on fseek, so seeking stays
+ * correct. Small files keep a modest buffer so a run does not waste memory on them. */
+#define GAME_FILE_BUFFER_BIG  (128 * 1024)
+#define GAME_FILE_BUFFER_SMALL (8 * 1024)
 static FILE* game_fopen(const char* name, const char* mode)
 {
     char path[512], m[8];
@@ -381,6 +387,13 @@ static FILE* game_fopen(const char* name, const char* mode)
     if (!plat_map_path(name, path, sizeof path)) return NULL;
     FILE* f = fopen(path, m);
     if (!f && (m[0] == 'w' || m[0] == 'a')) plat_log("fopen(%s, %s) failed: %d\n", path, mode, errno);
+    if (f && m[0] == 'r' && !strchr(m, '+'))
+    {
+        struct stat st;
+        size_t want = (stat(path, &st) == 0 && st.st_size >= (1024 * 1024)) ? GAME_FILE_BUFFER_BIG : GAME_FILE_BUFFER_SMALL;
+        void* buf = malloc(want);
+        if (buf && setvbuf(f, (char*)buf, _IOFBF, want) != 0) free(buf);
+    }
     return f;
 }
 FILE* __fnv_F_00ec9a47(const char* name, const char* mode) { return game_fopen(name, mode); }
@@ -521,6 +534,7 @@ extern volatile unsigned long long fnv_io_read;
  * ones mean it is stuck in code. */
 volatile unsigned fnv_read_calls;
 volatile unsigned long long fnv_read_bytes;
+volatile unsigned fnv_read_small, fnv_read_mid, fnv_read_big;
 unsigned __fnv_F_00aa1750(void* self, void* buf, unsigned n)
 {
     FILE* f = *(FILE**)((char*)self + 0x24);
@@ -532,6 +546,9 @@ unsigned __fnv_F_00aa1750(void* self, void* buf, unsigned n)
     unsigned got = f ? (unsigned)fread(buf, 1, n, f) : 0;
     ++fnv_read_calls;
     fnv_read_bytes += got;
+    if (n < 4096) ++fnv_read_small;
+    else if (n < 65536) ++fnv_read_mid;
+    else ++fnv_read_big;
 #ifdef __3DS__
     if (trace) plat_log("NiFile read end: got=%u\n", got);
 #endif
