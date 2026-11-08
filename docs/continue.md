@@ -68,6 +68,9 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   `fnv_data.o` оставляет `__fnv_imp_*` UDF-ловушками. Без него первый же
   `InterlockedCompareExchange` в глобальном конструкторе падает (`PC = 0x9474e0` в старом ELF).
   С `imports.o` символ становится `b InterlockedCompareExchange` (проверено `objdump`).
+- В линковке также обязательны `-Wl,--wrap=free -Wl,--wrap=realloc`: `main.cpp` подменяет их, чтобы
+  освобождение не-malloc указателей не портило heap 3DS. Оба флага и `build/imports.o` были потеряны
+  в репозиторной копии Makefile и восстановлены 2026-11-08.
 - Адресные проверки шимов используют `#ifdef __3DS__`: text `0x00100000`, rodata/data
   `0x00996000..0x00CE9000`, heap `0x01000000..0x40000000`.
 - На железе ESM ~240 МБ при ~72 МБ свободной памяти: `LoadDataFiles` целиком в память не влезет,

@@ -96,7 +96,7 @@ named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.
 	$(PREFIX)as -march=armv6k named_traps.s -o $@
 
 fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a
-	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,-Map,fnvload.map \
+	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,--wrap=free -Wl,--wrap=realloc -Wl,-Map,fnvload.map \
 	    main.o build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld \
 	    -L$(CTRU)/lib -lctru -lm -o $@
 
