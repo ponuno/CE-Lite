@@ -226,12 +226,34 @@ const char* os_game_root(void)
 }
 void os_set_game_root(const char* root) { s_root = root; s_root_picked = 1; }
 
+/* The log file lives on sdmc:, and any stdio call on a device that libctru has not registered yet
+ * crashes inside newlib's FindDevice (it indexes devoptab_list with -1). Constructors (including
+ * plat_init and a missing-function trap called from one) run before main, so the file is opened
+ * only from os_log_open() in main; until then lines are buffered in memory and flushed there. */
 static FILE* s_log;
+static int s_log_tried;
+static char s_log_buf[64 * 1024];
+static size_t s_log_n;
+
+void os_log_open(void)
+{
+    if (s_log_tried) return;
+    s_log_tried = 1;
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/fnv", 0777);
+    s_log = fopen("sdmc:/3ds/fnv/fnvplat.log", "w");
+    if (s_log && s_log_n) { fwrite(s_log_buf, 1, s_log_n, s_log); fflush(s_log); s_log_n = 0; }
+}
+
 void os_log_write(const char* text, size_t len)
 {
     fwrite(text, 1, len, stdout);
-    if (!s_log) { mkdir("sdmc:/3ds", 0777); mkdir("sdmc:/3ds/fnv", 0777); s_log = fopen("sdmc:/3ds/fnv/fnvplat.log", "w"); }
-    if (s_log) { fwrite(text, 1, len, s_log); fflush(s_log); }
+    if (s_log) { fwrite(text, 1, len, s_log); fflush(s_log); return; }
+    if (s_log_tried) return;                       /* the file could not be opened: console only */
+    size_t room = sizeof s_log_buf - s_log_n;
+    if (len > room) len = room;
+    memcpy(s_log_buf + s_log_n, text, len);
+    s_log_n += len;
 }
 
 void os_fatal_hook(void)

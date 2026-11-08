@@ -19,6 +19,7 @@ unsigned long long os_mem_used(void);
 unsigned long long os_mem_peak(void);
 unsigned long long os_mem_heap_left(void);
 const char* os_game_root(void);
+void os_log_open(void);
 int os_thread_start(void (*fn)(void*), void* arg, unsigned stack, int priority_delta, int core);
 void os_sleep_ns(long long ns);
 void fnv_hkshim_init(void);
@@ -153,6 +154,7 @@ static void stage3()
 
 int main()
 {
+    os_log_open();                           // libctru has registered sdmc: by now (see os_3ds.c)
     gfxInitDefault();
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer

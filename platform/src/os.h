@@ -55,6 +55,7 @@ uint64_t os_unix_ms(void);                           /* wall clock, ms since 197
 const char* os_game_root(void);                      /* the game folder: "sdmc:/3ds/fnv/" or $FNV_ROOT */
 void os_set_game_root(const char* root);             /* tests: another folder (ends with '/') */
 void os_log_write(const char* text, size_t len);     /* console + log file */
+void os_log_open(void);                              /* open the log file (from main, after libctru is up) */
 void os_fatal_hook(void);                            /* before abort: show the console, wait for a key */
 
 #ifdef __cplusplus
