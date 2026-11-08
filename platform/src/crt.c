@@ -145,6 +145,20 @@ int __fnv_F_00eca4a6(const char* s, const char* f, ...)
 }
 
 /* ---------------- memory ---------------- */
+/* The exe's own allocator (VirtualAlloc pools) hands out zeroed pages, and several decompiled
+ * constructors rely on that: e.g. TESObjectCELL's RecursiveSpinLock is never initialised, so with
+ * newlib/glibc malloc (recycled memory) the lock held 0x20/0x10000010 and ConstructObject spun
+ * forever in BSSpinLock::Lock. Zero every block the game allocates, and zero the grown tail. */
+size_t _msize(void* p);
+static void* game_alloc(size_t n) { return calloc(1, n ? n : 1); }
+static void* game_realloc(void* p, size_t n)
+{
+    if (!p) return game_alloc(n);
+    size_t old = _msize(p);
+    void* q = realloc(p, n ? n : 1);
+    if (q && n > old) memset((char*)q + old, 0, n - old);
+    return q;
+}
 #ifdef FNV_EMU
 /* Emulator only: remember every pointer the game's malloc/realloc returned; free() of anything else (a pool pointer, an
  * interior pointer, garbage) is logged with the call chain and skipped instead of aborting inside glibc. */
@@ -190,22 +204,20 @@ static void mt_report(void* p, const char* who)
     }
     plat_log("%s\n", line);
 }
-void* __fnv_F_00ecd1c7(size_t n) { void* p = malloc(n); mt_add(p); return p; }
+void* __fnv_F_00ecd1c7(size_t n) { void* p = game_alloc(n); mt_add(p); return p; }
 void  __fnv_F_00ecd291(void* p) { if (!p) return; if (!mt_del(p)) { mt_report(p, "free"); return; } free(p); }
 void* __fnv_F_00eccf5d(void* p, size_t n)
 {
     if (p && !mt_del(p)) { mt_report(p, "realloc"); p = NULL; }
-    void* q = realloc(p, n); mt_add(q); return q;
+    void* q = game_realloc(p, n); mt_add(q); return q;
 }
-size_t _msize(void* p);
-void* _malloc(size_t n) { void* p = malloc(n); mt_add(p); return p; }
+void* _malloc(size_t n) { void* p = game_alloc(n); mt_add(p); return p; }
 void  _free(void* p) { if (!p) return; if (!mt_del(p)) { mt_report(p, "_free"); return; } free(p); }
 #else
-void* __fnv_F_00ecd1c7(size_t n) { return malloc(n); }
+void* __fnv_F_00ecd1c7(size_t n) { return game_alloc(n); }
 void  __fnv_F_00ecd291(void* p) { free(p); }
-void* __fnv_F_00eccf5d(void* p, size_t n) { return realloc(p, n); }
-size_t _msize(void* p);
-void* _malloc(size_t n) { return malloc(n); }
+void* __fnv_F_00eccf5d(void* p, size_t n) { return game_realloc(p, n); }
+void* _malloc(size_t n) { return game_alloc(n); }
 void  _free(void* p) { free(p); }
 #endif
 

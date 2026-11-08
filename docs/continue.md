@@ -144,6 +144,12 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   - `_ReadBarrier`/`_ReadWriteBarrier` теперь настоящий `DMB` (`__atomic_thread_fence`), а не
     только compiler barrier: lock-free map на ARMv6K иначе может крутиться на устаревших данных;
   - на New 3DS вызывается `osSetSpeedupEnable(true)` (804 МГц + L2).
+- **Причина зависания (GDB, 08.11):** главный поток стоял в `BSSpinLock::Lock` (`0x0040fbf0`),
+  `r4` = спинлок; по нему `[+0]=0x20`, `[+4]=0x10000010` — мусор, а не ID живого потока.
+  `TESObjectCELL`/его `RecursiveSpinLock` не инициализируется декомпилированным ctor'ом; оригинальный
+  аллокатор игры отдавал нулевые страницы, а newlib `malloc` — переиспользованную память. Исправление:
+  `_malloc`/CRT `malloc` → `calloc(1, n)`, у `realloc` зануляется хвост (`crt.c`). Это же закрывает
+  класс «объект создан, но поля — мусор»; проверить control-прогоном на эмуляторе.
 - Последняя правка, закрывшая стадию: `PlayerCharacter::GetCharacterProgressionInfo` (`0x00464E10`)
   при `g_thePlayer == NULL` возвращает нулевой объект прогрессии (последняя строка `LoadDataFiles`
   вызывает `g_thePlayer->GetCharacterProgressionInfo()->CharacterProgression_InitializeData()`).
