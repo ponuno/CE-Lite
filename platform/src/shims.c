@@ -30,6 +30,96 @@ extern void plat_log(const char*, ...);
 
 static int fnv_heap_ptr(uintptr_t p);                     /* defined with the extra-data helpers below */
 
+/* 0x005f0b00 TESActorBase::GetHealth: `((VTableHolder*)(this + 0xb0))->vfn_4()`. The actor base's
+ * +0xb0 holder is still zero during loading; the code reads slot 0x10 from low memory and jumps to 0
+ * (LR 0x003E5938). Return 0 when the holder or its slot is not a real code pointer. */
+extern int __real___fnv_F_005f0b00(void* self);
+int __wrap___fnv_F_005f0b00(void* self)
+{
+    uintptr_t v = (uintptr_t)self;
+    if (v < FNV_HEAP_BEGIN || v >= FNV_HEAP_END || (v & 3)) return 0;
+    uintptr_t holder = *(uintptr_t*)((char*)self + 0xb0);
+    if (holder < FNV_VTABLE_BEGIN || holder >= FNV_VTABLE_END || (holder & 3)) return 0;
+    uintptr_t fn = *(uintptr_t*)(holder + 0x10);
+    if (fn < FNV_CODE_BEGIN || fn >= FNV_CODE_END) return 0;
+    return __real___fnv_F_005f0b00(self);
+}
+
+/* 0x00410020 BaseExtraList::RemoveExtra(BSExtraData*, bool). The caller passed apExtra=0x00C0E920,
+ * a zeroed .data object with no vtable; its IsPatrolling() virtual call jumped to PC 0 (LR 0x003E4E94).
+ * Reject an extra that is not a heap object with a code vtable; removing nothing is safer than a null call. */
+extern void __real___fnv_F_00410020(void* self, void* extra, int del);
+void __wrap___fnv_F_00410020(void* self, void* extra, int del)
+{
+    uintptr_t e = (uintptr_t)extra;
+    if (!e) return;
+    if (e < FNV_HEAP_BEGIN || e >= FNV_HEAP_END || (e & 3))
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("extra remove: bad extra %p, skipped\n", extra);
+        return;
+    }
+    uintptr_t vt = *(uintptr_t*)e;
+    if (vt < FNV_VTABLE_BEGIN || vt >= FNV_VTABLE_END || (vt & 3)) return;
+    uintptr_t fn = *(uintptr_t*)vt;
+    if (fn < FNV_CODE_BEGIN || fn >= FNV_CODE_END)
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("extra remove: extra %p vt %p slot %p, skipped\n", extra, (void*)vt, (void*)fn);
+        return;
+    }
+    __real___fnv_F_00410020(self, extra, del);
+}
+
+/* 0x00445a10 AnimLoader445::QueueModelAnimations. Its first action is actor->HasHealth(1); the caller
+ * passes actor=0x1bb2 (a raw field value), so the null vtable slot jumps to PC 0 before the
+ * Actor_GetCurrentWeaponAnimType wrapper below can help. Skip the whole queue for an invalid actor
+ * or model; animations are optional for the data-loading stage. */
+extern void __real___fnv_F_00445a10(void* self, void* model, int priority, int queued, void* actor, int useSkeleton, int forceSkeleton);
+void __wrap___fnv_F_00445a10(void* self, void* model, int priority, int queued, void* actor, int useSkeleton, int forceSkeleton)
+{
+    uintptr_t a = (uintptr_t)actor, m = (uintptr_t)model;
+    if (!a || a < FNV_HEAP_BEGIN || a >= FNV_HEAP_END || (a & 3))
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("anim queue: bad actor %p, skipped\n", actor);
+        return;
+    }
+    if (!m || m < FNV_HEAP_BEGIN || m >= FNV_HEAP_END || (m & 3))
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("anim queue: bad model %p, skipped\n", model);
+        return;
+    }
+    __real___fnv_F_00445a10(self, model, priority, queued, actor, useSkeleton, forceSkeleton);
+}
+
+/* 0x008a1760 Actor_GetCurrentWeaponAnimType. QueueModelAnimations reached it with this=0x1bb2
+ * (a raw field value, not an actor); reading a vtable from low memory gave a null slot and the
+ * call went to PC 0 (GDB: #1 __fnv_F_008a1760, #2 __fnv_F_00445a10). Wrap the function so only a
+ * real heap actor with a code vtable slot reaches the original body. */
+extern int __real___fnv_F_008a1760(void* self);
+int __wrap___fnv_F_008a1760(void* self)
+{
+    uintptr_t v = (uintptr_t)self;
+    if (v < FNV_HEAP_BEGIN || v >= FNV_HEAP_END || (v & 3))
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("weapon anim: bad actor %p, returning 0\n", self);
+        return 0;
+    }
+    uintptr_t vt = *(uintptr_t*)self;
+    if (vt < FNV_VTABLE_BEGIN || vt >= FNV_VTABLE_END || (vt & 3)) return 0;
+    uintptr_t fn = *(uintptr_t*)(vt + 0x22c);
+    if (fn < FNV_CODE_BEGIN || fn >= FNV_CODE_END)
+    {
+        static int logged;
+        if (logged++ < 8) plat_log("weapon anim: actor %p vt %p slot %p, returning 0\n", self, (void*)vt, (void*)fn);
+        return 0;
+    }
+    return __real___fnv_F_008a1760(self);
+}
+
 /* NiRefObject: vtable at +0, reference count at +4 */
 static inline void niref_inc(void* o) { __atomic_add_fetch((volatile int32_t*)((char*)o + 4), 1, __ATOMIC_SEQ_CST); }
 
@@ -202,7 +292,20 @@ void* __fnv_F_00600700(void* self, const char* directory, int weapon)
     __fnv_F_00406d30(match + 1, (unsigned int)left, __fnv_D_010170ec);
     void* entry = 0;
     if (__fnv_F_00853130(self, (uintptr_t)buffer, &entry) && entry)
-        return *(void**)((char*)entry + 0x38 + (size_t)weapon * 4);
+    {
+        uintptr_t e = (uintptr_t)entry;
+        if (e < 0x00C00000 || e >= 0x40000000 || (e & 3)) return 0;   /* map entry is not an object */
+        void* list = *(void**)((char*)entry + 0x38 + (size_t)weapon * 4);
+        uintptr_t v = (uintptr_t)list;
+        if (v && (v < 0x00C00000 || v >= 0x40000000 || (v & 3)))
+        {
+            static int logged;
+            if (logged++ < 8)
+                plat_log("idle: bad weapon list %p for '%s' weapon %d, using fallback\n", list, buffer, weapon);
+            return 0;                                                   /* MakeList then builds its fallback list */
+        }
+        return list;
+    }
     return 0;
 }
 
@@ -458,7 +561,21 @@ void* shim_TESNPC_GetOffsetFaceCoord(void* self)
 extern void* __fnv_F_006815c0(void* list);          /* GetItem: address of the item slot */
 extern void* __fnv_F_00726070(void* list);          /* GetNext: next list pointer */
 extern void  __fnv_F_0063f7b0(void* list);          /* RemoveHead */
-extern void  __fnv_F_00aa1460(void* p, int n);      /* operator delete */
+extern void* __fnv_F_00401000(unsigned int size);   /* game operator new */
+extern void  __fnv_F_00401030(void* p);             /* game operator delete */
+
+/* 0x00aa1460 is the operator delete used by the animation path. It is called right after the
+ * missing AnimList destructor; the run stops there. Log the first calls so a hang inside the
+ * game's MemoryManager free is distinguishable from a hang in the following code. */
+void __fnv_F_00aa1460(void* p, int n)
+{
+    (void)n;
+    static int logged;
+    int trace = logged < 20;
+    if (trace) { ++logged; plat_log("delete begin %p\n", p); }
+    if (p) __fnv_F_00401030(p);
+    if (trace) plat_log("delete end %p\n", p);
+}
 
 static int fnv_node_ok(const void* p)
 {

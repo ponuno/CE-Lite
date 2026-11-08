@@ -94,13 +94,38 @@ static BaseClassDescriptor* find_target(char* complete, CompleteObjectLocator* c
     return publics == 1 ? only : NULL;
 }
 
+#if defined(__3DS__)
+#define RT_CODE_LO 0x00100000u
+#define RT_CODE_HI 0x00a00000u
+#define RT_VT_LO   0x00100000u
+#define RT_VT_HI   0x00d00000u
+#else
+#define RT_CODE_LO 0x00010000u
+#define RT_CODE_HI 0x00a5d000u
+#define RT_VT_LO   0x00a00000u
+#define RT_VT_HI   0x00e78000u
+#endif
+
 void* __RTDynamicCast(void* inptr, int32_t VfDelta, void* SrcType, void* TargetType, BOOL isReference)
 {
     if (!inptr) return NULL;
     /* A raw form ID (e.g. 0x00134C13) or any other value below the writable image is exe code/rodata, not a C++
      * object: there is no vtable to walk. Forms created by the loader are in .data/.bss or the game heap. */
     extern char __data_start[];
-    if ((unsigned long)inptr < 0x10000 || (unsigned long)inptr < (unsigned long)__data_start) return NULL;
+    uintptr_t obj = (uintptr_t)inptr;
+    if (obj < 0x10000 || obj < (uintptr_t)__data_start || obj >= 0x40000000 || (obj & 3)) return NULL;
+    /* A corrupted object can have a pointer to a data object (e.g. libctru's defaultConsole) where its vtable
+     * belongs. Walking that as RTTI ends in an undefined-instruction jump; return null instead. */
+    uintptr_t vt = *(uintptr_t*)inptr;
+    if (vt < RT_VT_LO || vt >= RT_VT_HI || (vt & 3)) return NULL;
+    uintptr_t first = *(uintptr_t*)vt;
+    if (first < RT_CODE_LO || first >= RT_CODE_HI)
+    {
+        static int logged;
+        if (logged++ < 8)
+            plat_log("dynamic_cast: object %p has vt %p (first %p, not code), returning null\n", inptr, (void*)vt, (void*)first);
+        return NULL;
+    }
     char* complete = complete_object(inptr);
     CompleteObjectLocator* col = col_of(inptr);
     char* src = (char*)inptr - VfDelta;
