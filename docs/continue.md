@@ -354,8 +354,8 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      `TESForm::GetFormType` при `r0=0`). Это был шим `GetUsesLeveledTemplate`:
      он делал lazy-init значения `+0x24`, не проверив тип шаблона. Исправлено в
      `a440d72`: перед lazy-init проверяются типы `0x2C/0x2D`, плюс добавлен
-     null-safe `--wrap __fnv_F_00401170`. Azahar и native проходят; новая
-     сборка `a440d72e6f4c` ждёт проверки на консоли.
+     null-safe `--wrap __fnv_F_00401170`. Сборка `a440d72e6f4c` проходит
+     native, Azahar и железо (`LoadDataFiles returned 1`).
 2. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
    `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
    (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.
