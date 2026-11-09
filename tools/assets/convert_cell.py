@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Build one Fallout: New Vegas interior cell into a static 3DS scene.
+"""Build one Fallout: New Vegas cell into a static 3DS scene.
 
-Pipeline::
+Interior cells use the placed REFR list; exterior cells can additionally get
+the LAND heightmap (``--include-land``), the XCLW water plane
+(``--include-water``) and a frame radius filter.  Pipeline::
 
     FalloutNV.esm -> CELL/REFR -> base form MODL -> NIF -> REFR transform
                   -> batches grouped by texture/material -> cell.f3m

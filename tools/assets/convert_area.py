@@ -3,16 +3,16 @@
 
 The tool selects exterior cells from ``WRLD`` groups, runs ``convert_cell.py``
 for each cell with the same world-space centre/radius filter, merges the
-resulting per-cell F3M1 scenes and writes one ``area.f3m`` plus a shared
-``textures/`` tree.  Terrain, LOD and water are not converted yet; the result
-contains the static objects placed in the selected cells.
+resulting per-cell F3M1 scenes (LAND terrain, XCLW water, placed objects) and
+adds the baked level-4 terrain LOD around them.  Output is one ``area.f3m``
+plus a shared ``textures/`` tree.
 
 Example::
 
     python tools/assets/convert_area.py \
         --game "D:/.../Fallout New Vegas enplczru" \
         --cell Goodsprings --radius 3000 --out D:/fnv-area \
-        --max-texture 128 --max-normal 32
+        --max-texture 128 --max-normal 32 --lod-max-texture 64
 """
 
 from __future__ import annotations
