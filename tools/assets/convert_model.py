@@ -171,6 +171,9 @@ def main(argv: list[str] | None = None) -> int:
                 "alpha": m.material_alpha,
                 "alpha_test": m.alpha_test,
                 "alpha_threshold": m.alpha_threshold,
+                "alpha_func": m.alpha_func,
+                "blend_src": m.blend_src,
+                "blend_dst": m.blend_dst,
                 "unlit": m.unlit,
                 "two_sided": m.two_sided,
             }

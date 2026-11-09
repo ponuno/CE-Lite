@@ -32,6 +32,11 @@ typedef struct
 #define F3M_FLAG_ALPHA_TEST  0x02
 #define F3M_FLAG_TWO_SIDED   0x04
 #define F3M_ALPHA_SHIFT      8
+#define F3M_ALPHA_FUNC_SHIFT 16
+#define F3M_ALPHA_FUNC_MASK  0xF
+#define F3M_BLEND_SRC_SHIFT  20
+#define F3M_BLEND_DST_SHIFT  24
+#define F3M_BLEND_MASK       0xF
 
 typedef struct
 {
@@ -48,6 +53,8 @@ typedef struct
     bool alpha_test;
     bool two_sided;
     u8 alpha_threshold;
+    u8 alpha_func;             /* Gamebryo test function */
+    u8 blend_src, blend_dst;   /* Gamebryo AlphaFunction */
     float alpha;
     u32 tint;                  /* material colour for untextured geometry */
     Tex3DS_Texture tex3ds;
@@ -148,7 +155,34 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
     }
     *has = true;
     C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
     return t3x;
+}
+
+/* Gamebryo NiAlphaProperty test function -> PICA200 comparison. */
+static GPU_TESTFUNC alpha_test_func(u8 func)
+{
+    /* Gamebryo TestFunction: ALWAYS, LESS, EQUAL, LESSEQUAL,
+     * GREATER, NOTEQUAL, GEQUAL, NEVER. */
+    static const GPU_TESTFUNC map[8] =
+    {
+        GPU_ALWAYS, GPU_LESS, GPU_EQUAL, GPU_LEQUAL,
+        GPU_GREATER, GPU_NOTEQUAL, GPU_GEQUAL, GPU_NEVER,
+    };
+    return map[func & 7];
+}
+
+/* Gamebryo AlphaFunction -> PICA200 blend factor. */
+static GPU_BLENDFACTOR blend_factor(u8 func)
+{
+    static const GPU_BLENDFACTOR map[11] =
+    {
+        GPU_ONE, GPU_ZERO, GPU_SRC_COLOR, GPU_ONE_MINUS_SRC_COLOR,
+        GPU_DST_COLOR, GPU_ONE_MINUS_DST_COLOR, GPU_SRC_ALPHA,
+        GPU_ONE_MINUS_SRC_ALPHA, GPU_DST_ALPHA, GPU_ONE_MINUS_DST_ALPHA,
+        GPU_SRC_ALPHA_SATURATE,
+    };
+    return func < 11 ? map[func] : GPU_ONE;
 }
 
 static void fallback_tangent(float tangent[3], const float n[3])
@@ -191,6 +225,17 @@ static bool load_mesh(FILE* f, Mesh* m, const char* asset_root,
     m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
     m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
     m->alpha_threshold = (u8)((flags >> F3M_ALPHA_SHIFT) & 0xFF);
+    {
+        u8 raw = (u8)((flags >> F3M_ALPHA_FUNC_SHIFT) & F3M_ALPHA_FUNC_MASK);
+        /* Older v2 files stored 0 here; they all used GREATER. */
+        m->alpha_func = raw ? (u8)((raw - 1) & 7) : 4;
+    }
+    {
+        u8 src = (u8)((flags >> F3M_BLEND_SRC_SHIFT) & F3M_BLEND_MASK);
+        u8 dst = (u8)((flags >> F3M_BLEND_DST_SHIFT) & F3M_BLEND_MASK);
+        m->blend_src = src ? (u8)(src - 1) : 6;
+        m->blend_dst = dst ? (u8)(dst - 1) : 7;
+    }
 
     char* texpath = NULL;
     char* nrmpath = NULL;
@@ -573,9 +618,17 @@ static void draw_meshes(Cell* c, bool transparent)
         C3D_TexEnvColor(env, tint | alpha);
         if (m->unlit)
         {
-            C3D_TexEnvSrc(env, C3D_Both,
-                          m->has_texture ? GPU_TEXTURE0 : GPU_CONSTANT, 0, 0);
-            C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            if (m->has_texture)
+            {
+                /* No lighting, but keep the material alpha/tint. */
+                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            }
+            else
+            {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            }
         }
         else
         {
@@ -587,7 +640,19 @@ static void draw_meshes(Cell* c, bool transparent)
         }
         if (m->has_texture) C3D_TexBind(0, &m->tex);
 
-        C3D_AlphaTest(m->alpha_test, GPU_GREATER, m->alpha_threshold);
+        if (transparent)
+        {
+            GPU_BLENDFACTOR src = blend_factor(m->blend_src);
+            GPU_BLENDFACTOR dst = blend_factor(m->blend_dst);
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, src, dst, src, dst);
+        }
+        else
+        {
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                           GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        }
+        C3D_AlphaTest(m->alpha_test, alpha_test_func(m->alpha_func),
+                      m->alpha_threshold);
 
         C3D_BufInfo* buf = C3D_GetBufInfo();
         BufInfo_Init(buf);

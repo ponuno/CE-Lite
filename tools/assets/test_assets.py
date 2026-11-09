@@ -151,6 +151,9 @@ class F3mTests(unittest.TestCase):
         mesh.normal_texture = "textures/test/x_n.t3x"
         mesh.alpha_test = True
         mesh.alpha_threshold = 160
+        mesh.alpha_func = 6
+        mesh.blend_src = 6
+        mesh.blend_dst = 0
         mesh.two_sided = True
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "x.f3m")
@@ -160,6 +163,8 @@ class F3mTests(unittest.TestCase):
         self.assertEqual(out.normal_texture, "textures/test/x_n.t3x")
         self.assertTrue(out.alpha_test)
         self.assertEqual(out.alpha_threshold, 160)
+        self.assertEqual(out.alpha_func, 6)
+        self.assertEqual((out.blend_src, out.blend_dst), (6, 0))
         self.assertTrue(out.two_sided)
         self.assertFalse(out.unlit)
 

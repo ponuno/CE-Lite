@@ -92,6 +92,9 @@ def transform_mesh(mesh, matrix):
     out.alpha_blend = mesh.alpha_blend
     out.alpha_test = mesh.alpha_test
     out.alpha_threshold = mesh.alpha_threshold
+    out.alpha_func = mesh.alpha_func
+    out.blend_src = mesh.blend_src
+    out.blend_dst = mesh.blend_dst
     out.two_sided = mesh.two_sided
     out.unlit = mesh.unlit
     for v in mesh.vertices:
@@ -116,11 +119,13 @@ def mesh_key(mesh) -> tuple:
         alpha_mode = "opaque"
     # Alpha-test flags survive a blend material (test + blend is legal), so
     # they are part of the key instead of replacing ``alpha_mode``.
-    test = (bool(mesh.alpha_test), int(mesh.alpha_threshold)) \
-        if mesh.alpha_test else (False, 0)
+    test = (bool(mesh.alpha_test), int(mesh.alpha_threshold),
+            int(mesh.alpha_func)) if mesh.alpha_test else (False, 0, 4)
     color = tuple(round(c, 3) for c in mesh.material_color)
     alpha = round(out_alpha(mesh), 3)
-    return (texture, alpha_mode, test, normal, bool(mesh.unlit), alpha, color)
+    blend = (int(mesh.blend_src), int(mesh.blend_dst))
+    return (texture, alpha_mode, test, normal, bool(mesh.unlit), alpha, blend,
+            color)
 
 
 def unlit_textureless_glow(mesh) -> bool:
@@ -160,6 +165,9 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
             chunk.alpha_blend = mesh.alpha_blend
             chunk.alpha_test = mesh.alpha_test
             chunk.alpha_threshold = mesh.alpha_threshold
+            chunk.alpha_func = mesh.alpha_func
+            chunk.blend_src = mesh.blend_src
+            chunk.blend_dst = mesh.blend_dst
             chunk.two_sided = mesh.two_sided
             chunk.unlit = mesh.unlit
             chunks.append(chunk)
@@ -518,6 +526,9 @@ def main(argv: list[str] | None = None) -> int:
                 "alpha": m.material_alpha,
                 "alpha_test": m.alpha_test,
                 "alpha_threshold": m.alpha_threshold,
+                "alpha_func": m.alpha_func,
+                "blend_src": m.blend_src,
+                "blend_dst": m.blend_dst,
                 "two_sided": m.two_sided,
                 "unlit": m.unlit,
             }

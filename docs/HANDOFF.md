@@ -89,8 +89,11 @@ transparent-батчи не сортируются по треугольника
 
 ## Материалы: alpha test, unlit, normal maps (2026-11-09)
 
-- `NiAlphaProperty` теперь даёт не только blend, но и test + threshold
-  (бит 9, следующий байт). `NiAlphaProperty` может сочетать blend и test.
+- `NiAlphaProperty` теперь даёт не только blend, но и test + threshold +
+  test function (биты 9, 10-12, следующий байт). Функция сохраняется в F3M
+  (flags bits 16-19 как func+1; 0 = старые файлы, трактуется как GREATER) и
+  маппится в `GPU_TESTFUNC` (порядок Gamebryo и PICA200 разный). Blend и test
+  могут сочетаться.
 - `BSShaderNoLightingProperty` больше не пропускается по умолчанию: runtime
   отключает fixed-function lighting и модулирует текстуру белым.
   `--skip-unlit` оставлен для сравнения; `--include-unlit` — no-op.
@@ -122,11 +125,17 @@ transparent-батчи не сортируются по треугольника
   3 alpha-test, 1 unlit), `NovacMotelRoomQueen1` (50 батчей, 44 normal maps)
   и `QJMachineShop` (31 батч, 28 normal maps) собираются в F3M2; тесты
   `test_assets.py`/`test_cell.py` зелёные.
-- Собрано: `2026-11-09T15:12:20Z-fd001e233f9f`, `fnvload.3dsx` SHA256
-  `AB8A28831435CAB23CD82E88F8BB7CC4AE12F167FDA2B63A1A23EEFEBE31C278`.
+- Blend-режимы `NiAlphaProperty` (source/dest AlphaFunction) сохраняются в F3M
+  (flags bits 20-23/24-27 как func+1) и применяются per-mesh: аддитивные
+  эффекты (`SRC_ALPHA, ONE`) больше не рисуются как обычный alpha-blend.
+- Unlit-textured модулируется константой (материальная alpha/tint),
+  unlit-untextured — `GPU_REPLACE`; мип-фильтр текстур — linear.
+- Собрано: `2026-11-09T15:27:10Z-1d3ffc90b36d`, `fnvload.3dsx` SHA256
+  `463DB8258E1205FE71450DD5949AB8EB0C205CE88A040FA08408CD6089862C0A`.
   `cells.f3m` (v2, 3 380 882 байт) и текстуры разложены в `D:/fnv-cells` и
-  Azahar SD; `fnvload.3dsx` — в Azahar. `H:` была отключена при сборке —
-  на карту и на железо ещё не скопировано.
+  Azahar SD; `fnvload.3dsx`/`fnvviewer.3dsx` — в Azahar. В Azahar Ranch
+  проверен: обои, пол и окна на месте, белой заливки нет. `H:` была отключена
+  при сборке — на карту и на железо ещё не скопировано.
 
 
 

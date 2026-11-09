@@ -145,6 +145,9 @@ class Mesh:
         self.alpha_blend = False
         self.alpha_test = False
         self.alpha_threshold = 128
+        self.alpha_func = 4              # Gamebryo test func, 4 = GREATER
+        self.blend_src = 6               # Gamebryo AlphaFunction: SRC_ALPHA
+        self.blend_dst = 7               # INV_SRC_ALPHA
         self.two_sided = False
         self.unlit = False
         self.transform = identity()
@@ -442,6 +445,9 @@ class NifFile:
         alpha_blend = False
         alpha_test = False
         alpha_threshold = 128
+        alpha_func = 4
+        blend_src = 6
+        blend_dst = 7
         two_sided = False
         unlit = False
         for prop in props:
@@ -464,6 +470,9 @@ class NifFile:
                 alpha_threshold = r.u8()
                 alpha_blend = bool(flags & 0x0001)
                 alpha_test = bool(flags & 0x0200)
+                alpha_func = (flags >> 10) & 0x7
+                blend_src = (flags >> 1) & 0xF
+                blend_dst = (flags >> 5) & 0xF
             elif block.type == "NiStencilProperty":
                 r = block.reader(self.data)
                 self._net(r)
@@ -474,7 +483,8 @@ class NifFile:
                 _tex, _nrm, prop_unlit = self._shader_property(block)
                 unlit = unlit or prop_unlit
         return (alpha, color, emissive, alpha_blend, alpha_test,
-                alpha_threshold, two_sided, unlit)
+                alpha_threshold, alpha_func, blend_src, blend_dst,
+                two_sided, unlit)
 
 
     # ---- scene walk ----
@@ -520,7 +530,8 @@ class NifFile:
                     self._textures_for_shape(props)
                 (mesh.material_alpha, mesh.material_color,
                  mesh.material_emissive, mesh.alpha_blend,
-                 mesh.alpha_test, mesh.alpha_threshold,
+                 mesh.alpha_test, mesh.alpha_threshold, mesh.alpha_func,
+                 mesh.blend_src, mesh.blend_dst,
                  mesh.two_sided, mesh.unlit) = self._material(props)
                 for i, v in enumerate(vertices):
                     mesh.vertices.append(transform_point(mesh.transform, v))

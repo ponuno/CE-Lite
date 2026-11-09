@@ -17,7 +17,10 @@ Layout (little-endian, version 2)::
         u32 index_count
         f32 color[4]                 # RGB tint + alpha (alpha < 1 = transparent)
         u32 flags                    # bit0 unlit, bit1 alpha-test, bit2 two-sided,
-                                     # bits 8..15 alpha-test threshold
+                                     # bits 8..15 alpha-test threshold,
+                                     # bits 16..19 Gamebryo test func + 1,
+                                     # bits 20..23 blend src + 1,
+                                     # bits 24..27 blend dst + 1
         u32 texture_length
         u32 normal_length
         char texture[texture_length] # UTF-8, "/" separators; empty = untextured
@@ -58,7 +61,12 @@ CELL_HEADER = struct.Struct("<I6f5fI")   # name_len, bounds_min/max, eye, yaw, p
 FLAG_UNLIT = 0x01
 FLAG_ALPHA_TEST = 0x02
 FLAG_TWO_SIDED = 0x04
-ALPHA_SHIFT = 8
+ALPHA_SHIFT = 8          # bits 8..15: threshold
+ALPHA_FUNC_SHIFT = 16    # bits 16..19: Gamebryo test func + 1 (0 = legacy)
+ALPHA_FUNC_MASK = 0xF
+BLEND_SRC_SHIFT = 20     # bits 20..23: Gamebryo AlphaFunction source
+BLEND_DST_SHIFT = 24     # bits 24..27: Gamebryo AlphaFunction destination
+BLEND_MASK = 0xF
 
 
 class F3MError(Exception):
@@ -107,6 +115,21 @@ class F3MMesh:
     def alpha_threshold(self):
         return (self.flags >> ALPHA_SHIFT) & 0xFF
 
+    @property
+    def alpha_func(self):
+        raw = (self.flags >> ALPHA_FUNC_SHIFT) & ALPHA_FUNC_MASK
+        return ((raw - 1) & 0x7) if raw else 4
+
+    @property
+    def blend_src(self):
+        raw = (self.flags >> BLEND_SRC_SHIFT) & BLEND_MASK
+        return (raw - 1) if raw else 6
+
+    @property
+    def blend_dst(self):
+        raw = (self.flags >> BLEND_DST_SHIFT) & BLEND_MASK
+        return (raw - 1) if raw else 7
+
 
 def _flags(mesh) -> int:
     flags = 0
@@ -115,6 +138,12 @@ def _flags(mesh) -> int:
     if getattr(mesh, "alpha_test", False):
         flags |= FLAG_ALPHA_TEST | (
             (int(getattr(mesh, "alpha_threshold", 128)) & 0xFF) << ALPHA_SHIFT)
+        flags |= (((int(getattr(mesh, "alpha_func", 4)) + 1) & ALPHA_FUNC_MASK)
+                  << ALPHA_FUNC_SHIFT)
+    flags |= (((int(getattr(mesh, "blend_src", 6)) + 1) & BLEND_MASK)
+              << BLEND_SRC_SHIFT)
+    flags |= (((int(getattr(mesh, "blend_dst", 7)) + 1) & BLEND_MASK)
+              << BLEND_DST_SHIFT)
     if getattr(mesh, "two_sided", False):
         flags |= FLAG_TWO_SIDED
     return flags

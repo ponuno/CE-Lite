@@ -24,7 +24,8 @@ import nif
 def make_mesh(name="m", texture="textures/a.dds", vertices=3,
               material_alpha=1.0, alpha_blend=False, alpha_test=False,
               unlit=False, normal_texture=None, alpha_threshold=128,
-              two_sided=False, material_emissive=(0.0, 0.0, 0.0)):
+              two_sided=False, material_emissive=(0.0, 0.0, 0.0),
+              alpha_func=4, blend_src=6, blend_dst=7):
     mesh = nif.Mesh()
     mesh.name = name
     mesh.texture = texture
@@ -33,6 +34,9 @@ def make_mesh(name="m", texture="textures/a.dds", vertices=3,
     mesh.alpha_blend = alpha_blend
     mesh.alpha_test = alpha_test
     mesh.alpha_threshold = alpha_threshold
+    mesh.alpha_func = alpha_func
+    mesh.blend_src = blend_src
+    mesh.blend_dst = blend_dst
     mesh.unlit = unlit
     mesh.normal_texture = normal_texture
     mesh.two_sided = two_sided
@@ -124,12 +128,14 @@ class GroupTests(unittest.TestCase):
                       alpha_threshold=64),
             make_mesh("test2", "textures/a.dds", alpha_test=True,
                       alpha_threshold=128),
+            make_mesh("test3", "textures/a.dds", alpha_test=True,
+                      alpha_threshold=64, alpha_func=6),
         ]
         out = convert_cell.group_meshes(meshes)
-        self.assertEqual(len(out), 5)
+        self.assertEqual(len(out), 6)
         self.assertEqual(sum(1 for m in out if m.unlit), 1)
         self.assertEqual(sum(1 for m in out if m.normal_texture), 1)
-        self.assertEqual(sum(1 for m in out if m.alpha_test), 2)
+        self.assertEqual(sum(1 for m in out if m.alpha_test), 3)
 
     def test_unlit_textureless_glow_detection(self):
         glow = make_mesh("UshomRmWindow01:4", texture=None, unlit=True,
@@ -140,6 +146,15 @@ class GroupTests(unittest.TestCase):
         self.assertTrue(convert_cell.unlit_textureless_glow(glow))
         self.assertFalse(convert_cell.unlit_textureless_glow(marker))
         self.assertFalse(convert_cell.unlit_textureless_glow(dark))
+
+    def test_separates_blend_modes(self):
+        out = convert_cell.group_meshes([
+            make_mesh("glass", alpha_blend=True, blend_src=6, blend_dst=7),
+            make_mesh("glow", alpha_blend=True, blend_src=6, blend_dst=0),
+        ])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(sorted((m.blend_src, m.blend_dst) for m in out),
+                         [(6, 0), (6, 7)])
 
     def test_separates_alpha_values(self):
         out = convert_cell.group_meshes([

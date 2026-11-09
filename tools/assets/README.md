@@ -150,7 +150,8 @@ per cell:
   слот 1 normal map;
 - `BSShaderNoLightingProperty` — FileName glow-карты, флаг `unlit`;
 - `NiMaterialProperty` — alpha и цвет;
-- `NiAlphaProperty` — blend (bit 0), test (bit 9), threshold (следующий байт);
+- `NiAlphaProperty` — blend (bit 0), source/dest AlphaFunction (bits 1-4/5-8),
+  test (bit 9), test function (bits 10-12), threshold (следующий байт);
 - `NiStencilProperty` — two-sided.
 
 Если нормалей или UV нет, подставляются `(0,0,1)` и `(0,0)`. Неизвестные
@@ -208,7 +209,10 @@ per mesh:
     u32 vertex_count, u32 index_count
     f32 color[4]                  # RGB + alpha (alpha < 1 = transparent)
     u32 flags                     # bit0 unlit, bit1 alpha test, bit2 two-sided,
-                                  # bits 8..15 alpha-test threshold
+                                  # bits 8..15 alpha-test threshold,
+                                  # bits 16..19 Gamebryo test func + 1,
+                                  # bits 20..23 blend src + 1,
+                                  # bits 24..27 blend dst + 1
     u32 texture_length
     u32 normal_length
     char texture[texture_length]  # путь .t3x от asset root; пусто = без текстуры
@@ -218,8 +222,9 @@ per mesh:
 ```
 
 `color[3] < 1.0` — alpha-blended batch: runtime рисует opaque первыми, затем
-transparent с `C3D_AlphaBlend`, без записи depth. Alpha-test-биты применяются
-через `C3D_AlphaTest(GPU_GREATER, threshold)` и могут сочетаться с blend.
+transparent без записи depth. Blend source/dest берутся из `NiAlphaProperty`
+(включая аддитивные `SRC_ALPHA, ONE`). Alpha-test-биты применяются через
+`C3D_AlphaTest` с исходной Gamebryo test function и могут сочетаться с blend.
 Unlit-батчи рисуются без fixed-function lighting. Normal map подключается к
 texture unit 1; PICA200 lighting unit делает per-pixel bump по
 касательному пространству, tangent считается конвертером и хранится в
