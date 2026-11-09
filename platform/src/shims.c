@@ -201,11 +201,13 @@ int __fnv_F_00853130(void* self, uintptr_t key, void** out)
                                    vt ? vt[1] : 0, vt ? vt[2] : 0);
         return 0;
     }
-    unsigned int index = ((unsigned int (*)(void*, uintptr_t))vt[1])(self, key);
+    /* A map whose constructor has not run (or was skipped) has bucket count 0. Do not call KeyToHashIndex
+     * then: the folded hash divides by the bucket count and raises SIGFPE before the bounds check below. */
     void** table = *(void***)((char*)self + 8);
-    if (!table || (uintptr_t)table < 0x00010000) return 0;
     unsigned int buckets = *(unsigned int*)((char*)self + 4);
-    if (buckets && index >= buckets) return 0;
+    if (!buckets || !table || (uintptr_t)table < 0x00010000) return 0;
+    unsigned int index = ((unsigned int (*)(void*, uintptr_t))vt[1])(self, key);
+    if (index >= buckets) return 0;
     void* node = table[index];
     if (key >= 0x34 && key <= 0x40)
     {
@@ -228,6 +230,15 @@ int __fnv_F_00853130(void* self, uintptr_t key, void** out)
     return 0;
 }
 
+/* 0x006c6a60 GetIndexForKey: `key % size`. A map whose constructor did not run (or was skipped) has size 0;
+ * the ARM integer division then raises SIGFPE inside the loader (NavMeshInfoMap::LoadNavMeshInfoMap). Return
+ * bucket 0 for an empty map; initialised maps keep the original modulo. */
+unsigned int __fnv_F_006c6a60(void* self, unsigned int key)
+{
+    unsigned int size = self ? *(unsigned int*)((char*)self + 4) : 0;
+    return size ? key % size : 0;
+}
+
 /* 0x0084d310 NiTMapBase::SetAt for the bool-valued instantiations (folded body). Same guard as GetAt: if the
  * constructor stored a text address in the vtable slot, do not branch through it; the map simply stays empty.
  * The body mirrors the original: vt[1]=KeyToHashIndex, vt[2]=IsKeysEqual, vt[5]=NewItem (+0x14), vt[3]=
@@ -244,11 +255,12 @@ void __fnv_F_0084d310(void* self, uintptr_t key, uintptr_t value)
                                    vt ? vt[1] : 0, vt ? vt[2] : 0);
         return;
     }
-    unsigned int index = ((unsigned int (*)(void*, uintptr_t))vt[1])(self, key);
+    /* Same guard as GetAt: an uninitialised map has zero buckets and its hash divides by zero. */
     void** table = *(void***)((char*)self + 8);
-    if (!table || (uintptr_t)table < 0x00010000) return;
     unsigned int buckets = *(unsigned int*)((char*)self + 4);
-    if (buckets && index >= buckets) return;
+    if (!buckets || !table || (uintptr_t)table < 0x00010000) return;
+    unsigned int index = ((unsigned int (*)(void*, uintptr_t))vt[1])(self, key);
+    if (index >= buckets) return;
     void* node = table[index];
     while (node)
     {
@@ -268,6 +280,40 @@ void __fnv_F_0084d310(void* self, uintptr_t key, uintptr_t value)
     *(void**)item = table[index];
     table[index] = item;
     *(unsigned int*)((char*)self + 0xc) += 1;
+}
+
+/* 0x00844700 NiTMapBase<unsigned,unsigned>::SetAt. The unit body dereferences the bucket table without
+ * checking it; NavMeshInfoMap's constructor is one of the units that does not build, so the map is all
+ * zeroes and the first bucket read faults. Guard the same layout as the folded SetAt below and store a
+ * 4-byte value at node+8. */
+void __fnv_F_00844700(void* self, unsigned int key, unsigned int value)
+{
+    if (!self) return;
+    void** vt = *(void***)self;
+    unsigned int size = *(unsigned int*)((char*)self + 4);
+    void** table = *(void***)((char*)self + 8);
+    if (!vt || !size || !table || (uintptr_t)table < 0x00010000) return;
+    unsigned int index = ((unsigned int (*)(void*, unsigned int))vt[1])(self, key);
+    if (index >= size) return;
+    void* node = table[index];
+    while (node)
+    {
+        uintptr_t nv = (uintptr_t)node;
+        if (nv < 0x01000000 || nv >= 0x12000000 || (nv & 3)) return;
+        if (((int (*)(void*, unsigned int, unsigned int))vt[2])(self, key, *(unsigned int*)((char*)node + 4)))
+        {
+            *(unsigned int*)((char*)node + 8) = value;
+            return;
+        }
+        node = *(void**)node;
+    }
+    void* item = ((void* (*)(void*))vt[5])(self);
+    if (!item) return;
+    ((void (*)(void*, void*, unsigned int, unsigned int))vt[3])(self, item, key, value);
+    table = *(void***)((char*)self + 8);
+    *(void**)item = table[index];
+    table[index] = item;
+    *(unsigned int*)((char*)self + 12) += 1;
 }
 
 /* 0x00600700 IdleAnimationManager::FindIdleArrayEntry(directory, weapon): builds "<folder>\\IdleAnims" and
@@ -1558,12 +1604,20 @@ void __fnv_F_0040fbf0(void* lock, int name)
 }
 
 /* The unit holding FormHeap_Allocate (0x00401000) is the AI middle-high process unit, which does not compile
- * for Clang yet; start-up calls this allocator first, so forward it to the game's real heap as the original does. */
+ * for Clang yet; start-up calls this allocator first, so forward it to the game's real heap as the original does.
+ *
+ * The game constructs forms with `new`, whose first step is this allocator, and the decompiled constructors rely
+ * on the member storage being zero (TESRace::ResetFormData, for instance, walks the FaceGenMatrix vectors without
+ * initialising them). The original form heap only ever grows into fresh zero pages during load; when a block is
+ * reused, its old contents make those vectors look valid and std::vector::resize walks a stale range. Zero every
+ * block here so a reused allocation behaves like the fresh one. */
 extern void* __fnv_F_00401020(void);                          /* MemoryManager::Instance */
 extern void* __fnv_F_00aa3e40(void* manager, unsigned int size); /* MemoryManager::DoHeapAlloc */
 void* __fnv_F_00401000(unsigned int size)
 {
-    return __fnv_F_00aa3e40(__fnv_F_00401020(), size);
+    void* memory = __fnv_F_00aa3e40(__fnv_F_00401020(), size);
+    if (memory) memset(memory, 0, size);
+    return memory;
 }
 /* 0x00460ff0 is the folded getter `return this + 0x148`: GetFurnitureMarkerData and TESDataHandler's
  * GetBGSExplosionList share the address in the exe (identical code). The units that define it do not compile
@@ -1571,6 +1625,58 @@ void* __fnv_F_00401000(unsigned int size)
 __attribute__((weak)) void* __fnv_F_00460ff0(void* self)
 {
     return (char*)self + 0x148;
+}
+
+/* 0x004353a0 scalar deleting destructor of ExtraXTarget (the unit comment says the class emits it).
+ * Clang did not emit the ??_G body, so the vtable slot is a trap; call the destructor and operator delete
+ * with the same body as the working old object. */
+extern void __fnv_F_004353d0(void* self);     /* ~ExtraXTarget */
+void* __fnv_F_004353a0(void* self, int flags)
+{
+    __fnv_F_004353d0(self);
+    if (flags & 1) __fnv_F_00401030(self);
+    return self;
+}
+
+/* 0x0067c420 scalar deleting destructor of TESPatrolPackageData. Clang only emits ??_G when a `delete`
+ * expression is compiled in the unit; the new packagedatapatrol.cpp does not, so the vtable slot stayed a
+ * named trap and PkgLoad::LoadFromFile executed it. The old working object shows the body: call the
+ * destructor, then operator delete when bit 0 is set. */
+extern void __fnv_F_0067c490(void* self);     /* ~TESPatrolPackageData */
+extern void __fnv_F_00401030(void* p);        /* operator delete */
+void* __fnv_F_0067c420(void* self, int flags)
+{
+    __fnv_F_0067c490(self);
+    if (flags & 1) __fnv_F_00401030(self);
+    return self;
+}
+
+/* 0x00740940 TESRegionLoadHandler::GetRegionDataManager: reads a pointer from TESDataHandler + 0x624. The
+ * 2026-11-09 TESDataHandler class layout has more members before that slot, so the value there is not a
+ * TESRegionDataManager and TESRegion::Load's virtual ApplyEntry call jumps into string data (PC was ASCII).
+ * Region data is not needed to finish LoadDataFiles: return a dummy manager whose vtable slots are no-ops. */
+typedef void (*fnv_region_fn)(void);
+static void fnv_region_noop(void) {}
+static fnv_region_fn fnv_region_vtable[16];
+static struct { fnv_region_fn* vt; } fnv_region_dummy;
+void* __fnv_F_00740940(void* self)
+{
+    (void)self;
+    if (!fnv_region_dummy.vt)
+    {
+        for (int i = 0; i < 16; ++i) fnv_region_vtable[i] = fnv_region_noop;
+        fnv_region_dummy.vt = fnv_region_vtable;
+    }
+    return &fnv_region_dummy;
+}
+
+/* 0x00923000 TESAmmoInitCalls::TESAmmo_GetAmmoEffectList: `return this + 0xd4`. The unit that defines it
+ * (fallout/ai/middlehighprocess.cpp) does not compile for Clang, so the call became a named trap.
+ * TESAmmo::LoadForm then passed the trap's stale r0 (the form type, 41 = 'AMMO') to
+ * BSSimpleList<InventoryStackRecord*>::RemoveAll, which dereferenced it as a list node. */
+void* __fnv_F_00923000(void* self)
+{
+    return (char*)self + 0xd4;
 }
 
 /* FaceGen stream open (0x00ac5540) lives in a unit that does not compile yet. During data loading the facegen

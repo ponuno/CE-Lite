@@ -172,6 +172,15 @@ int main(void)
     plat_log("-- stage 0: boot\n");                      plat_run_boot();
     plat_log("-- stage 1a: C initializers\n");           plat_run_c_init();
     plat_log("-- stage 1b: C++ initializers\n");         plat_run_static_init(0, -1);
+    /* The units' global constructors build Gamebryo objects (shaders, string tables) that need the Havok
+     * memory stand-ins, NiMain (its static string table) and the NiFile subsystem. The original game does this
+     * before it creates any of those objects; stage 2 runs before stage 3, so initialise them here. */
+    plat_log("-- shared subsystems: Havok stand-ins, NiMain, NiFile\n");
+    fnv_hkshim_init();
+    __fnv_F_00a89cc0();
+    plat_log("NiMain initialised\n");
+    __fnv_F_00aa7eb0();
+    plat_log("IO subsystem initialised\n");
     plat_log("-- stage 2: unit constructors\n");         plat_run_unit_ctors(0, -1);
     MEM("after unit constructors");
     plat_log("-- done\n");
@@ -179,12 +188,10 @@ int main(void)
     {
         plat_log("-- stage 3: TES constructor + TESDataHandler::LoadDataFiles\n");
         MEM("before stage 3");
-        fnv_hkshim_init();
-        __fnv_F_00a89cc0();
-        plat_log("NiMain initialised\n");
-        __fnv_F_00aa7eb0();
-        plat_log("IO subsystem initialised\n");
-        void* tes = calloc(1, 0x400);
+        /* TESDataHandler grew past 0x400: TESRegion::Load reads pRegionDataManager at +0x624. A short
+         * calloc let that field land in the adjacent heap block (a string pointer) and the virtual
+         * ApplyEntry call jumped into data. Keep the object zeroed and large enough for the whole class. */
+        void* tes = calloc(1, 0x2000);
         __fnv_F_0044fb20(tes, "Data\\", 0, 0, 0, 0);
         __fnv_D_011dea10 = tes;
         plat_log("TES constructed; data handler = %p\n", __fnv_D_011c3f2c);

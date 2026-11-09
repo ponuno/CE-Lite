@@ -2,19 +2,30 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
-## Обновление upstream (2026-11-09, в работе)
+## Обновление upstream (2026-11-09, stage 3 восстановлен)
 
 - Актуальный `fnv_decomp` `91e1b6e8d8bb` собран заново: **2887 из 2989** unit'ов
-  (decompcc -> stitch -> dataextract -> make). Сборка `093fea050e45`.
-- **Stage 3 в fnvemu доходит до `LoadDataFiles`**: TES-конструктор, сканирование
-  `Data\*.esm`, инициализация магии. Падает в конструкторе `BGSChangeFlags`
-  (`0x008c71b0`: `this` пришёл равным 4) — несоответствие ABI в decomp-исходнике
-  staging-блока, не в платформе.
-- **Временно пропущен `CreateDefaultTopics()`** в `InitializeMagicSystem`: таблица
-  editor ID из образа exe приходит в map как не-C-строка, и map копирует мегабайты.
-  Вернуть после разбора layout'а таблицы.
-- Локальные правки upstream (заголовки, порядок специализаций, ABI-места):
-  `tools/decompcc/fork-patches/0100-upstream-2026-11-09-build-fixes.patch`.
+  (decompcc -> stitch -> dataextract -> make). Сборка `039b65ba23c9`
+  (`2026-11-09T12:19:48Z`).
+- **Stage 3 снова проходит на обоих стендах:**
+  - native `fnvemu`: `LoadDataFiles returned 1`, `fnvemu: finished`,
+    `result: exited normally`, 191 с;
+  - Azahar (3DS): `LoadDataFiles returned 1`, `Stage 3 finished (464.6 s)`,
+    следом stage 4 дорисовал тестовую модель.
+- Причина серии падений — **потерянные при upstream-переименованиях обходы**, а не
+  отдельные баги. Сравнение старых рабочих объектов (`fnvload/fnvload/obj`) с
+  новыми показало, что ABI-патч `FNV_VSLOT_THIS` для виртуальных аллокаторов не
+  перенесён на новые имена: `AllocateZeroedMemory` снова читал размер из `this`
+  (vtable-указатель `0xC5B520`), поэтому каждый `AddString` выедал ~12.9 МиБ и
+  stage 3 падал в `memset(NULL)`. Возврат: `tools/decompcc/forkfix/vslot_this.py`.
+- Остальные guard'ы/обходы, добавленные после аудита:
+  `tools/decompcc/forkfix/stage3_guards.py` (facegen reset, null `g_thePlayer` в
+  `SortTopicList`/`CharacterProgression_InitializeData`), `platform/src/shims.c`
+  (FormHeap zeroing, `TESDataHandler` 0x400→0x2000 в `main.cpp`/`emu_main.c`,
+  dummy region manager, map `buckets==0`, `??_G` для `ExtraXTarget` и
+  `TESPatrolPackageData`, `TESAmmo_GetAmmoEffectList`).
+- Локальные правки upstream: `tools/decompcc/fork-patches/0100-upstream-2026-11-09-build-fixes.patch`
+  плюс два скрипта выше (запускать после `0100`).
 - Запуск отладчика: путь к игре в `run.sh` **обязательно в кавычках** (пробелы в
   `Fallout New Vegas enplczru`); иначе `FNV_ROOT` обрезается и master file «не найден».
 
@@ -113,6 +124,18 @@
 Коммиты: `ce8b872`, `9bc15f4`, `e09fd30`, `2674b97`, `a440d72` (и более ранние — в `git log`).
 
 ## Как повторить
+
+### Возврат обходов после upstream
+
+```bash
+python tools/decompcc/forkfix/vslot_this.py --decomp /path/to/fnv_decomp
+python tools/decompcc/forkfix/stage3_guards.py --decomp /path/to/fnv_decomp
+```
+
+Оба скрипта идемпотентны (`--check` показывает изменения без записи). После них
+пересобрать затронутые unit'ы (`bsniallocator.cpp`, `nistandardallocator.cpp`,
+`bsfacegenmanager.cpp`, `tesrace.cpp`, `tesdatahandler.cpp`), сшить их через
+`merge-one.py` и пересобрать платформу. Признак успеха — `LoadDataFiles returned 1`.
 
 ### 3DS
 

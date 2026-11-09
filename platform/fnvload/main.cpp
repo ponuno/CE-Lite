@@ -147,7 +147,9 @@ static void stage3()
     SAY("game root: %s (Data/ %s)\n", os_game_root(), data_dir_present() ? "found" : "MISSING");
     if (data_dir_present()) SAY("master file on disk: %llu bytes\n", master_size());
     say_mem("before stage 3");
-    void* tes = calloc(1, 0x400);
+    /* TESDataHandler grew past 0x400: TESRegion::Load reads pRegionDataManager at +0x624. A short calloc
+     * let that field land in the adjacent heap block and the virtual ApplyEntry call jumped into data. */
+    void* tes = calloc(1, 0x2000);
     __fnv_F_0044fb20(tes, "Data\\", 0, 0, 0, 0);
     __fnv_D_011dea10 = tes;                    // what the caller of the constructor does with the result
     SAY("TES constructed; data handler = %p\n", __fnv_D_011c3f2c);
