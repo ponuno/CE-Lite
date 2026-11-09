@@ -152,15 +152,21 @@ transparent-батчи не сортируются по треугольника
 - `--max-refs` теперь оставляет **ближайшие** REFR, а не первые по порядку ESM.
 - Stage 4 порядок: `area.f3m` → `cells.f3m` → `cell.f3m` → `scene.f3m`.
   Чтобы вернуться к интерьерам, удалить/переименовать `area.f3m`.
-- Тест Goodsprings (`--radius 1500 --max-refs 60 --max-texture 128
-  --max-normal 32`): 30 батчей, 46 978 вершин, 88 080 треугольников,
-  `area.f3m` 2 598 764 байт, linear free 6 775 808 → 3 284 608; в Azahar
-  грузится без ошибок. Камера видит кластер объектов, но **terrain/LOD/water
-  не конвертируются**, поэтому объекты «висят» без земли — это следующий шаг.
+- **Terrain:** читаются `LAND`/`VHGT`, `LTEX.TNAM` → `TXST.TX00` (базовая
+  текстура). Высота: `VHGT.offset * 8 + сумма signed byte deltas` (проверено
+  по REFR z Goodsprings/Primm/Novac; вариант `offset + delta*8` даёт
+  неверный масштаб). На ячейку строится сетка 33×33 (128 юнитов), нормали
+  считаются из высот, UV тайлятся (`--land-uv`, по умолчанию 16).
+  `convert_area` включает terrain по умолчанию, `--no-land` отключает.
+- Тест Goodsprings с terrain (`--radius 1500 --max-refs 60 --max-texture 128
+  --max-normal 32`): 31 батч, 48 067 вершин, 90 128 треугольников,
+  `area.f3m` 2 659 049 байт, linear free 6 775 808 → 3 202 432; в Azahar
+  видна земля с объектами, без ошибок. Пока это **одна ячейка 4096×4096** —
+  края площадки видны; LOD/water и соседние ячейки ещё не подключены.
 - Сборка: `2026-11-09T15:41:55Z-030eb086c5cb`, SHA256
-  `1FBD7E2AEB3340F2FED9DCB7EE866386E288C043028ADAA4C2E6C123DE811508`.
-  `area.f3m`/`camera.txt`/текстуры и `fnvload.3dsx` разложены в `D:/fnv-area`,
-  `H:/3ds/fnvviewer` и Azahar SD.
+  `1FBD7E2AEB3340F2FED9DCB7EE866386E288C043028ADAA4C2E6C123DE811508`
+  (runtime уже умеет `area.f3m`). Ассеты с terrain: `D:/fnv-area-land`,
+  разложены в `H:/3ds/fnvviewer` и Azahar SD.
 
 
 
@@ -385,9 +391,10 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
    нужны ли правки камеры/материалов. Быстрый прогон с `FalloutNV.min.esm`
    и `master.txt` на железе ещё не проверен — ожидается ~минута вместо 15.
 2. **Материалы готовы и проверены на железе** (alpha test, unlit, normal maps;
-   см. раздел выше). Exterior: первый `area.f3m` работает; следующий шаг —
-   terrain/LOD/water и подгрузка ячеек по позиции камеры. Instancing не даёт
-   выигрыша, пока ячейка укладывается в 5–50 draw calls.
+   см. раздел выше). Exterior: `area.f3m` с terrain работает на одной ячейке;
+   следующий шаг — несколько соседних ячеек, постраничная/LOD-земля, water и
+   подгрузка по позиции камеры. Instancing не даёт выигрыша, пока ячейка
+   укладывается в 5–50 draw calls.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
 4. Если железо снова упадёт: прислать `fnvplat.log` + дамп Luma, разобрать
    `tools/emu/luma_dump.py ... fnvload.elf`. Воспроизвести в Azahar

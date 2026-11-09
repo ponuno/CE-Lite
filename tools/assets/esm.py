@@ -65,6 +65,11 @@ MODEL_RECORD_TYPES = {
 }
 ACTOR_RECORD_TYPES = {b"CREA", b"NPC_"}
 WORLD_RECORD_TYPES = {b"WRLD"}
+LAND_RECORD_TYPES = {b"LAND"}
+LAND_TEXTURE_TYPES = {b"LTEX"}
+TEXTURE_SET_TYPES = {b"TXST"}
+LAND_GRID = 33
+LAND_DELTA_SCALE = 8.0
 
 CELL_FLAG_INTERIOR = 0x0001
 CELL_SIZE = 4096.0          # Fallout 3/NV exterior cell size in game units
@@ -208,6 +213,34 @@ class CellInfo:
         return f"CellInfo({self.edid!r}, 0x{self.form_id:08X}{grid})"
 
 
+class LandInfo:
+    __slots__ = ("cell_id", "flags", "heights", "normals",
+                 "base_texture_id", "texture_set_id", "texture")
+
+    def __init__(self, cell_id: int):
+        self.cell_id = cell_id
+        self.flags = 0
+        self.heights: list[float] = []
+        self.normals: list[tuple[float, float, float]] | None = None
+        self.base_texture_id: int | None = None   # LTEX form
+        self.texture_set_id: int | None = None    # LTEX.TNAM -> TXST
+        self.texture: str | None = None
+
+    @property
+    def has_heights(self) -> bool:
+        return len(self.heights) == LAND_GRID * LAND_GRID
+
+    def min_height(self) -> float:
+        return min(self.heights) if self.heights else 0.0
+
+    def max_height(self) -> float:
+        return max(self.heights) if self.heights else 0.0
+
+    def __repr__(self) -> str:
+        return (f"LandInfo(cell 0x{self.cell_id:08X}, "
+                f"heights={len(self.heights)}, texture={self.texture!r})")
+
+
 class EsmFile:
     def __init__(self, path: str):
         self.path = path
@@ -217,6 +250,10 @@ class EsmFile:
         self.forms: dict[int, FormInfo] = {}
         self.worlds: dict[int, str] = {}
         self.worlds_by_edid: dict[str, int] = {}
+        self.lands: dict[int, LandInfo] = {}
+        self.land_textures: dict[int, int] = {}     # LTEX -> TXST
+        self.texture_sets: dict[int, str] = {}      # TXST -> TX00 path
+        self.bad_records: list[str] = []
         self._refs_by_cell: dict[int, list[RefInfo]] = {}
         self._unknown_ref_cells = 0
         self._scan()
@@ -230,6 +267,7 @@ class EsmFile:
                 raise EsmError(f"{self.path}: file is too short")
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 self._scan_range(mm, 0, size, None, top=True)
+        self._resolve_land_textures()
 
     def _scan_range(self, buf, start: int, end: int, cell_id: int | None,
                     top: bool = False, world_id: int | None = None) -> None:
@@ -266,17 +304,41 @@ class EsmFile:
             if top and form_id == 0 and sig == b"TES4":
                 self.header_flags = flags
             if (sig in (b"CELL", b"REFR", b"ACHR")
-                    or sig in MODEL_RECORD_TYPES or sig in WORLD_RECORD_TYPES):
-                data = self._record_data(buf, body, rsize, flags)
+                    or sig in MODEL_RECORD_TYPES or sig in WORLD_RECORD_TYPES
+                    or sig in LAND_RECORD_TYPES or sig in LAND_TEXTURE_TYPES
+                    or sig in TEXTURE_SET_TYPES):
+                try:
+                    data = self._record_data(buf, body, rsize, flags)
+                except EsmError as exc:
+                    # One corrupt compressed record must not kill the whole
+                    # file scan (seen in vanilla FalloutNV.esm: LAND 0x150FC0).
+                    self.bad_records.append(
+                        f"{sig.decode('ascii', 'replace')} "
+                        f"0x{form_id:08X}: {exc}")
+                    p = body + rsize
+                    continue
                 if sig == b"CELL":
                     self._handle_cell(form_id, data, world_id)
                 elif sig in (b"REFR", b"ACHR"):
                     self._handle_ref(sig, form_id, flags, data, cell_id)
                 elif sig == b"WRLD":
                     self._handle_world(form_id, data)
+                elif sig == b"LAND":
+                    self._handle_land(form_id, data, cell_id)
+                elif sig == b"LTEX":
+                    self._handle_land_texture(form_id, data)
+                elif sig == b"TXST":
+                    self._handle_texture_set(form_id, data)
                 else:
                     self._handle_form(sig, form_id, data)
             p = body + rsize
+
+    def _resolve_land_textures(self) -> None:
+        for land in self.lands.values():
+            txst = self.land_textures.get(land.base_texture_id or 0)
+            land.texture_set_id = txst
+            if txst is not None:
+                land.texture = self.texture_sets.get(txst)
 
     @staticmethod
     def _record_data(buf, body: int, rsize: int, flags: int) -> bytes:
@@ -355,6 +417,65 @@ class EsmFile:
             self.worlds[form_id] = edid
             self.worlds_by_edid[edid.lower()] = form_id
 
+    def _handle_land_texture(self, form_id: int, data: bytes) -> None:
+        if form_id == 0:
+            return
+        # LTEX.TNAM is the form ID of the TXST texture set, not a file name.
+        for stype, payload in parse_subrecords(data):
+            if stype == b"TNAM" and len(payload) >= 4:
+                self.land_textures[form_id] = _u32(payload, 0)
+                break
+
+    def _handle_texture_set(self, form_id: int, data: bytes) -> None:
+        if form_id == 0:
+            return
+        for stype, payload in parse_subrecords(data):
+            if stype in (b"TX00", b"MODL"):
+                path = _cstring(payload)
+                if path:
+                    self.texture_sets[form_id] = path
+                    break
+
+    def _handle_land(self, form_id: int, data: bytes,
+                     cell_id: int | None) -> None:
+        if cell_id is None:
+            return
+        land = LandInfo(cell_id)
+        for stype, payload in parse_subrecords(data):
+            if stype == b"DATA" and len(payload) >= 4:
+                land.flags = _u32(payload, 0)
+            elif stype == b"VHGT":
+                if len(payload) >= 4 + LAND_GRID * LAND_GRID:
+                    offset = struct.unpack_from("<f", payload, 0)[0]
+                    heights = []
+                    cumulative = 0
+                    p = 4
+                    for _ in range(LAND_GRID * LAND_GRID):
+                        cumulative += struct.unpack_from("<b", payload, p)[0]
+                        # The offset is stored in 8-unit steps; the signed byte
+                        # deltas accumulate in world units.  Verified against
+                        # Goodsprings/Primm/Novac REFR heights.
+                        heights.append(offset * LAND_DELTA_SCALE + cumulative)
+                        p += 1
+                    land.heights = heights
+            elif stype == b"VNML":
+                count = LAND_GRID * LAND_GRID
+                if len(payload) >= count * 3:
+                    normals = []
+                    p = 0
+                    for _ in range(count):
+                        x = struct.unpack_from("<b", payload, p)[0] / 127.0
+                        y = struct.unpack_from("<b", payload, p + 1)[0] / 127.0
+                        z = struct.unpack_from("<b", payload, p + 2)[0] / 127.0
+                        normals.append((x, y, z))
+                        p += 3
+                    land.normals = normals
+            elif stype in (b"BTXT", b"ATXT") and len(payload) >= 4:
+                if land.base_texture_id is None:
+                    land.base_texture_id = _u32(payload, 0)
+        if land.has_heights:
+            self.lands[cell_id] = land
+
     def _handle_form(self, sig: bytes, form_id: int, data: bytes) -> None:
         if form_id == 0:
             return
@@ -418,6 +539,10 @@ class EsmFile:
             return self.cell_by_formid(int(value, 0))
         except ValueError:
             return self.cell_by_edid(value)
+
+    def land(self, cell: CellInfo | int) -> LandInfo | None:
+        cell_id = cell.form_id if isinstance(cell, CellInfo) else cell
+        return self.lands.get(cell_id)
 
     def refs(self, cell: CellInfo | int) -> list[RefInfo]:
         cell_id = cell.form_id if isinstance(cell, CellInfo) else cell

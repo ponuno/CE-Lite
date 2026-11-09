@@ -104,6 +104,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-transparent", action="store_true")
     ap.add_argument("--skip-unlit", action="store_true")
     ap.add_argument("--no-normal-maps", action="store_true")
+    ap.add_argument("--no-land", action="store_true",
+                    help="do not add the LAND terrain heightmap")
+    ap.add_argument("--land-uv", type=float, default=16.0,
+                    help="terrain texture repeats per cell (default 16)")
     ap.add_argument("--no-textures", action="store_true")
     ap.add_argument("--no-flip-v", action="store_true")
     ap.add_argument("--camera", default="auto",
@@ -187,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.append("--skip-unlit")
         if args.no_normal_maps:
             cmd.append("--no-normal-maps")
+        if not args.no_land:
+            cmd += ["--include-land", "--land-uv", str(args.land_uv)]
         if args.no_textures:
             cmd.append("--no-textures")
         if args.no_flip_v:
@@ -290,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
                 "grid": [item["cell"].grid_x, item["cell"].grid_y],
                 "refs": item["report"].get("refs_used"),
                 "scene": item["report"].get("scene"),
+                "land": item["report"].get("land"),
                 "errors": item["report"].get("errors", []),
                 "missing_textures": item["report"].get("missing_textures", []),
                 "missing_normals": item["report"].get("missing_normals", []),

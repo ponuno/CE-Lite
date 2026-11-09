@@ -91,6 +91,8 @@ def build_exterior_esm() -> bytes:
     world_id = 0x000DA726
     cell_id = 0x000DAEBB
     stat_id = 0x000F2F64
+    ltex_id = 0x00038A28
+    txst_id = 0x00038A27
     tes4 = rec(b"TES4", 0, sub(b"HEDR", b"\x00" * 12))
     world = rec(b"WRLD", world_id, sub(b"EDID", b"WastelandNV\0"))
     cell = rec(b"CELL", cell_id,
@@ -104,10 +106,21 @@ def build_exterior_esm() -> bytes:
               sub(b"NAME", struct.pack("<I", stat_id)) +
               sub(b"DATA", struct.pack("<6f", -71680.0, 2048.0, 9000.0,
                                        0.0, 0.0, 0.0)))
+    ltex = rec(b"LTEX", ltex_id,
+               sub(b"EDID", b"TestLandTexture\0") +
+               sub(b"TNAM", struct.pack("<I", txst_id)))
+    txst = rec(b"TXST", txst_id,
+               sub(b"EDID", b"TestTextureSet\0") +
+               sub(b"TX00", b"Landscape\\TestGround.dds\0"))
+    vhgt = (struct.pack("<f", 1000.0) + bytes([1]) * (33 * 33) + b"\0\0\0")
+    land = rec(b"LAND", 0x000DB00E,
+               sub(b"DATA", struct.pack("<I", 0)) +
+               sub(b"VHGT", vhgt) +
+               sub(b"BTXT", struct.pack("<I", ltex_id) + b"\0\0\0\0"))
     world_children = grp(
         world_id, esm.GROUP_WORLD_CHILDREN,
-        stat + cell + grp(cell_id, esm.GROUP_CELL_TEMPORARY, ref))
-    return tes4 + world + world_children
+        stat + cell + grp(cell_id, esm.GROUP_CELL_TEMPORARY, ref + land))
+    return tes4 + world + ltex + txst + world_children
 
 
 class ExteriorTests(unittest.TestCase):
@@ -131,6 +144,18 @@ class ExteriorTests(unittest.TestCase):
         self.assertEqual((cell.grid_x, cell.grid_y), (-18, 0))
         self.assertEqual(cell.world_id, 0x000DA726)
         self.assertEqual(len(self.esm.refs(cell)), 1)
+
+    def test_land_heights_and_texture(self):
+        cell = self.esm.cell_by_edid("Goodsprings")
+        land = self.esm.land(cell)
+        self.assertIsNotNone(land)
+        self.assertEqual(len(land.heights), 33 * 33)
+        # offset * 8 + cumulative delta
+        self.assertAlmostEqual(land.heights[0], 8001.0)
+        self.assertAlmostEqual(land.heights[-1], 8000.0 + 33 * 33)
+        self.assertEqual(land.base_texture_id, 0x00038A28)
+        self.assertEqual(land.texture_set_id, 0x00038A27)
+        self.assertEqual(land.texture, "Landscape\\TestGround.dds")
 
     def test_cells_near_and_radius(self):
         cx, cy = -71680.0, 2048.0

@@ -128,6 +128,55 @@ def mesh_key(mesh) -> tuple:
             color)
 
 
+def land_mesh(land, cell, uv_scale: float = 16.0):
+    """Build the 33x33 terrain mesh for one exterior cell.
+
+    ``land.heights`` are world-space Z values; the VHGT grid is row-major
+    (y * 33 + x) and spans exactly one 4096-unit cell.
+    """
+    grid = esm_mod.LAND_GRID
+    if not land.has_heights or not cell.has_grid:
+        return None
+    step = esm_mod.CELL_SIZE / (grid - 1)
+    ox = cell.grid_x * esm_mod.CELL_SIZE
+    oy = cell.grid_y * esm_mod.CELL_SIZE
+    mesh = nif_mod.Mesh()
+    mesh.name = f"land_{cell.grid_x}_{cell.grid_y}"
+    mesh.texture = land.texture
+    mesh.material_color = (1.0, 1.0, 1.0) if land.texture else (0.45, 0.38, 0.30)
+    mesh.material_alpha = 1.0
+    mesh.unlit = False
+
+    def height(ix, iy):
+        ix = max(0, min(grid - 1, ix))
+        iy = max(0, min(grid - 1, iy))
+        return land.heights[iy * grid + ix]
+
+    for iy in range(grid):
+        for ix in range(grid):
+            x = ox + ix * step
+            y = oy + iy * step
+            z = height(ix, iy)
+            mesh.vertices.append((x, y, z))
+            mesh.uvs.append((ix / (grid - 1) * uv_scale,
+                             iy / (grid - 1) * uv_scale))
+            x0, x1 = max(ix - 1, 0), min(ix + 1, grid - 1)
+            y0, y1 = max(iy - 1, 0), min(iy + 1, grid - 1)
+            dx = (x1 - x0) * step
+            dy = (y1 - y0) * step
+            nx = -(height(x1, iy) - height(x0, iy)) / dx if dx else 0.0
+            ny = -(height(ix, y1) - height(ix, y0)) / dy if dy else 0.0
+            mesh.normals.append(nif_mod.normalize((nx, ny, 1.0)))
+    for iy in range(grid - 1):
+        for ix in range(grid - 1):
+            i0 = iy * grid + ix
+            i1 = i0 + 1
+            i2 = i0 + grid
+            i3 = i2 + 1
+            mesh.indices.extend((i0, i1, i2, i1, i3, i2))
+    return mesh
+
+
 def unlit_textureless_glow(mesh) -> bool:
     """True for an unlit mesh that should be kept as a solid emissive plane.
 
@@ -253,6 +302,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="'auto' or x,y,z,yaw,pitch (degrees)")
     ap.add_argument("--skip-transparent", action="store_true",
                     help="leave out alpha-blended materials (glass)")
+    ap.add_argument("--include-land", action="store_true",
+                    help="add the exterior LAND heightmap as a terrain mesh")
+    ap.add_argument("--land-uv", type=float, default=16.0,
+                    help="terrain texture repeats per cell (default 16)")
     ap.add_argument("--skip-unlit", action="store_true",
                     help="leave out BSShaderNoLighting geometry")
     ap.add_argument("--include-unlit", action="store_true",
@@ -410,6 +463,29 @@ def main(argv: list[str] | None = None) -> int:
             item["triangles"] += sum(len(m.indices) // 3
                                      for m in info["scene"].meshes)
 
+    land_report = None
+    if args.include_land and not cell.is_interior:
+        land = esm.land(cell)
+        if land is None:
+            print("  land: no LAND record for this cell", file=sys.stderr)
+        else:
+            mesh = land_mesh(land, cell, args.land_uv)
+            if mesh:
+                transformed.append(mesh)
+                land_report = {
+                    "texture": land.texture,
+                    "ltex": f"0x{land.base_texture_id:08X}"
+                            if land.base_texture_id else None,
+                    "txst": f"0x{land.texture_set_id:08X}"
+                            if land.texture_set_id else None,
+                    "min_height": round(land.min_height(), 2),
+                    "max_height": round(land.max_height(), 2),
+                    "vertices": len(mesh.vertices),
+                    "triangles": len(mesh.indices) // 3,
+                }
+                print(f"  land: {land.min_height():.0f}..{land.max_height():.0f}, "
+                      f"texture={land.texture!r}")
+
     if not transformed:
         print("error: no geometry after filtering", file=sys.stderr)
         return 1
@@ -558,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             for m in batches
         ],
         "scene": stats,
+        "land": land_report,
         "bounds_min": bounds_min,
         "bounds_max": bounds_max,
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
