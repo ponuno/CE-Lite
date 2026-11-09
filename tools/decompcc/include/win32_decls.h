@@ -93,6 +93,18 @@ extern "C" void __stdcall ExitThread(unsigned long);
 #ifndef FNV_OWN_FindClose
 extern "C" int __stdcall FindClose(void*);
 #endif
+#ifndef FNV_OWN_PeekMessageA
+extern "C" int __stdcall PeekMessageA(void*, void*, unsigned, unsigned, unsigned);
+#endif
+#ifndef FNV_OWN_TranslateMessage
+extern "C" int __stdcall TranslateMessage(const void*);
+#endif
+#ifndef FNV_OWN_DispatchMessageA
+extern "C" long __stdcall DispatchMessageA(const void*);
+#endif
+#ifndef FNV_OWN_FormatMessageA
+extern "C" unsigned long __stdcall FormatMessageA(unsigned long, const void*, unsigned long, unsigned long, char*, unsigned long, void*);
+#endif
 #ifndef FNV_OWN_FindFirstFileA
 extern "C" void* __stdcall FindFirstFileA(const char*, void*);
 #endif
@@ -196,10 +208,10 @@ extern "C" void* __stdcall LoadLibraryA(const char*);
 extern "C" void* __stdcall LocalFree(void*);
 #endif
 #ifndef FNV_OWN_QueryPerformanceCounter
-extern "C" int __stdcall QueryPerformanceCounter(long long*);
+extern "C" int __stdcall QueryPerformanceCounter(void*);
 #endif
 #ifndef FNV_OWN_QueryPerformanceFrequency
-extern "C" int __stdcall QueryPerformanceFrequency(__int64*);
+extern "C" int __stdcall QueryPerformanceFrequency(void*);
 #endif
 #ifndef FNV_OWN_ReadFile
 extern "C" int __stdcall ReadFile(void*, void*, unsigned long, unsigned long*, void*);

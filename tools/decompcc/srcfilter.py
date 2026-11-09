@@ -10,7 +10,8 @@ PLACEHOLDER = re.compile(r'\b(?:DAT|FUN|PTR|LAB|g)_[0-9a-fA-F]{6,8}\w*')
 NS_OPEN = re.compile(r'^\s*namespace\s+(\w+)\s*\{')
 OPNEW_DECL = re.compile(r'^\s*(?:extern\s+"C\+\+"\s+|extern\s+"C"\s+|extern\s+)?(?:inline\s+)?void\s*\*?\s*(?:__cdecl\s+)?operator\s+(?:new|delete)\s*(?:\[\s*\])?\s*\([^;{]*\)\s*(?:throw\s*\([^)]*\)\s*)?;\s*(?://.*)?$')
 SSE_TYPE_DEF = re.compile(r'^\s*(?:typedef\s+)?(?:union|struct|class)\b[^;{]*\b(__m(?:128|128i|128d|64))\b[^;]*?(\{|$)')
-SSE_DECL = re.compile(r'^\s*(?:extern\s+"C"\s+)?(?:extern\s+)?(?:inline\s+)?(?:const\s+)?(?:::)?(?:\w+::)*(?:__m128|__m128i|__m128d|__m64|void|int|float|unsigned\s+int|unsigned)\s*[\*&]?\s*(?:__cdecl\s+|__vectorcall\s+)?\(?\s*(_mm_\w+)\s*\)?\s*\([^;{()]*\)\s*;\s*(?://.*)?$')
+SSE_ANON_TYPEDEF = re.compile(r'^\s*typedef\s+(?:union|struct)\b[^;{]*\{.*\}\s*([^;{}]+);\s*(?://.*)?$')
+SSE_DECL = re.compile(r'^\s*(?:extern\s+"C"\s+)?(?:extern\s+)?(?:inline\s+)?(?:const\s+)?(?:::)?(?:\w+::)*(?:__m128|__m128i|__m128d|__m64|LocalM128|void|int|float|unsigned\s+int|unsigned)\s*[\*&]?\s*(?:__cdecl\s+|__vectorcall\s+)?\(?\s*(_mm_\w+)\s*\)?\s*\([^;{()]*\)\s*;\s*(?://.*)?$')
 OPNEW_DEF = re.compile(r'^\s*(?:inline\s+|__forceinline\s+)?(?:static\s+)?void\s*\*?\s*(?:__cdecl\s+)?operator\s+(?:new|delete)\s*(?:\[\s*\])?\s*\(\s*(?:unsigned\s+int|unsigned|size_t|void\s*\*)\s*\w*\s*\)\s*(?:throw\s*\([^)]*\))?\s*(\{.*)?$')
 PLACEMENT = re.compile(r'^\s*(?:extern\s+)?(?:inline\s+|__forceinline\s+)?(?:static\s+)?void\s*\*?\s*(?:__cdecl\s+)?operator\s+(?:new|delete)\s*(?:\[\s*\])?\s*\(\s*(?:unsigned\s+int|unsigned|size_t|void\s*\*)\s*\w*\s*,\s*void\s*\*\s*\w*\s*\)\s*(?:throw\s*\(\s*\))?\s*(\{.*)?$')
 ASM_PATTERNS = [  # x87/rdtsc inline-assembly blocks of the decompilation -> C with the same result
@@ -25,7 +26,7 @@ TLS_DECL = re.compile(r'__declspec\s*\(\s*thread\s*\)\s*(?=[^;]*\b(?:DAT|g)_([0-
 PLAIN_TLS_DECL = re.compile(r'^(\s*extern\s+)(?!"C")(?![^;]*__declspec\s*\(\s*thread)(?=[^;(]*\b(?:DAT|g)_([0-9a-fA-F]{8})\b[^;(]*;)')
 TLS_RANGE = (0x01272000, 0x01273000)  # FalloutNV.exe .tls; a placeholder elsewhere is not thread-local
 EXTERN_C_FN = re.compile(r'^extern\s+"C"\s+(?!\{)[^;=(]*?\b([A-Za-z_]\w*)\s*\([^;{]*\)\s*(?:throw\s*\(\s*\))?\s*;')
-SSE_INLINE_DECL = re.compile(r'(?<![\w:])(?:extern\s+(?:"C"\s+)?)?(?:__m128|__m128i|__m128d|__m64|void|int|float|unsigned\s+int)\s*\*?\s*(_mm_\w+)\s*\([^;(){}]*\)\s*;')
+SSE_INLINE_DECL = re.compile(r'(?<![\w:])(?:extern\s+(?:"C"\s+)?)?(?:__m128|__m128i|__m128d|__m64|LocalM128|void|int|float|unsigned\s+int)\s*\*?\s*(_mm_\w+)\s*\([^;(){}]*\)\s*;')
 TLS_DEF = re.compile(r'^(\s*)__declspec\s*\(\s*thread\s*\)\s+[\w:<>,\s\*&]+?\b(\w+)\s*(?:\[[^\]]*\])?\s*(=[^;]*)?;')
 C_VAR_DECL = re.compile(r'^extern\s+"C"\s+(?!\{)(?:[^;(){}=/]|__declspec\s*\(\s*\w+\s*\))*\b[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)*;\s*(?://.*)?$')
 FUNC_DECL = re.compile(r'(?<!\(\*)\b[A-Za-z_]\w*\s*\([^()]*\)\s*(?:const\s*)?(?:throw\s*\(\s*\)\s*)?;')
@@ -215,6 +216,83 @@ def _sig(decl):
     return re.sub(r'\s+', '', d)
 
 
+ENUM_FIXED_FORWARD = re.compile(r'^(\s*)enum\s+([A-Za-z_]\w*)\s*:\s*[A-Za-z_][\w\s]*;\s*(//.*)?$')
+GLOBAL_FORWARD = re.compile(r'^(\s*)(struct|class|union)\s+::\s*([A-Za-z_]\w*)\s*;\s*(//.*)?$')
+
+
+def _plain_enum_forwards(lines, stats):
+    """`enum X : int;` (a decompiler forward declaration of a fixed enum) -> `enum X;`.
+
+    MSVC accepts the two spellings interchangeably; Clang rejects the fixed one when the shared header declares
+    the enum without an underlying type (or the reverse). The underlying type of an unscoped enum defaults to int,
+    which is what the declarations say, so dropping the type changes nothing."""
+    for k, line in enumerate(lines):
+        m = ENUM_FIXED_FORWARD.match(line)
+        if not m:
+            m = GLOBAL_FORWARD.match(line)
+            if m:
+                tail = (' ' + m.group(4)) if m.group(4) else ''
+                lines[k] = '%s%s %s;%s' % (m.group(1), m.group(2), m.group(3), tail)
+                stats['global_forward'] = stats.get('global_forward', 0) + 1
+            continue
+        tail = (' ' + m.group(3)) if m.group(3) else ''
+        lines[k] = '%senum %s;%s' % (m.group(1), m.group(2), tail)
+        stats['enum_fixed_forward'] = stats.get('enum_fixed_forward', 0) + 1
+
+
+SSE_ANON_OPEN = re.compile(r'^\s*typedef\s+(?:union|struct)\b[^;{}]*\{\s*(?://.*)?$')
+SSE_ANON_CLOSE = re.compile(r'\}\s*([^;{}]+);')
+
+
+def _sse_anonymous_typedefs(lines, stats):
+    """`typedef struct __declspec(align(16)) { float x,y,z,w; } __m128, LocalM128;` written over several lines.
+
+    The unit's own type is replaced by an alias of the shared __m128: MSVC treated the two as the same type for the
+    intrinsics, while Clang sees a distinct struct that never converts. Returns True when one was rewritten."""
+    found = False
+    k = 0
+    while k < len(lines):
+        if not SSE_ANON_OPEN.match(lines[k]):
+            k += 1
+            continue
+        depth = lines[k].count('{') - lines[k].count('}')
+        j = k
+        while j + 1 < len(lines) and depth > 0:
+            j += 1
+            depth += lines[j].count('{') - lines[j].count('}')
+        m = SSE_ANON_CLOSE.search(lines[j]) if depth <= 0 else None
+        if m:
+            names = [n.strip() for n in m.group(1).split(',')]
+            sse = next((n for n in names if n in ('__m128', '__m128i', '__m128d', '__m64')), None)
+            if sse:
+                keep = [n for n in names if n not in ('__m128', '__m128i', '__m128d', '__m64')]
+                lines[k] = ('typedef ::%s %s;' % (sse, ', '.join(keep))) if keep else ''
+                for t in range(k + 1, j + 1):
+                    lines[t] = ''
+                stats['sse_anon_typedef'] = stats.get('sse_anon_typedef', 0) + 1
+                found = True
+                k = j + 1
+                continue
+        k += 1
+    return found
+
+
+NS_OPERATOR_CALL = re.compile(r'\b([A-Za-z_]\w*)::(operator\s+(?:new|delete)(?:\[\])?)\s*\(')
+
+
+def _ns_operator_calls(lines, stats):
+    """`fnv_00692950::operator new(n)`: MSVC resolves the namespace-scoped operator to the global one (R1 removes
+    the unit's own definition), so the call must name the global operator explicitly."""
+    n = 0
+    for k, line in enumerate(lines):
+        new = NS_OPERATOR_CALL.sub(lambda m: '::' + m.group(2) + '(', line)
+        if new != line:
+            lines[k] = new
+            n += 1
+    if n:
+        stats['ns_operator_call'] = n
+
+
 def filter_source(text, win32_names, keep=(), tls_names=(), handles_ours=False, src=''):
     """Returns (new_text, stats, needs) where needs is a set of headers to force-include."""
     w32 = re.compile(r'\b(%s)\s*\(' % '|'.join(map(re.escape, win32_names))) if win32_names else None
@@ -223,6 +301,9 @@ def filter_source(text, win32_names, keep=(), tls_names=(), handles_ours=False, 
     lines = text.split('\n')
     stats = {}
     needs = set()
+    if _sse_anonymous_typedefs(lines, stats):
+        needs.add('fnv_sse.h')
+    _ns_operator_calls(lines, stats)
     # R11: extern "C" { ... } blocks holding only variable declarations -> extern "C++" (same symbols for
     # variables; avoids C-linkage conflicts with the unit's other declarations of the same globals)
     k = 0
@@ -382,6 +463,18 @@ def filter_source(text, win32_names, keep=(), tls_names=(), handles_ours=False, 
             if seen_open and place_skip <= 1:
                 place_skip = 0
             continue
+        # R4a: `typedef union __declspec(align(16)) { ... } __m128, LocalM128;` aliases the shared type, so code
+        # that mixes LocalM128 with the intrinsics keeps one type (a separate union would not convert).
+        m_anon = SSE_ANON_TYPEDEF.match(line)
+        if m_anon:
+            names = [n.strip() for n in m_anon.group(1).split(',')]
+            sse = next((n for n in names if n in ('__m128', '__m128i', '__m128d', '__m64')), None)
+            if sse:
+                keep = [n for n in names if n not in ('__m128', '__m128i', '__m128d', '__m64')]
+                lines[k] = ('typedef ::%s %s;' % (sse, ', '.join(keep))) if keep else ''
+                stats['sse_anon_typedef'] = stats.get('sse_anon_typedef', 0) + 1
+                needs.add('fnv_sse.h')
+                continue
         # R4: the unit's own SSE types and intrinsic declarations -> ours (fnv_sse.h), one global definition
         if sse_skip or (SSE_TYPE_DEF.match(line) and ('{' in line or not line.rstrip().endswith(';'))):
             d0, _ = _braces(line, False)
@@ -521,4 +614,5 @@ def filter_source(text, win32_names, keep=(), tls_names=(), handles_ours=False, 
             ns_names.pop()
     _raw_addresses(lines, stats)
     _vtable_strings(lines, stats, src)
+    _plain_enum_forwards(lines, stats)
     return '\n'.join(lines), stats, needs

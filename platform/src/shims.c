@@ -1555,3 +1555,12 @@ void __fnv_F_0040fbf0(void* lock, int name)
     }
     *(uint32_t*)((char*)lock + 4) = 1;
 }
+
+/* The unit holding FormHeap_Allocate (0x00401000) is the AI middle-high process unit, which does not compile
+ * for Clang yet; start-up calls this allocator first, so forward it to the game's real heap as the original does. */
+extern void* __fnv_F_00401020(void);                          /* MemoryManager::Instance */
+extern void* __fnv_F_00aa3e40(void* manager, unsigned int size); /* MemoryManager::DoHeapAlloc */
+void* __fnv_F_00401000(unsigned int size)
+{
+    return __fnv_F_00aa3e40(__fnv_F_00401020(), size);
+}

@@ -63,7 +63,7 @@ libfnvplat.a: $(PLATOBJ)
 main.o: main.cpp
 	$(PREFIX)g++ $(ARCH) -O2 -fno-rtti -fno-exceptions -D__3DS__ -I$(CTRU)/include -c $< -o $@
 
-build/render_test.o: render_test.c render_test.h
+build/render_test.o: render_test.c render_test.h build/meshview_shbin.h
 	@mkdir -p build
 	$(PREFIX)gcc $(CFLAGS) -Ibuild -Iplatform/src -c $< -o $@
 

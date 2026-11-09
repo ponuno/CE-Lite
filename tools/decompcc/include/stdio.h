@@ -12,6 +12,14 @@ int vfprintf(FILE *, const char *, va_list);
 int sscanf(const char *, const char *, ...); int fscanf(FILE *, const char *, ...);
 char *fgets(char *, int, FILE *); int fputs(const char *, FILE *); int fgetc(FILE *); int fputc(int, FILE *);
 int _vscprintf(const char *, va_list); int remove(const char *); int rename(const char *, const char *);
+int feof(FILE *); int _fclose_nolock(FILE *);
+/* MSVC's fopen_s: 0 on success, an errno value on failure, *pFile set to NULL on failure. */
+__forceinline int fopen_s(FILE **pFile, const char *name, const char *mode)
+{
+    FILE *f = fopen(name, mode);
+    if (pFile) *pFile = f;
+    return f ? 0 : 1;
+}
 int sprintf_s(char *, size_t, const char *, ...); int vsprintf_s(char *, size_t, const char *, va_list);
 int _snprintf_s(char *, size_t, size_t, const char *, ...); int _vsnprintf_s(char *, size_t, size_t, const char *, va_list);
 extern FILE *__fnv_stdout, *__fnv_stderr;

@@ -3,6 +3,7 @@
    called). Interfaces are declared with variadic methods so every call compiles; the method order follows d3d9.h,
    so the vtable layout matches the real interfaces (MSVC ABI). */
 #include "windows.h"
+#include "_D3DFORMAT.h"   /* the decompilation uses the tag name (_D3DFORMAT) as well as the typedef */
 typedef DWORD D3DFORMAT; typedef DWORD D3DCOLOR; typedef DWORD D3DPOOL; typedef DWORD D3DRESOURCETYPE; typedef DWORD D3DMULTISAMPLE_TYPE;
 typedef DWORD D3DRENDERSTATETYPE; typedef DWORD D3DTRANSFORMSTATETYPE; typedef DWORD D3DPRIMITIVETYPE; typedef DWORD D3DDEVTYPE;
 typedef struct _D3DMATRIX { float m[4][4]; } D3DMATRIX;
@@ -34,7 +35,10 @@ enum { D3DRS_ZENABLE = 7, D3DRS_FILLMODE = 8, D3DRS_ZWRITEENABLE = 14, D3DRS_ALP
 #define D3D_OK 0
 #define D3DERR_INVALIDCALL ((HRESULT)0x8876086CL)
 #define _FNV_D3DM(n) virtual HRESULT __stdcall n(...)
+#ifndef FNV_IUNKNOWN_DEFINED
+#define FNV_IUNKNOWN_DEFINED
 struct IUnknown { virtual HRESULT __stdcall QueryInterface(...); virtual ULONG __stdcall AddRef(); virtual ULONG __stdcall Release(); };
+#endif
 struct IDirect3DResource9 : IUnknown { _FNV_D3DM(GetDevice); _FNV_D3DM(SetPrivateData); _FNV_D3DM(GetPrivateData); _FNV_D3DM(FreePrivateData);
     virtual DWORD __stdcall SetPriority(...); virtual DWORD __stdcall GetPriority(); virtual void __stdcall PreLoad(); virtual D3DRESOURCETYPE __stdcall GetType(); };
 struct IDirect3DBaseTexture9 : IDirect3DResource9 { virtual DWORD __stdcall SetLOD(...); virtual DWORD __stdcall GetLOD(); virtual DWORD __stdcall GetLevelCount();

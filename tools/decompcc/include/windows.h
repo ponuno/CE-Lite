@@ -11,9 +11,22 @@ typedef int INT; typedef unsigned __int64 ULONGLONG; typedef __int64 LONGLONG; t
 typedef HANDLE HWND; typedef HANDLE HINSTANCE; typedef HANDLE HMODULE; typedef long HRESULT; typedef uintptr_t UINT_PTR;
 typedef intptr_t INT_PTR; typedef uintptr_t ULONG_PTR; typedef intptr_t LONG_PTR; typedef ULONG_PTR DWORD_PTR; typedef LONG_PTR LPARAM; typedef UINT_PTR WPARAM;
 typedef union _LARGE_INTEGER { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; } LARGE_INTEGER;
+/* The shared headers forward-declare this tag as a union; the units that use its members define/expect the
+ * SDK layout (two DWORDs, or a 64-bit QuadPart). */
 typedef union _ULARGE_INTEGER { struct { DWORD LowPart; DWORD HighPart; }; ULONGLONG QuadPart; } ULARGE_INTEGER;
 typedef struct _CRITICAL_SECTION { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; } CRITICAL_SECTION, *LPCRITICAL_SECTION;
+/* The shared headers declare this type only when _WINNT_ is not defined, as the SDK would provide it. */
+#define _WINNT_ 1
+#define _WINDEF_ 1
+typedef struct _RTL_CRITICAL_SECTION { unsigned char Synchronization[0x10]; long LockCount, RecursionCount; void* OwningThread; } _RTL_CRITICAL_SECTION;
 typedef struct _RECT { LONG left, top, right, bottom; } RECT; typedef struct _POINT { LONG x, y; } POINT;
+typedef struct tagRECT { LONG left, top, right, bottom; } tagRECT;
+typedef struct tagMSG { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; } MSG;
+typedef struct _GUID { unsigned long Data1; unsigned short Data2; unsigned short Data3; unsigned char Data4[8]; } GUID;
+typedef GUID CLSID; typedef GUID IID;
+typedef const GUID& REFGUID; typedef const GUID& REFCLSID; typedef const GUID& REFIID;
+typedef void* LPSECURITY_ATTRIBUTES;
+typedef struct _SECURITY_ATTRIBUTES { DWORD nLength; void* lpSecurityDescriptor; BOOL bInheritHandle; } SECURITY_ATTRIBUTES;
 #define TRUE 1
 #define FALSE 0
 #define WINAPI __stdcall
