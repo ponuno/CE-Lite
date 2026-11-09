@@ -67,7 +67,42 @@ static int is_dir(const char* p) { struct stat st; return stat(p, &st) == 0 && S
 static unsigned long long file_size(const char* p) { struct stat st; return stat(p, &st) == 0 ? (unsigned long long)st.st_size : 0; }
 static void root_path(char* out, size_t n, const char* tail) { snprintf(out, n, "%s%s", os_game_root(), tail); }
 static int data_dir_present(void) { char p[512]; root_path(p, sizeof p, "Data/"); return is_dir(p); }
-static unsigned long long master_size(void) { char p[512]; root_path(p, sizeof p, "Data/FalloutNV.esm"); return file_size(p); }
+
+/* Opt-in master override: sdmc:/3ds/fnv/master.txt contains one file name.
+ * It lets the same SD card switch between the full ESM and a trimmed test ESM
+ * without renaming 245 MiB files. */
+static const char* master_name(void)
+{
+    static char name[128];
+    static int loaded;
+    if (!loaded)
+    {
+        loaded = 1;
+        snprintf(name, sizeof name, "FalloutNV.esm");
+        FILE* f = fopen("sdmc:/3ds/fnv/master.txt", "rb");
+        if (f)
+        {
+            if (fgets(name, sizeof name, f))
+            {
+                size_t n = strlen(name);
+                while (n && (name[n - 1] == '\n' || name[n - 1] == '\r' ||
+                             name[n - 1] == ' ' || name[n - 1] == '\t'))
+                    name[--n] = 0;
+                if (!n) snprintf(name, sizeof name, "FalloutNV.esm");
+            }
+            fclose(f);
+        }
+    }
+    return name;
+}
+
+static unsigned long long master_size(void)
+{
+    char p[512], tail[160];
+    snprintf(tail, sizeof tail, "Data/%s", master_name());
+    root_path(p, sizeof p, tail);
+    return file_size(p);
+}
 
 /* live memory the game holds: newlib heap in use plus committed VirtualAlloc pages; os_mem_free on the
  * 3DS does not move when the game takes memory, so this is the number that shows the footprint */
@@ -86,6 +121,22 @@ static int auto_run(void)
     if (v < 0)
     {
         FILE* f = fopen("sdmc:/3ds/fnv/auto.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v;
+}
+
+/* Opt-in fast path: sdmc:/3ds/fnv/renderonly.txt skips stages 0-3 and goes
+ * straight to the citro3d scene.  Useful while iterating on cell.f3m/camera/
+ * textures: seconds instead of the full ESM load.  Remove the file for a
+ * normal start-up run. */
+static int render_only(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/renderonly.txt", "rb");
         v = f != NULL;
         if (f) fclose(f);
     }
@@ -145,6 +196,7 @@ static void stage3()
 {
     SAY("-- stage 3: TES constructor + TESDataHandler::LoadDataFiles\n");
     SAY("game root: %s (Data/ %s)\n", os_game_root(), data_dir_present() ? "found" : "MISSING");
+    SAY("master: %s\n", master_name());
     if (data_dir_present()) SAY("master file on disk: %llu bytes\n", master_size());
     say_mem("before stage 3");
     /* TESDataHandler grew past 0x400: TESRegion::Load reads pRegionDataManager at +0x624. A short calloc
@@ -154,10 +206,10 @@ static void stage3()
     __fnv_D_011dea10 = tes;                    // what the caller of the constructor does with the result
     SAY("TES constructed; data handler = %p\n", __fnv_D_011c3f2c);
     say_mem("after TES ctor");
-    { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, "FalloutNV.esm"); plat_log("master file FalloutNV.esm: %p\n", mf); if (mf) __fnv_F_00471d00(mf, 1);
+    { void* mf = __fnv_F_00462f40(__fnv_D_011c3f2c, master_name()); plat_log("master file %s: %p\n", master_name(), mf); if (mf) __fnv_F_00471d00(mf, 1);
       if (!mf)
       {
-          SAY("master file NOT FOUND - check %sData/ (or put the game folder in sdmc:/3ds/fnv/root.txt)\n", os_game_root());
+          SAY("master file NOT FOUND - check %sData/%s (or put the game folder in sdmc:/3ds/fnv/root.txt)\n", os_game_root(), master_name());
           SAY("skipping LoadDataFiles: without a master file it runs on an empty file list\n");
           return;
       } }
@@ -167,6 +219,42 @@ static void stage3()
     g_watchdog_stop = 1;
     SAY("LoadDataFiles returned %d\n", r);
     say_mem("after LoadDataFiles");
+}
+
+/* Stage 4: hand the top screen to citro3d and draw cell.f3m (or scene.f3m).
+ * Kept independent of stages 0-3 so renderonly.txt can call it directly. */
+static void stage4(void)
+{
+    SAY("-- stage 4: citro3d render test\n");
+    // Keep console writes away from the GPU's top-screen output, as in fnvviewer.
+    consoleInit(GFX_BOTTOM, NULL);
+    // consoleInit(GFX_TOP) selected RGB565 during startup. The render
+    // target transfers RGB8, so restore the matching LCD format too.
+    unsigned old_top_format = (unsigned)gfxGetScreenFormat(GFX_TOP);
+    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    gfxSwapBuffersGpu();
+    gspWaitForVBlank();
+    SAY("stage 4: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
+        old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
+    const char* cell_scene = "sdmc:/3ds/fnvviewer/cell.f3m";
+    const char* fallback_scene = "sdmc:/3ds/fnvviewer/scene.f3m";
+    bool fallback = file_size(cell_scene) == 0;
+    const char* scene_path = fallback ? fallback_scene : cell_scene;
+    SAY("stage 4: scene %s%s\n", scene_path,
+        fallback ? " (fallback: cell.f3m missing)" : "");
+    int frames = render_test_run(scene_path, "sdmc:/3ds/fnvviewer/",
+                                 auto_run() ? 600 : 0);
+    if (frames < 0 && !fallback)
+    {
+        SAY("stage 4: cell.f3m invalid, falling back to scene.f3m\n");
+        frames = render_test_run(fallback_scene, "sdmc:/3ds/fnvviewer/",
+                                 auto_run() ? 600 : 0);
+    }
+    if (frames < 0)
+        SAY("stage 4: no valid scene, skipped\n");
+    else
+        SAY("stage 4: rendered %d frames\n", frames);
 }
 
 int main()
@@ -182,6 +270,15 @@ int main()
     SAY("fnvload build %s\n", fnvload_build_id);
     SAY("New 3DS: %s\n", n3ds ? "speedup on (804 MHz)" : "not detected (268 MHz)");
     say_mem("at start");
+
+    if (render_only())
+    {
+        SAY("renderonly.txt found: skipping stages 0-3, drawing assets directly\n");
+        stage4();
+        SAY("renderonly: done\n");
+        gfxExit();
+        return 0;
+    }
 
     // a moment to attach the debugger (Luma3DS Rosalina GDB server, see README): game code has not run yet
     if (!auto_run())
@@ -229,36 +326,7 @@ int main()
         unsigned long long freq = os_tick_freq();
         SAY("Stage 3 finished (%.1f s).\n",
             freq ? (double)(t1 - t0) / (double)freq : 0.0);
-        SAY("-- stage 4: citro3d render test\n");
-        // Keep console writes away from the GPU's top-screen output, as in fnvviewer.
-        consoleInit(GFX_BOTTOM, NULL);
-        // consoleInit(GFX_TOP) selected RGB565 during startup. The render
-        // target transfers RGB8, so restore the matching LCD format too.
-        unsigned old_top_format = (unsigned)gfxGetScreenFormat(GFX_TOP);
-        gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
-        gfxSetDoubleBuffering(GFX_TOP, true);
-        gfxSwapBuffersGpu();
-        gspWaitForVBlank();
-        SAY("stage 4: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
-            old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
-        const char* cell_scene = "sdmc:/3ds/fnvviewer/cell.f3m";
-        const char* fallback_scene = "sdmc:/3ds/fnvviewer/scene.f3m";
-        bool fallback = file_size(cell_scene) == 0;
-        const char* scene_path = fallback ? fallback_scene : cell_scene;
-        SAY("stage 4: scene %s%s\n", scene_path,
-            fallback ? " (fallback: cell.f3m missing)" : "");
-        int frames = render_test_run(scene_path, "sdmc:/3ds/fnvviewer/",
-                                     auto_run() ? 600 : 0);
-        if (frames < 0 && !fallback)
-        {
-            SAY("stage 4: cell.f3m invalid, falling back to scene.f3m\n");
-            frames = render_test_run(fallback_scene, "sdmc:/3ds/fnvviewer/",
-                                     auto_run() ? 600 : 0);
-        }
-        if (frames < 0)
-            SAY("stage 4: no valid scene, skipped\n");
-        else
-            SAY("stage 4: rendered %d frames\n", frames);
+        stage4();
         wait_start("All done. Log: sdmc:/3ds/fnv/fnvplat.log");
     }
     gfxExit();

@@ -85,6 +85,18 @@ The cell itself is produced offline by `tools/assets/convert_cell.py`; see
 `cell.f3m` and ~192 KiB of textures, leaving ~5.9 MiB of linear heap free in
 Azahar after loading.
 
+### Fast iteration
+
+- `sdmc:/3ds/fnv/renderonly.txt` skips stages 0-3 and calls stage 4 directly,
+  so a new `cell.f3m`/camera/texture can be checked in seconds.
+- `sdmc:/3ds/fnv/master.txt` selects the master file in `Data/` (one line,
+  default `FalloutNV.esm`). It lets the full ESM and a trimmed test master
+  coexist on the SD card.
+- `tools/assets/trim_esm.py --minimal --cell <EDID>` writes a ~10 MiB master
+  with one interior cell; `LoadDataFiles` passes after ~6 s in native
+  `fnvemu` and ~18 s in Azahar instead of 401/258 s. It is a test-only master
+  (no WRLD), not for playing.
+
 ## Not here yet
 
 Windows and messages, D3D9/D3DX, DirectInput/XInput, DirectSound, Bink, Steam, sockets. These belong to the renderer, input and audio layers and are named traps for now. SEH (`RtlUnwind`) and exceptions that must be caught are fatal.

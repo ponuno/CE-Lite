@@ -73,6 +73,29 @@ for ref in esm.refs(cell):
 формы из неподключённых мастеров попадают в отчёт, но не останавливают
 конвертер.
 
+## Быстрый тестовый ESM (`trim_esm.py`)
+
+Полный `FalloutNV.esm` — 245 МиБ, из них 192 МиБ WRLD и 12 МиБ CELL. Для
+итераций по одной интерьерной ячейке можно собрать маленький мастер:
+
+```bash
+python tools/assets/trim_esm.py \
+    --esm "D:/.../Data/FalloutNV.esm" \
+    --cell RanchHouseInterior03 \
+    --out D:/fnv-quick/Data/FalloutNV.min.esm --minimal
+```
+
+Он копирует TES4-заголовок, все top-level группы кроме WRLD/CELL и только
+поддерево выбранной ячейки. FormID и байты записей не меняются. `--minimal`
+оставляет минимальный набор групп, на котором `LoadDataFiles` уже возвращает
+1: ~9,9 МиБ, stage 3 в native `fnvemu` ~6 с вместо ~401 с, в Azahar ~18 с
+вместо ~258 с. Без `--minimal` остаются все не-WRLD/CELL группы (~30 МиБ) —
+полезно, если minimal-набор чего-то не хватает.
+
+Это **тестовый** мастер: в нём одна ячейка и нет exterior-мира, играть на нём
+нельзя. На SD удобно держать `FalloutNV.esm` и `FalloutNV.min.esm`, а выбор
+делать файлом `sdmc:/3ds/fnv/master.txt`.
+
 ## NIF
 
 `nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы
@@ -198,6 +221,7 @@ python tools/assets/bsa.py extract "Data/Fallout - Textures.bsa" \
 python tools/assets/test_assets.py   # DDS/TGA/F3M1
 python tools/assets/test_esm.py      # синтетический ESM: GRUP/сжатие/XXXX/REFR
 python tools/assets/test_cell.py     # матрицы REFR, группировка, камера, F3M1
+python tools/assets/test_trim_esm.py # обрезка ESM до одной ячейки
 ```
 
 Тесты не требуют игровых файлов. Реальные проверки:

@@ -382,10 +382,14 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
    `stage 4: scene .../cell.f3m`, 600 кадров, `linear free 6775808 -> 5899008`.
    **Проверено на New 3DS** (сборка `5664f83dc605`): `LoadDataFiles returned 1`,
    `Stage 3 finished (900.2 s)`, `render: 3044 frames`, дампа нет.
+   Для итераций добавлены `renderonly.txt` (сразу stage 4) и
+   `master.txt` + `tools/assets/trim_esm.py --minimal`: тестовый ESM ~9,9 МиБ,
+   stage 3 в native `fnvemu` ~6 с (полный — 401 с), в Azahar ~18 с
+   (полный — 258 с). Это тестовый мастер без WRLD, не для игры.
    Ограничения: только `FalloutNV.esm`, нет exterior/
    water/portals/LOD, normal maps, alpha test и unlit-шейдеров; unlit-меши по
    умолчанию пропускаются (`--include-unlit` для эксперимента). Тесты:
-   `test_assets.py`, `test_esm.py`, `test_cell.py`.
+   `test_assets.py`, `test_esm.py`, `test_cell.py`, `test_trim_esm.py`.
 3. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
    `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
    (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.

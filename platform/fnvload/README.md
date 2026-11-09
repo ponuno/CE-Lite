@@ -18,6 +18,24 @@ make
 Лог: `sdmc:/3ds/fnv/fnvplat.log`. Последняя строка перед вылетом `static init i/N: 0xADDR` называет виновника.
 Пришлите весь `fnvplat.log` (и `fnvload.map`, если просили).
 
+## Быстрые прогоны
+
+- `sdmc:/3ds/fnv/renderonly.txt` — пропустить стадии 0–3 и сразу рисовать
+  `sdmc:/3ds/fnvviewer/cell.f3m` (секунды вместо полного ESM). Удалите файл,
+  чтобы вернуться к обычному запуску.
+- `sdmc:/3ds/fnv/master.txt` — имя мастер-файла в `Data/` (одна строка,
+  например `FalloutNV.min.esm`). Позволяет держать на карте и полный ESM, и
+  обрезанный тестовый, не переименовывая 245 МиБ. Без файла используется
+  `FalloutNV.esm`.
+- Обрезанный ESM собирается на ПК:
+  ```
+  python tools/assets/trim_esm.py --esm ".../FalloutNV.esm" \
+      --cell RanchHouseInterior03 --out D:/fnv-quick/Data/FalloutNV.min.esm --minimal
+  ```
+  С ним stage 3 в Azahar занимает ~18 с (полный — ~258 с); native `fnvemu` —
+  ~6 с (полный — ~401 с). Это тестовый мастер: в нём только одна ячейка и
+  минимальный набор глобальных групп, играть на нём нельзя.
+
 ## Отладчик (Luma3DS 13.x, вместо фото экрана)
 Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).
 1. На консоли: меню Rosalina (`L + Вниз + Select`) → `Debugger options...` → `Enable debugger`. Запомните IP.
