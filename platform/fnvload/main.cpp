@@ -147,11 +147,6 @@ static void stage3()
     SAY("game root: %s (Data/ %s)\n", os_game_root(), data_dir_present() ? "found" : "MISSING");
     if (data_dir_present()) SAY("master file on disk: %llu bytes\n", master_size());
     say_mem("before stage 3");
-    fnv_hkshim_init();                         // Havok memory system / base-system state stand-ins
-    __fnv_F_00a89cc0();
-    SAY("NiMain initialised\n");
-    __fnv_F_00aa7eb0();
-    SAY("IO subsystem initialised\n");
     void* tes = calloc(1, 0x400);
     __fnv_F_0044fb20(tes, "Data\\", 0, 0, 0, 0);
     __fnv_D_011dea10 = tes;                    // what the caller of the constructor does with the result
@@ -207,6 +202,16 @@ int main()
     int ran = plat_run_static_init(0, -1);
     SAY("%d initializers ran\n", ran);
     say_mem("after initializers");
+
+    /* The decompiled units' global constructors build Gamebryo objects (shaders, string tables) that need the
+     * Havok memory stand-ins, NiMain (its static string table) and the NiFile subsystem. The original game does
+     * this before it creates any of those objects; stage 2 runs before stage 3, so initialise them here. */
+    SAY("-- shared subsystems: Havok stand-ins, NiMain, NiFile\n");
+    fnv_hkshim_init();
+    __fnv_F_00a89cc0();
+    SAY("NiMain initialised\n");
+    __fnv_F_00aa7eb0();
+    SAY("IO subsystem initialised\n");
 
     SAY("-- stage 2: the units' own global constructors\n");
     int ctors = plat_run_unit_ctors(0, -1);

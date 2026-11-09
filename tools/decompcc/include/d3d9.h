@@ -6,7 +6,12 @@
 #include "_D3DFORMAT.h"   /* the decompilation uses the tag name (_D3DFORMAT) as well as the typedef */
 typedef DWORD D3DFORMAT; typedef DWORD D3DCOLOR; typedef DWORD D3DPOOL; typedef DWORD D3DRESOURCETYPE; typedef DWORD D3DMULTISAMPLE_TYPE;
 typedef DWORD D3DRENDERSTATETYPE; typedef DWORD D3DTRANSFORMSTATETYPE; typedef DWORD D3DPRIMITIVETYPE; typedef DWORD D3DDEVTYPE;
-typedef struct _D3DMATRIX { float m[4][4]; } D3DMATRIX;
+typedef struct _D3DMATRIX {
+    union {
+        float m[4][4];
+        struct { float _11, _12, _13, _14, _21, _22, _23, _24, _31, _32, _33, _34, _41, _42, _43, _44; };
+    };
+} D3DMATRIX;
 typedef struct _D3DDISPLAYMODE { UINT Width, Height, RefreshRate; D3DFORMAT Format; } D3DDISPLAYMODE;
 typedef struct _D3DLOCKED_RECT { INT Pitch; void* pBits; } D3DLOCKED_RECT;
 typedef struct _D3DSURFACE_DESC { D3DFORMAT Format; D3DRESOURCETYPE Type; DWORD Usage; D3DPOOL Pool; D3DMULTISAMPLE_TYPE MultiSampleType;

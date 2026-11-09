@@ -227,6 +227,12 @@ def _plain_enum_forwards(lines, stats):
     the enum without an underlying type (or the reverse). The underlying type of an unscoped enum defaults to int,
     which is what the declarations say, so dropping the type changes nothing."""
     for k, line in enumerate(lines):
+        if re.match(r'^\s*enum\s+[\w:]*::[\w:]+\s*;\s*(//.*)?$', line):
+            # MSVC allows a nested enum to be forward-declared with a qualified name; a shared header already
+            # declares it, and C++ does not allow the qualified forward declaration.
+            lines[k] = ''
+            stats['enum_nested_forward'] = stats.get('enum_nested_forward', 0) + 1
+            continue
         m = ENUM_FIXED_FORWARD.match(line)
         if not m:
             m = GLOBAL_FORWARD.match(line)
@@ -278,6 +284,71 @@ def _sse_anonymous_typedefs(lines, stats):
 
 
 NS_OPERATOR_CALL = re.compile(r'\b([A-Za-z_]\w*)::(operator\s+(?:new|delete)(?:\[\])?)\s*\(')
+CLASS_OPERATOR_DEF = re.compile(r'^\s*(?:__forceinline\s+|inline\s+|static\s+)*[\w:<>\*&\s,]+::operator\s+(?:new|delete)(?:\[\])?\s*\([^;{}]*\)\s*(?:\{|$)')
+
+
+def _class_operator_defs(lines, stats):
+    """`hkaBone::operator new(...) { ... }` re-defines an allocation function the shared class (or <new>) already
+    defines; MSVC accepted it, Clang reports a redefinition. The class header's/platform's version is equivalent."""
+    k = 0
+    n = 0
+    while k < len(lines):
+        if not CLASS_OPERATOR_DEF.match(lines[k]):
+            k += 1
+            continue
+        end = k
+        if '{' not in lines[k]:
+            j = k + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j >= len(lines) or not lines[j].lstrip().startswith('{'):
+                k += 1
+                continue
+            end = j
+        depth = sum(lines[t].count('{') - lines[t].count('}') for t in range(k, end + 1))
+        while depth > 0 and end + 1 < len(lines):
+            end += 1
+            depth += lines[end].count('{') - lines[end].count('}')
+        for t in range(k, end + 1):
+            lines[t] = ''
+        n += 1
+        k = end + 1
+    if n:
+        stats['class_operator_def'] = n
+
+
+SSE_QUALIFIED = re.compile(r'(?<!:)\b[A-Za-z_]\w*::(__m128|__m128i|__m128d|__m64)\b')
+
+
+def _sse_qualified_refs(lines, stats):
+    """`N::__m128` for a namespace whose local definition was replaced: SSE types are the global ones now."""
+    n = 0
+    for k, line in enumerate(lines):
+        new = SSE_QUALIFIED.sub(r'::\1', line)
+        if new != line:
+            lines[k] = new
+            n += 1
+    if n:
+        stats['sse_qualified_ref'] = n
+
+
+XG_WIN32 = {'xg_FindFirstFileA': 'FindFirstFileA', 'xg_FindNextFileA': 'FindNextFileA',
+            'xg_FindClose': 'FindClose', 'xg_lstrcpyA': 'lstrcpyA', 'xg_lstrcatA': 'lstrcatA',
+            'xg_CompareFileTime': 'CompareFileTime'}
+XG_CALL = re.compile(r'\b(' + '|'.join(XG_WIN32) + r')\s*\(')
+
+
+def _win32_xg_calls(lines, stats):
+    """`xg_FindFirstFileA(...)` calls the Win32 function through an IAT pointer copied from the exe image, which on
+    the 3DS/emulator does not point at our platform function. Call the function directly instead."""
+    n = 0
+    for k, line in enumerate(lines):
+        new = XG_CALL.sub(lambda m: XG_WIN32[m.group(1)] + '(', line)
+        if new != line:
+            lines[k] = new
+            n += 1
+    if n:
+        stats['xg_win32_call'] = n
 
 
 def _ns_operator_calls(lines, stats):
@@ -303,7 +374,10 @@ def filter_source(text, win32_names, keep=(), tls_names=(), handles_ours=False, 
     needs = set()
     if _sse_anonymous_typedefs(lines, stats):
         needs.add('fnv_sse.h')
+    _win32_xg_calls(lines, stats)
     _ns_operator_calls(lines, stats)
+    _sse_qualified_refs(lines, stats)
+    _class_operator_defs(lines, stats)
     # R11: extern "C" { ... } blocks holding only variable declarations -> extern "C++" (same symbols for
     # variables; avoids C-linkage conflicts with the unit's other declarations of the same globals)
     k = 0

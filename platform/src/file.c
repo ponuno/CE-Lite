@@ -367,6 +367,11 @@ HANDLE FindFirstFileA(const char* spec, WIN32_FIND_DATAA* fd)
     if (slash) { *slash = 0; snprintf(f->dirpath, sizeof f->dirpath, "%s", path); snprintf(f->pattern, sizeof f->pattern, "%s", slash + 1); }
     else { snprintf(f->dirpath, sizeof f->dirpath, "."); snprintf(f->pattern, sizeof f->pattern, "%.250s", path); }
     f->dir = opendir(f->dirpath);
+    {   /* low-volume diagnostic: which directories the game scans and whether they open */
+        static int logged;
+        if (logged++ < 20)
+            plat_log("find: %s (mapped %s) dir=%s\n", spec, path, f->dir ? "ok" : "FAILED");
+    }
     if (!f->dir || !next_match(f, fd))
     {
         plat_obj_unref(&f->o);

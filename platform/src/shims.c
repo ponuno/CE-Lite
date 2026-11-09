@@ -831,7 +831,8 @@ unsigned int __fnv_F_00470000(void* self, unsigned int index, const void* elemen
 
 /* 0x0096ae90 NiTArray<T>::SetAt: another header-unit template instantiation that became a udf trap. It is the
  * body SetAtGrow uses above; keep the same Layout. Element is a reference (r2 points at the value). */
-void __fnv_F_0096ae90(void* self, unsigned int index, const void* element_ref)
+/* Weak: the real NiTArray<T>::SetAt now comes from the nitarray header unit; this is only the fallback body. */
+__attribute__((weak)) void __fnv_F_0096ae90(void* self, unsigned int index, const void* element_ref)
 {
     void* value = element_ref ? *(void**)element_ref : 0;
     void** base = *(void***)((char*)self + 4);
@@ -1563,4 +1564,11 @@ extern void* __fnv_F_00aa3e40(void* manager, unsigned int size); /* MemoryManage
 void* __fnv_F_00401000(unsigned int size)
 {
     return __fnv_F_00aa3e40(__fnv_F_00401020(), size);
+}
+/* 0x00460ff0 is the folded getter `return this + 0x148`: GetFurnitureMarkerData and TESDataHandler's
+ * GetBGSExplosionList share the address in the exe (identical code). The units that define it do not compile
+ * yet, and LoadDataFiles calls the TESDataHandler view while initialising magic. */
+__attribute__((weak)) void* __fnv_F_00460ff0(void* self)
+{
+    return (char*)self + 0x148;
 }

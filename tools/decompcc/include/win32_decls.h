@@ -78,7 +78,7 @@ extern "C" void __stdcall DeleteCriticalSection(void*);
 #ifndef FNV_OWN_DeleteFileA
 extern "C" int __stdcall DeleteFileA(const char*);
 #endif
-#ifndef FNV_OWN_DeleteObject
+#if !defined(FNV_OWN_DeleteObject) && !defined(DeleteObject)
 extern "C" void __stdcall DeleteObject(void*);
 #endif
 #ifndef FNV_OWN_DestroyWindow
@@ -111,7 +111,7 @@ extern "C" void* __stdcall FindFirstFileA(const char*, void*);
 #ifndef FNV_OWN_FreeBlockImp
 extern "C" void __stdcall FreeBlockImp(void*);
 #endif
-#ifndef FNV_OWN_FreeLibrary
+#if !defined(FNV_OWN_FreeLibrary) && !defined(FreeLibrary)
 extern "C" void __stdcall FreeLibrary(void*);
 #endif
 #ifndef FNV_OWN_GetActiveWindow
@@ -419,4 +419,39 @@ extern "C" int __stdcall SetWindowPos(HWND, HWND, int, int, int, int, unsigned i
 #endif
 #ifndef FNV_OWN_ShowWindow
 extern "C" int __stdcall ShowWindow(HWND, int);
+#endif
+#ifndef FNV_OWN_SetWindowsHookExA
+extern "C" void* __stdcall SetWindowsHookExA(int, void*, void*, unsigned long);
+#endif
+#ifndef FNV_OWN_UnhookWindowsHookEx
+extern "C" int __stdcall UnhookWindowsHookEx(void*);
+#endif
+#ifndef FNV_OWN_CreateThread
+extern "C" void* __stdcall CreateThread(void*, unsigned long, void*, void*, unsigned long, unsigned long*);
+#endif
+#ifndef FNV_OWN_CoCreateInstance
+extern "C" long __stdcall CoCreateInstance(const GUID&, void*, unsigned long, const GUID&, void**);
+#endif
+#ifndef FNV_OWN_EnumChildWindows
+typedef int (__stdcall* WNDENUMPROC)(void*, long);
+extern "C" int __stdcall EnumChildWindows(void*, WNDENUMPROC, long);
+#endif
+#ifndef FNV_OWN_RegSetValueExA
+extern "C" long __stdcall RegSetValueExA(void*, const char*, unsigned long, unsigned long, const unsigned char*, unsigned long);
+#endif
+#ifndef FNV_OWN_RegCreateKeyExA
+extern "C" long __stdcall RegCreateKeyExA(void*, const char*, unsigned long, char*, unsigned long, unsigned long, void*, void**, unsigned long*);
+#endif
+#ifndef FNV_OWN_RegOpenKeyExA
+extern "C" long __stdcall RegOpenKeyExA(void*, const char*, unsigned long, unsigned long, void**);
+#endif
+#ifndef FNV_OWN_RegCloseKey
+extern "C" long __stdcall RegCloseKey(void*);
+#endif
+/* Import thunks the decompilation names directly (its units #define the Win32 name to these). */
+#ifndef FNV_OWN_fnv_Import_SuspendThread
+extern "C" int __stdcall fnv_Import_SuspendThread_00fdf15c(void*);
+#endif
+#ifndef FNV_OWN_CompareFileTime
+extern "C" long __stdcall CompareFileTime(const void*, const void*);
 #endif

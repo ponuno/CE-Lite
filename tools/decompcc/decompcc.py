@@ -339,6 +339,9 @@ def main():
     ap.add_argument('--errors')
     a = ap.parse_args()
     decomp = os.path.abspath(a.decomp)
+    # srcfilter's vtable-literal repair (R13) needs the function addresses of this tree's units.json; the default
+    # path assumes <repo>/ext/fnv_decomp, which is not where an out-of-tree build keeps the clone.
+    os.environ.setdefault('FNV_UNITS', os.path.join(decomp, 'build', 'units.json'))
     units = list(a.units)
     if a.batch:
         units += [l.strip() for l in open(a.batch) if l.strip()]

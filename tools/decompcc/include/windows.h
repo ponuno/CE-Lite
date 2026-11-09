@@ -25,6 +25,8 @@ typedef struct tagMSG { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; D
 typedef struct _GUID { unsigned long Data1; unsigned short Data2; unsigned short Data3; unsigned char Data4[8]; } GUID;
 typedef GUID CLSID; typedef GUID IID;
 typedef const GUID& REFGUID; typedef const GUID& REFCLSID; typedef const GUID& REFIID;
+typedef void* HHOOK;
+typedef long (__stdcall* HOOKPROC)(int, unsigned int, long);
 typedef void* LPSECURITY_ATTRIBUTES;
 typedef struct _SECURITY_ATTRIBUTES { DWORD nLength; void* lpSecurityDescriptor; BOOL bInheritHandle; } SECURITY_ATTRIBUTES;
 #define TRUE 1

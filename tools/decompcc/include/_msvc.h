@@ -53,3 +53,7 @@ template <class F> inline F __fnv_opaque(F f) { return f; }  /* errfix.opaque_fn
 /* p->T::T() used as an expression (errfix): run the constructor in place, the result is the object */
 template <class T> inline T* __fnv_ctorcall(T* p) { ::new ((void*)p) T(); return p; }
 #endif
+/* MSVC 2008 checked-iterator machinery: the decompilation only calls these sanity checks, which do nothing here. */
+#define _SCL_SECURE_VALIDATE(x) ((void)0)
+#define _SCL_SECURE_VALIDATE_RANGE(x) ((void)0)
+#define _SCL_SECURE_ALWAYS_VALIDATE(x) ((void)0)

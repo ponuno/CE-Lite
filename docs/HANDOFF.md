@@ -2,6 +2,22 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
+## Обновление upstream (2026-11-09, в работе)
+
+- Актуальный `fnv_decomp` `91e1b6e8d8bb` собран заново: **2887 из 2989** unit'ов
+  (decompcc -> stitch -> dataextract -> make). Сборка `093fea050e45`.
+- **Stage 3 в fnvemu доходит до `LoadDataFiles`**: TES-конструктор, сканирование
+  `Data\*.esm`, инициализация магии. Падает в конструкторе `BGSChangeFlags`
+  (`0x008c71b0`: `this` пришёл равным 4) — несоответствие ABI в decomp-исходнике
+  staging-блока, не в платформе.
+- **Временно пропущен `CreateDefaultTopics()`** в `InitializeMagicSystem`: таблица
+  editor ID из образа exe приходит в map как не-C-строка, и map копирует мегабайты.
+  Вернуть после разбора layout'а таблицы.
+- Локальные правки upstream (заголовки, порядок специализаций, ABI-места):
+  `tools/decompcc/fork-patches/0100-upstream-2026-11-09-build-fixes.patch`.
+- Запуск отладчика: путь к игре в `run.sh` **обязательно в кавычках** (пробелы в
+  `Fallout New Vegas enplczru`); иначе `FNV_ROOT` обрезается и master file «не найден».
+
 ## Статус
 
 - **Stage 3 проходит на всех трёх стендах** (сборка `a440d72e6f4c`): Azahar
