@@ -11,6 +11,7 @@ typedef int INT; typedef unsigned __int64 ULONGLONG; typedef __int64 LONGLONG; t
 typedef HANDLE HWND; typedef HANDLE HINSTANCE; typedef HANDLE HMODULE; typedef long HRESULT; typedef uintptr_t UINT_PTR;
 typedef intptr_t INT_PTR; typedef uintptr_t ULONG_PTR; typedef intptr_t LONG_PTR; typedef ULONG_PTR DWORD_PTR; typedef LONG_PTR LPARAM; typedef UINT_PTR WPARAM;
 typedef union _LARGE_INTEGER { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; } LARGE_INTEGER;
+typedef union _ULARGE_INTEGER { struct { DWORD LowPart; DWORD HighPart; }; ULONGLONG QuadPart; } ULARGE_INTEGER;
 typedef struct _CRITICAL_SECTION { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; } CRITICAL_SECTION, *LPCRITICAL_SECTION;
 typedef struct _RECT { LONG left, top, right, bottom; } RECT; typedef struct _POINT { LONG x, y; } POINT;
 #define TRUE 1

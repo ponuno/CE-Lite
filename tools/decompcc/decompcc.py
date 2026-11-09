@@ -39,7 +39,19 @@ def cc1_target():
     """-target-cpu/-target-feature/-mfloat-abi/-resource-dir/builtin-include arguments for ARMv6K hard-float,
     taken once from the Clang driver."""
     p = os.path.join(HERE, 'cc1_target.json')
-    if not os.path.isfile(p):
+    cached = None
+    if os.path.isfile(p):
+        import json
+        try:
+            cached = json.load(open(p))
+        except ValueError:
+            cached = None
+    # The cached resource dir is absolute and specific to the machine that generated it (Windows
+    # LLVM vs the Linux one used before). Regenerate instead of compiling against missing headers.
+    stale = cached is None
+    if cached and '-resource-dir' in cached:
+        stale = not os.path.isdir(cached[cached.index('-resource-dir') + 1])
+    if stale:
         import json
         import shlex
         r = subprocess.run([CLANG, '--target=armv6k-none-eabihf', '-mcpu=mpcore', '-mfpu=vfp2', '-mfloat-abi=hard',
@@ -48,14 +60,14 @@ def cc1_target():
         keep, i = [], 0
         while i < len(c):
             if c[i] in ('-target-cpu', '-target-feature', '-mfloat-abi', '-resource-dir') or \
-                    (c[i] == '-internal-isystem' and 'lib/clang' in c[i + 1]):
+                    (c[i] == '-internal-isystem' and 'lib/clang' in c[i + 1].replace('\\', '/')):
                 keep += [c[i], c[i + 1]]
                 i += 2
             else:
                 i += 1
         json.dump(keep, open(p, 'w'))
-    import json
-    return json.load(open(p))
+        return keep
+    return cached
 
 W32 = None
 
