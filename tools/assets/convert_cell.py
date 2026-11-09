@@ -360,6 +360,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="largest normal-map side (default 64; RGB8)")
     ap.add_argument("--max-refs", type=int, default=0,
                     help="use at most N placed references")
+    ap.add_argument("--include-ref", action="append", default=[],
+                    help="force-include a REFR form ID (repeatable) even if "
+                         "it is outside --radius/--max-refs or persistent")
     ap.add_argument("--radius", type=float, default=0.0,
                     help="keep references within this distance of the centre")
     ap.add_argument("--center", default=None,
@@ -467,6 +470,29 @@ def main(argv: list[str] | None = None) -> int:
         candidates.sort(key=lambda item: ref_distance(item[0], center))
         skipped["limit"] = len(candidates) - args.max_refs
         candidates = candidates[:args.max_refs]
+
+    include_ids = set()
+    for value in args.include_ref:
+        try:
+            include_ids.add(int(value, 0))
+        except ValueError:
+            ap.error(f"--include-ref {value!r} is not a form ID")
+    if include_ids:
+        have = {ref.form_id for ref, _form in candidates}
+        for ref in esm.refs_by_id.values():
+            if ref.form_id not in include_ids or ref.form_id in have:
+                continue
+            if cell.has_grid:
+                x0, y0, x1, y1 = cell.bounds()
+                if not (x0 <= ref.x <= x1 and y0 <= ref.y <= y1):
+                    continue
+            elif ref.cell_id != cell.form_id:
+                continue
+            form = esm.form(ref.base_id)
+            if form is None or not form.model or form.is_actor:
+                continue
+            candidates.append((ref, form))
+            have.add(ref.form_id)
 
     if not candidates and not (args.include_land or args.include_water):
         print("error: no renderable references after filtering", file=sys.stderr)

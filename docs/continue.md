@@ -359,6 +359,22 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 - Не сделано (следующие вехи): bhk static collision (M3), двери/interior
   (M4), crosshair/полный HUD (M5), железо (M6).
 
+### Stage 5 M3: static collision (2026-11-10)
+
+- `nif.py`: bhk-парсер (collision object/rigid body/MOPP/packed tri-strips/
+  box/convex/capsule/sphere/list/transform), `HAVOK_SCALE = 7.0`.
+- `convert_area.py --game-data`: world-space OBB/triangle shapes + AABB в
+  `area.game`; финальная площадь 8 ячеек — 70 shape, 4602 треугольника,
+  `area.f3m` 4,35 МиБ, `area.game` 128 552 байта, budget OK.
+  `--include-ref 0x1055e0/0x10636f` добавляет persistent-салун и дверь,
+  которые не попадают в `--max-refs`.
+- `collision.c`: 15-осевой SAT для OBB, sphere samples для triangle mesh,
+  полы зданий выше terrain; дороги/землю по-прежнему держит terrain.
+- Проверено в Azahar: спавн на полу салуна, стена не проходится (игрок
+  скользит вдоль неё). `spawn.txt` — отладочный spawn, `autoplay.txt` с
+  пустым содержимым идёт прямо, `turn` — по кругу.
+- Дальше: M4 двери/interior.
+
 ## 5. Следующие шаги
 
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий

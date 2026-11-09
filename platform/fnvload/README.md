@@ -65,9 +65,13 @@ make
 - Управление: circle pad — ходьба, C-stick/D-pad — обзор, B — прыжок,
   X — присед, Y — бег/шаг, START — выход. Нижний экран — отладочный HUD
   (FPS, позиция, resident cells, linear free).
-- В этой итерации коллизия — только terrain heightfield из `G5M`; стены,
-  bhk-примитивы и двери (`XTEL` уже пишутся в `area.game`) — следующие
-  вехи M3/M4.
+- В этой итерации коллизия — terrain heightfield + bhk static shapes
+  (`G5M`): OBB против AABB игрока и triangle mesh (sphere samples), двери
+  (`XTEL`) уже пишутся в `area.game`. Интерактивные двери и interior —
+  следующая веха M4.
+- `sdmc:/3ds/fnv/spawn.txt` — отладочный override spawn: `x y z yaw_deg`.
+- `autoplay.txt` с пустым содержимым идёт прямо; слово `turn` включает
+  старое движение по кругу.
 
 ## Отладчик (Luma3DS 13.x, вместо фото экрана)
 Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).

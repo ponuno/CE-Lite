@@ -25,6 +25,30 @@
 - Ограничение этой вехи: статика (стены/дома) и двери ещё не
   обрабатываются — M3 (bhk) и M4 (`interact.c` + interior scene) дальше.
 
+### Stage 5 M3 (2026-11-10, static collision)
+
+- `nif.py` читает bhk: `bhkCollisionObject` → `bhkRigidBody(T)` →
+  `bhkMoppBvTreeShape` → `bhkPackedNiTriStripsShape`/`hkPackedNiTriStripsData`,
+  а также box/convex/capsule/sphere/list/transform. Havok-геометрия
+  масштабируется на `HAVOK_SCALE = 7.0`; convex/capsule/sphere сводятся к OBB,
+  packed tri-strips остаются треугольниками.
+- `convert_area.py --game-data` пишет в `area.game` 61 shape / 3852
+  треугольника для Goodsprings 3×3; каждый shape имеет world AABB.
+- Для финальной площади `--include-ref 0x1055e0` (салун) и
+  `--include-ref 0x10636f` (дверь) добавляют persistent-REF, которые не
+  попадают в `--max-refs`: 8 ячеек, 70 shape / 4602 треугольника,
+  `area.f3m` 4,35 МиБ, `area.game` 128 552 байта, budget OK.
+- `collision.c`: OBB против AABB игрока (15-осевой SAT) и triangle mesh
+  (sphere samples вдоль капсулы); горизонтальные поверхности выше terrain
+  поддерживают полы зданий, дороги остаются за terrain heightfield.
+- Проверено в Azahar: спавн на полу салуна (`spawn.txt`), игрок упирается
+  в стену и скользит вдоль неё, сквозь стену не проходит. В финальной
+  площади спавн в Goodsprings (`-71680, 2048`) стоит на terrain.
+- Сборка `2026-11-09T22:25:45Z-4bffe17c10c6`, `fnvload.3dsx` SHA256
+  `B87F73D6737CC97A0715905C3744BDC506683D290D627B5A1DAECFC1A2518FA2`.
+  Azahar: Goodsprings, 7 resident, linear free ~1,9 МиБ, FPS ~20 при
+  100% CPU (финальная площадь больше прежней 3×3).
+
 ## Cell pipeline (2026-11-09, stage 4 рисует настоящую ячейку)
 
 - Добавлен офлайн-путь «ESM → NIF → F3M1»:

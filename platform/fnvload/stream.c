@@ -16,12 +16,14 @@
 #include "stream.h"
 
 static F3mCell s_resident[F3M_MAX_CELLS];
+static bool s_defer_logged[F3M_MAX_CELLS];
 static int s_count;
 static int s_radius = 1;
 
 void stream_init(void)
 {
     memset(s_resident, 0, sizeof s_resident);
+    memset(s_defer_logged, 0, sizeof s_defer_logged);
     s_count = f3m_cell_count();
 }
 
@@ -94,11 +96,16 @@ void stream_update(const float eye[3])
          * cell's geometry does not fit, and retry after another unload. */
         if (linearSpaceFree() < (size_t)meta->size + 256 * 1024)
         {
-            plat_log("stream: defer '%s' (%ld bytes, linear free %u)\n",
-                     meta->name, meta->size,
-                     (unsigned)linearSpaceFree());
+            if (!s_defer_logged[i])
+            {
+                plat_log("stream: defer '%s' (%ld bytes, linear free %u)\n",
+                         meta->name, meta->size,
+                         (unsigned)linearSpaceFree());
+                s_defer_logged[i] = true;
+            }
             continue;
         }
+        s_defer_logged[i] = false;
         if (f3m_load_cell_into(i, &s_resident[i]))
             plat_log("stream: load '%s' (camera cell %d,%d, resident %d)\n",
                      meta->name, cgx, cgy, stream_resident_count());

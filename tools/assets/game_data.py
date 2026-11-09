@@ -13,10 +13,10 @@ sidecar with the data the renderer does not store:
 The format is binary little-endian and versioned.  It is deliberately flat so
 the 3DS runtime can read it with ``fread`` and no JSON parser.
 
-Layout (version 1)::
+Layout (version 2)::
 
     char magic[4] = "G5M1"
-    u32 version = 1
+    u32 version = 2
     u32 scene_count
     per scene:
         u32 form_id, i32 grid_x, i32 grid_y
@@ -41,6 +41,7 @@ Layout (version 1)::
                 u32 type
                 f32 transform[16]      # row-major 4x4
                 f32 dims[3]            # box half-extents / radius / height
+                f32 bounds[6]          # world AABB (min xyz, max xyz)
                 u32 vertex_count
                 f32 vertices[vertex_count*3]
                 u32 index_count
@@ -50,6 +51,9 @@ Layout (version 1)::
 Doors whose destination cell is not part of this file store
 ``dest_scene = dest_cell = -1``; the runtime can then load another scene or
 fall back to ``dest_pos``.  A future ``--interior`` pass will link scenes.
+
+Version 2 adds the world AABB (``bounds[6]``) to every static shape so the
+runtime broadphase does not have to transform vertices at load time.
 """
 
 from __future__ import annotations
@@ -58,7 +62,7 @@ import math
 import struct
 
 MAGIC = b"G5M1"
-VERSION = 1
+VERSION = 2
 TERRAIN_GRID = 33
 TERRAIN_POINTS = TERRAIN_GRID * TERRAIN_GRID
 
@@ -78,7 +82,7 @@ SHAPE_TRIANGLE_MESH = 5
 DOOR_RECORD = struct.Struct("<I3f f 6f i i 3f f I")
 SCENE_HEADER = struct.Struct("<IiiI f 3f f I")
 CELL_HEADER = struct.Struct("<IiiI")
-SHAPE_HEADER = struct.Struct("<I 16f 3f I")
+SHAPE_HEADER = struct.Struct("<I 16f 3f 6f I")
 
 
 class G5mError(Exception):
@@ -109,13 +113,14 @@ class GameDoor:
 
 
 class GameShape:
-    __slots__ = ("type", "transform", "dims", "vertices", "indices")
+    __slots__ = ("type", "transform", "dims", "bounds", "vertices", "indices")
 
     def __init__(self, type_: int = SHAPE_BOX, transform=None, dims=(0.0,) * 3,
-                 vertices=None, indices=None):
+                 bounds=None, vertices=None, indices=None):
         self.type = int(type_)
         self.transform = tuple(float(v) for v in (transform or identity()))
         self.dims = tuple(float(v) for v in dims)
+        self.bounds = tuple(float(v) for v in (bounds or (0.0,) * 6))
         self.vertices = list(vertices or ())
         self.indices = list(indices or ())
 
@@ -236,6 +241,32 @@ def terrain_from_mesh(mesh) -> list[float] | None:
     return [float(v[2]) for v in mesh.vertices]
 
 
+def transform_point(matrix, point):
+    x, y, z = point
+    return (matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3],
+            matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7],
+            matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11])
+
+
+def box_bounds(transform, dims):
+    """World AABB of an oriented box (transform row-major, dims = half extents)."""
+    cx, cy, cz = transform[3], transform[7], transform[11]
+    ex = (abs(transform[0]) * dims[0] + abs(transform[1]) * dims[1] +
+          abs(transform[2]) * dims[2])
+    ey = (abs(transform[4]) * dims[0] + abs(transform[5]) * dims[1] +
+          abs(transform[6]) * dims[2])
+    ez = (abs(transform[8]) * dims[0] + abs(transform[9]) * dims[1] +
+          abs(transform[10]) * dims[2])
+    return (cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez)
+
+
+def points_bounds(points):
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    zs = [p[2] for p in points]
+    return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+
+
 # ---- writing ----------------------------------------------------------------
 
 def _write_u32(f, value: int) -> None:
@@ -290,7 +321,7 @@ def write_g5m(path: str, scenes) -> None:
                 for shape in cell.shapes:
                     f.write(SHAPE_HEADER.pack(
                         shape.type, *shape.transform, *shape.dims,
-                        len(shape.vertices) // 3))
+                        *shape.bounds, len(shape.vertices) // 3))
                     if shape.vertices:
                         _write_vec(f, shape.vertices, len(shape.vertices))
                     _write_u32(f, len(shape.indices))
@@ -384,7 +415,8 @@ def read_g5m(path: str) -> list[GameScene]:
                     shape.type = values[0]
                     shape.transform = tuple(values[1:17])
                     shape.dims = tuple(values[17:20])
-                    vertex_count = values[20]
+                    shape.bounds = tuple(values[20:26])
+                    vertex_count = values[26]
                     if vertex_count > 1 << 20:
                         raise G5mError(f"{path}: shape has {vertex_count} verts")
                     shape.vertices = list(r.vec(vertex_count * 3))

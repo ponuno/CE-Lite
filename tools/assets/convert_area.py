@@ -369,12 +369,15 @@ def find_spawn(esm: esm_mod.EsmFile, converted, override: str | None):
 
 
 def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
-                     spawn_yaw: float, lod_meshes, no_doors: bool = False):
+                     spawn_yaw: float, lod_meshes, no_doors: bool = False,
+                     game=None, no_collision: bool = False,
+                     center=None, radius: float = 0.0):
     """Build the G5M scene that mirrors the converted F3M cells."""
     cells = []
     cell_index = {item["cell"].form_id: index
                   for index, item in enumerate(converted)}
     game_cells_by_grid = {}
+    model_shapes: dict[str, list] = {}
     for item in converted:
         cell = item["cell"]
         gx = cell.grid_x if cell.grid_x is not None else 0
@@ -392,6 +395,69 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                 break
         cells.append(game_cell)
         game_cells_by_grid[(gx, gy)] = game_cell
+
+        if no_collision or game is None:
+            continue
+        used_models = {(m.get("model") or "").replace("\\", "/").lower()
+                       for m in item["report"].get("models", [])}
+        if not used_models:
+            continue
+        for ref in esm.refs_by_id.values():
+            form = esm.form(ref.base_id)
+            if form is None or not form.model:
+                continue
+            model_key = form.model.replace("\\", "/").lower()
+            if model_key not in used_models:
+                continue
+            rgx = math.floor(ref.x / esm_mod.CELL_SIZE)
+            rgy = math.floor(ref.y / esm_mod.CELL_SIZE)
+            if (rgx, rgy) != (gx, gy):
+                continue
+            if center is not None and radius > 0:
+                if math.hypot(ref.x - center[0], ref.y - center[1]) > radius:
+                    continue
+            shapes = model_shapes.get(model_key)
+            if shapes is None:
+                try:
+                    data, _archive, _resolved = game.read_model(form.model)
+                    shapes = nif_mod.NifFile(data).collision_shapes()
+                except Exception:
+                    shapes = []
+                model_shapes[model_key] = shapes
+            if not shapes:
+                continue
+            ref_m = convert_cell.ref_matrix(ref)
+            for shape in shapes:
+                world_m = nif_mod.mat_mul(ref_m, shape.transform)
+                if shape.type == "box":
+                    flat = [v for row in world_m for v in row]
+                    dims = list(shape.dims)
+                    # Bake any REFR/body scale into the half extents and
+                    # keep the SAT axes unit length.
+                    for r in range(3):
+                        ax = flat[r * 4:r * 4 + 3]
+                        length = math.sqrt(sum(v * v for v in ax))
+                        if length > 1e-6:
+                            dims[r] *= length
+                            for i in range(3):
+                                flat[r * 4 + i] /= length
+                    bounds = game_data.box_bounds(flat, dims)
+                    game_cell.shapes.append(game_data.GameShape(
+                        type_=game_data.SHAPE_BOX,
+                        transform=flat,
+                        dims=dims,
+                        bounds=bounds))
+                elif shape.type == "mesh":
+                    verts = [nif_mod.transform_point(world_m, v)
+                             for v in shape.vertices]
+                    if not verts or not shape.indices:
+                        continue
+                    game_cell.shapes.append(game_data.GameShape(
+                        type_=game_data.SHAPE_TRIANGLE_MESH,
+                        transform=game_data.identity(),
+                        bounds=game_data.points_bounds(verts),
+                        vertices=[c for v in verts for c in v],
+                        indices=shape.indices))
 
     if not no_doors:
         # Doors are often persistent references: their REFR lives in a
@@ -471,6 +537,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-normal", type=int, default=32)
     ap.add_argument("--max-refs", type=int, default=0,
                     help="per-cell reference cap (0 = all)")
+    ap.add_argument("--include-ref", action="append", default=[],
+                    help="force-include a REFR form ID in every cell "
+                         "(repeatable), e.g. a persistent building/door")
     ap.add_argument("--skip-transparent", action="store_true")
     ap.add_argument("--skip-unlit", action="store_true")
     ap.add_argument("--no-normal-maps", action="store_true")
@@ -498,6 +567,8 @@ def main(argv: list[str] | None = None) -> int:
                          "centre of the first cell on the terrain)")
     ap.add_argument("--no-doors", action="store_true",
                     help="do not write REFR.XTEL door links into area.game")
+    ap.add_argument("--no-collision", action="store_true",
+                    help="do not extract bhk collision shapes into area.game")
     ap.add_argument("--lod-rings", type=int, default=1,
                     help="LOD block rings around the selected cells (default 1)")
     ap.add_argument("--lod-max-blocks", type=int, default=24,
@@ -585,6 +656,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd += ["--esm", host_path(args.esm)]
         if args.max_refs:
             cmd += ["--max-refs", str(args.max_refs)]
+        for value in args.include_ref:
+            cmd += ["--include-ref", value]
         if args.skip_transparent:
             cmd.append("--skip-transparent")
         if args.skip_unlit:
@@ -639,13 +712,20 @@ def main(argv: list[str] | None = None) -> int:
 
     lod_meshes: list = []
     lod_report = {"enabled": False}
-    if not args.no_lod:
-        print("lod: indexing game files and reading terrain LOD blocks")
-        game = GameFiles(game, quiet=True)
-        for warning in game.warnings:
+    game_files = None
+    if args.game_data and not args.no_collision:
+        print("collision: indexing game files")
+        game_files = GameFiles(game, quiet=True)
+        for warning in game_files.warnings:
             print(f"warning: {warning}", file=sys.stderr)
+    if not args.no_lod:
+        if game_files is None:
+            print("lod: indexing game files and reading terrain LOD blocks")
+            game_files = GameFiles(game, quiet=True)
+            for warning in game_files.warnings:
+                print(f"warning: {warning}", file=sys.stderr)
         lod_meshes, lod_report = build_lod(
-            esm, game, world_id, cells, out,
+            esm, game_files, world_id, cells, out,
             rings=args.lod_rings, max_blocks=args.lod_max_blocks,
             max_texture=args.lod_max_texture, z_offset=args.lod_z_offset,
             convert_texture=not args.no_textures,
@@ -721,7 +801,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.game_data:
         scene = build_game_scene(esm, converted, world_id, spawn_pos,
                                  spawn_yaw, lod_meshes,
-                                 no_doors=args.no_doors)
+                                 no_doors=args.no_doors,
+                                 game=game_files,
+                                 no_collision=args.no_collision,
+                                 center=(cx, cy), radius=args.radius)
         game_data.write_g5m(game_path, [scene])
         game_report = {
             "enabled": True,
@@ -729,11 +812,17 @@ def main(argv: list[str] | None = None) -> int:
             "bytes": os.path.getsize(game_path),
             "cells": len(scene.cells),
             "doors": sum(len(cell.doors) for cell in scene.cells),
+            "shapes": sum(len(cell.shapes) for cell in scene.cells),
+            "triangles": sum(len(shape.indices) // 3
+                             for cell in scene.cells
+                             for shape in cell.shapes),
             "spawn": [round(v, 3) for v in scene.spawn],
             "spawn_yaw": round(scene.spawn_yaw, 6),
         }
         print(f"wrote {game_path}: {game_report['bytes']} bytes, "
               f"{game_report['cells']} cells, {game_report['doors']} doors, "
+              f"{game_report['shapes']} shapes, "
+              f"{game_report['triangles']} collision triangles, "
               f"spawn {game_report['spawn']} yaw {game_report['spawn_yaw']:.3f}")
     else:
         print("game data: skipped (use --game-data for stage 5)")

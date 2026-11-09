@@ -33,6 +33,7 @@ def make_scene():
     cell.shapes.append(game_data.GameShape(
         type_=game_data.SHAPE_BOX,
         dims=(32.0, 32.0, 64.0),
+        bounds=(-32.0, -32.0, -64.0, 32.0, 32.0, 64.0),
         vertices=[0.0, 0.0, 0.0],
         indices=[0, 0, 0]))
     scene = game_data.GameScene(form_id=0x000DA726, grid_x=-18, grid_y=0,
@@ -81,6 +82,8 @@ class G5mTests(unittest.TestCase):
         shape = cell.shapes[0]
         self.assertEqual(shape.type, game_data.SHAPE_BOX)
         self.assertEqual(shape.dims, (32.0, 32.0, 64.0))
+        self.assertEqual(shape.bounds, (-32.0, -32.0, -64.0,
+                                         32.0, 32.0, 64.0))
         self.assertEqual(shape.vertices, [0.0, 0.0, 0.0])
         self.assertEqual(shape.indices, [0, 0, 0])
 
@@ -125,6 +128,19 @@ class G5mTests(unittest.TestCase):
             (10.0, 20.0, 30.0), 0.0)
         self.assertEqual((lo_x, lo_y, lo_z), (-54.0, -44.0, 30.0))
         self.assertEqual((hi_x, hi_y, hi_z), (74.0, 84.0, 158.0))
+
+    def test_box_bounds(self):
+        transform = list(game_data.identity())
+        transform[3], transform[7], transform[11] = 10.0, 20.0, 30.0
+        lo_x, lo_y, lo_z, hi_x, hi_y, hi_z = game_data.box_bounds(
+            transform, (2.0, 3.0, 4.0))
+        self.assertEqual((lo_x, lo_y, lo_z), (8.0, 17.0, 26.0))
+        self.assertEqual((hi_x, hi_y, hi_z), (12.0, 23.0, 34.0))
+
+    def test_points_bounds(self):
+        self.assertEqual(game_data.points_bounds(
+            [(1.0, 2.0, 3.0), (-1.0, 5.0, 0.0)]),
+            (-1.0, 2.0, 0.0, 1.0, 5.0, 3.0))
 
 
 if __name__ == "__main__":

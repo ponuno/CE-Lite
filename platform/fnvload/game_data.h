@@ -20,6 +20,12 @@ extern "C" {
 #define G5M_CELL_HAS_TERRAIN 0x1
 #define G5M_CELL_INTERIOR 0x2
 
+#define G5M_SHAPE_BOX 1
+#define G5M_SHAPE_SPHERE 2
+#define G5M_SHAPE_CAPSULE 3
+#define G5M_SHAPE_CONVEX 4
+#define G5M_SHAPE_TRIANGLE_MESH 5
+
 typedef struct
 {
     u32 form_id;
@@ -38,6 +44,7 @@ typedef struct
     u32 type;
     float transform[16];
     float dims[3];
+    float bounds[6];
     u32 vertex_count;
     float* vertices;       /* vertex_count * 3 */
     u32 index_count;

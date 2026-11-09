@@ -34,11 +34,47 @@ static bool autoplay(void)
     return v != 0;
 }
 
+/* "turn" in autoplay.txt keeps the old circular path; an empty file walks
+ * straight, which is what wall/door tests want. */
+static bool autoplay_turn(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "turn"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
 static void snap_to_ground(float pos[3])
 {
     float ground;
     if (collision_terrain_height(pos[0], pos[1], &ground))
         pos[2] = ground + 32.0f;
+}
+
+/* Debug override: sdmc:/3ds/fnv/spawn.txt = "x y z yaw_deg". */
+static bool read_spawn_override(float pos[3], float* yaw_rad)
+{
+    FILE* f = fopen("sdmc:/3ds/fnv/spawn.txt", "rb");
+    if (!f) return false;
+    float x, y, z, yaw_deg;
+    int n = fscanf(f, "%f %f %f %f", &x, &y, &z, &yaw_deg);
+    fclose(f);
+    if (n != 4) return false;
+    pos[0] = x; pos[1] = y; pos[2] = z;
+    *yaw_rad = yaw_deg * (3.14159265f / 180.0f);
+    plat_log("game: spawn.txt override %.1f %.1f %.1f yaw %.1f\n",
+             x, y, z, yaw_deg);
+    return true;
 }
 
 static void setup_screens(void)
@@ -95,9 +131,12 @@ int game_run(const char* scene_path, const char* game_path,
     }
 
     float spawn[3] = { scene->spawn[0], scene->spawn[1], scene->spawn[2] };
-    snap_to_ground(spawn);
+    float spawn_yaw = scene->spawn_yaw;
+    read_spawn_override(spawn, &spawn_yaw);
+    if (spawn[2] <= 0.0f)
+        snap_to_ground(spawn);
     Player player;
-    player_init(&player, spawn, scene->spawn_yaw);
+    player_init(&player, spawn, spawn_yaw);
     stream_init();
     float eye[3];
     player_eye(&player, eye);
@@ -114,12 +153,13 @@ int game_run(const char* scene_path, const char* game_path,
 
     plat_log("game: spawn %.1f %.1f %.1f yaw %.3f, resident %d, "
              "linear free %u\n", spawn[0], spawn[1], spawn[2],
-             scene->spawn_yaw, stream_resident_count(),
+             spawn_yaw, stream_resident_count(),
              (unsigned)linearSpaceFree());
 
     int frames = 0;
     int hud_frames = 0;
     bool auto_play = autoplay();
+    bool auto_turn = autoplay_turn();
     if (auto_play && max_frames <= 0) max_frames = 1800;
     if (auto_play) plat_log("game: autoplay.txt found: walking forward (max %d frames)\n", max_frames);
     unsigned long long freq = os_tick_freq();
@@ -138,7 +178,7 @@ int game_run(const char* scene_path, const char* game_path,
         if (auto_play)
         {
             held |= KEY_CPAD_UP;
-            if ((frames % 240) < 120)
+            if (auto_turn && (frames % 240) < 120)
                 held |= KEY_CSTICK_RIGHT;
         }
 
@@ -164,7 +204,7 @@ int game_run(const char* scene_path, const char* game_path,
         if (player.pos[2] < -100000.0f)
         {
             plat_log("game: fell out of the world, respawning\n");
-            player_init(&player, spawn, scene->spawn_yaw);
+            player_init(&player, spawn, spawn_yaw);
         }
 
         player_eye(&player, eye);

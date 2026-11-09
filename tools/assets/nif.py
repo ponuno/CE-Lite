@@ -30,11 +30,13 @@ Usage from the command line (inspection):
 
 from __future__ import annotations
 
+import math
 import struct
 import sys
 
 NIF_VERSION = 0x14020007          # 20.2.0.7
 SUPPORTED_BSVER = {34}            # Fallout 3 / New Vegas
+HAVOK_SCALE = 7.0                 # Gamebryo units per Havok unit (Bethesda)
 
 # Subclasses of NiNode: the inherited part (including the children array) is
 # serialised first, so walking it is safe even when the trailing fields of the
@@ -162,6 +164,30 @@ class Scene:
         self.textures: list[str] = []
         self.normal_textures: list[str] = []
         self.unsupported_properties: dict[str, int] = {}
+
+
+class CollisionShape:
+    """A static collision shape in NIF local space.
+
+    ``type`` is ``"box"`` (oriented box: ``transform`` + half extents ``dims``)
+    or ``"mesh"`` (triangle soup: ``transform`` + ``vertices`` + ``indices``).
+    Convex/capsule/sphere shapes are approximated by their local AABB box in
+    the converter; packed tri-strips stay as triangles.
+    """
+
+    __slots__ = ("type", "transform", "dims", "vertices", "indices")
+
+    def __init__(self, type_: str, transform=None, dims=(0.0, 0.0, 0.0),
+                 vertices=None, indices=None):
+        self.type = type_
+        self.transform = transform or identity()
+        self.dims = tuple(float(v) for v in dims)
+        self.vertices = list(vertices or ())
+        self.indices = list(indices or ())
+
+    def __repr__(self) -> str:
+        return (f"CollisionShape({self.type!r}, dims={self.dims}, "
+                f"{len(self.vertices)} verts, {len(self.indices)} indices)")
 
 
 
@@ -489,6 +515,272 @@ class NifFile:
                 alpha_threshold, alpha_func, blend_src, blend_dst,
                 two_sided, unlit)
 
+
+    # ---- collision (bhk) ----------------------------------------------------
+
+    @staticmethod
+    def _quat_matrix(x: float, y: float, z: float, w: float):
+        n = math.sqrt(x * x + y * y + z * z + w * w)
+        if n > 1e-20:
+            x, y, z, w = x / n, y / n, z / n, w / n
+        else:
+            x = y = z = 0.0
+            w = 1.0
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        wx, wy, wz = w * x, w * y, w * z
+        return [[1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), 0.0],
+                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), 0.0],
+                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), 0.0],
+                [0.0, 0.0, 0.0, 1.0]]
+
+    @staticmethod
+    def _translation_matrix(x: float, y: float, z: float):
+        m = identity()
+        m[0][3], m[1][3], m[2][3] = x, y, z
+        return m
+
+    def _body_transform(self, block: Block):
+        """bhkRigidBody translation (Vector4) + rotation (QuaternionXYZW)."""
+        r = block.reader(self.data)
+        r.p += 52
+        tx, ty, tz, _tw = r.f32(), r.f32(), r.f32(), r.f32()
+        qx, qy, qz, qw = r.f32(), r.f32(), r.f32(), r.f32()
+        m = self._quat_matrix(qx, qy, qz, qw)
+        m[0][3], m[1][3], m[2][3] = (tx * HAVOK_SCALE, ty * HAVOK_SCALE,
+                                     tz * HAVOK_SCALE)
+        return m
+
+    @staticmethod
+    def _box_from_points(points, transform, radius: float = 0.0):
+        if not points:
+            return None
+        lo = [min(p[i] for p in points) - radius for i in range(3)]
+        hi = [max(p[i] for p in points) + radius for i in range(3)]
+        center = [(lo[i] + hi[i]) * 0.5 for i in range(3)]
+        dims = [max((hi[i] - lo[i]) * 0.5, 1e-3) for i in range(3)]
+        m = mat_mul(transform,
+                    NifFile._translation_matrix(center[0], center[1], center[2]))
+        return CollisionShape("box", m, dims)
+
+    def _packed_tri_data(self, block: Block):
+        """hkPackedNiTriStripsData -> (vertices, triangle indices)."""
+        r = block.reader(self.data)
+        key_count = r.u32()
+        if key_count > 1 << 20:
+            raise NifError(f"{block.type}: too many triangles ({key_count})")
+        triangles = []
+        for _ in range(key_count):
+            p1, p2, p3 = r.u16(), r.u16(), r.u16()
+            r.u16()                         # welding info
+            triangles.extend((p1, p2, p3))
+        num_verts = r.u32()
+        if num_verts > 1 << 20:
+            raise NifError(f"{block.type}: too many vertices ({num_verts})")
+        r.u8()                              # compressed flag
+        vertices = [r.vec3() for _ in range(num_verts)]
+        # Sub-parts (filter, vertex count, material) are not needed for
+        # collision; skip them if present.
+        if r.p + 2 <= len(self.data):
+            sub_count = r.u16()
+            for _ in range(sub_count):
+                r.u8(); r.u8(); r.u16(); r.u32(); r.u32()
+        return vertices, triangles
+
+    def _collect_shape(self, index: int, transform, out: list,
+                       visited: set[int], depth: int = 0) -> None:
+        if depth > 8 or index < 0 or index >= len(self.blocks):
+            return
+        if index in visited:
+            return
+        visited.add(index)
+        block = self.blocks[index]
+
+        if block.type == "bhkMoppBvTreeShape":
+            r = block.reader(self.data)
+            child = r.u32()
+            self._collect_shape(child, transform, out, visited, depth + 1)
+            return
+
+        if block.type == "bhkPackedNiTriStripsShape":
+            r = block.reader(self.data)
+            r.p += 16
+            sx, sy, sz, _sw = r.f32(), r.f32(), r.f32(), r.f32()
+            r.p = block.offset + 52
+            data_index = r.u32()
+            if not (0 <= data_index < len(self.blocks)):
+                return
+            data_block = self.blocks[data_index]
+            if data_block.type != "hkPackedNiTriStripsData":
+                return
+            vertices, indices = self._packed_tri_data(data_block)
+            if sx != 1.0 or sy != 1.0 or sz != 1.0:
+                vertices = [(x * sx, y * sy, z * sz) for x, y, z in vertices]
+            vertices = [(x * HAVOK_SCALE, y * HAVOK_SCALE, z * HAVOK_SCALE)
+                        for x, y, z in vertices]
+            valid = [i for i in indices if i < len(vertices)]
+            if vertices and valid:
+                out.append(CollisionShape("mesh", transform,
+                                          vertices=vertices,
+                                          indices=valid))
+            return
+
+        if block.type == "bhkNiTriStripsShape":
+            r = block.reader(self.data)
+            r.p += 32
+            sx, sy, sz, _sw = r.f32(), r.f32(), r.f32(), r.f32()
+            r.p = block.offset + 48
+            count = r.u32()
+            parts = [r.u32() for _ in range(count)]
+            for part in parts:
+                if not (0 <= part < len(self.blocks)):
+                    continue
+                pb = self.blocks[part]
+                if pb.type not in ("NiTriStripsData", "NiTriShapeData"):
+                    continue
+                verts, _normals, _uvs, indices, _ = self._geometry_data(pb)
+                if sx != 1.0 or sy != 1.0 or sz != 1.0:
+                    verts = [(x * sx, y * sy, z * sz) for x, y, z in verts]
+                verts = [(x * HAVOK_SCALE, y * HAVOK_SCALE, z * HAVOK_SCALE)
+                         for x, y, z in verts]
+                if verts and indices:
+                    out.append(CollisionShape("mesh", transform,
+                                              vertices=verts,
+                                              indices=indices))
+            return
+
+        if block.type == "bhkBoxShape":
+            r = block.reader(self.data)
+            r.p += 16
+            dims = (r.f32() * HAVOK_SCALE, r.f32() * HAVOK_SCALE,
+                    r.f32() * HAVOK_SCALE)
+            if max(dims) > 1e-4:
+                out.append(CollisionShape("box", transform, dims=dims))
+            return
+
+        if block.type == "bhkConvexVerticesShape":
+            r = block.reader(self.data)
+            r.p += 32
+            count = r.u32()
+            if count > 1 << 20:
+                return
+            verts = []
+            for _ in range(count):
+                x, y, z = r.f32(), r.f32(), r.f32()
+                r.f32()                      # Vector4 w
+                verts.append((x * HAVOK_SCALE, y * HAVOK_SCALE,
+                              z * HAVOK_SCALE))
+            normals = r.u32()
+            if normals > 1 << 20:
+                return
+            for _ in range(normals):
+                r.f32(); r.f32(); r.f32(); r.f32()
+            shape = self._box_from_points(verts, transform)
+            if shape:
+                out.append(shape)
+            return
+
+        if block.type == "bhkCapsuleShape":
+            r = block.reader(self.data)
+            r.p += 16
+            p1 = (r.f32() * HAVOK_SCALE, r.f32() * HAVOK_SCALE,
+                  r.f32() * HAVOK_SCALE)
+            r1 = r.f32() * HAVOK_SCALE
+            p2 = (r.f32() * HAVOK_SCALE, r.f32() * HAVOK_SCALE,
+                  r.f32() * HAVOK_SCALE)
+            r2 = r.f32() * HAVOK_SCALE
+            shape = self._box_from_points([p1, p2], transform,
+                                          max(r1, r2))
+            if shape:
+                out.append(shape)
+            return
+
+        if block.type == "bhkSphereShape":
+            r = block.reader(self.data)
+            r.p += 4
+            radius = r.f32() * HAVOK_SCALE
+            if radius > 1e-4:
+                out.append(CollisionShape("box", transform,
+                                          dims=(radius, radius, radius)))
+            return
+
+        if block.type == "bhkCylinderShape":
+            r = block.reader(self.data)
+            r.p += 16
+            a = (r.f32() * HAVOK_SCALE, r.f32() * HAVOK_SCALE,
+                 r.f32() * HAVOK_SCALE)
+            r.p = block.offset + 32
+            b = (r.f32() * HAVOK_SCALE, r.f32() * HAVOK_SCALE,
+                 r.f32() * HAVOK_SCALE)
+            r.p = block.offset + 48
+            radius = r.f32() * HAVOK_SCALE
+            shape = self._box_from_points([a, b], transform, radius)
+            if shape:
+                out.append(shape)
+            return
+
+        if block.type == "bhkMultiSphereShape":
+            r = block.reader(self.data)
+            r.p += 12
+            count = r.u32()
+            if count > 1 << 16:
+                return
+            for _ in range(count):
+                center = (r.f32() * HAVOK_SCALE, r.f32() * HAVOK_SCALE,
+                          r.f32() * HAVOK_SCALE)
+                radius = r.f32() * HAVOK_SCALE
+                shape = self._box_from_points([center], transform, radius)
+                if shape:
+                    out.append(shape)
+            return
+
+        if block.type == "bhkListShape":
+            r = block.reader(self.data)
+            count = r.u32()
+            refs = [r.u32() for _ in range(count)]
+            for ref in refs:
+                self._collect_shape(ref, transform, out, visited, depth + 1)
+            return
+
+        if block.type == "bhkTransformShape":
+            r = block.reader(self.data)
+            child = r.u32()
+            r.p += 20
+            xform = [[r.f32() for _ in range(4)] for _ in range(4)]
+            xform[0][3] *= HAVOK_SCALE
+            xform[1][3] *= HAVOK_SCALE
+            xform[2][3] *= HAVOK_SCALE
+            self._collect_shape(child, mat_mul(transform, xform), out,
+                                visited, depth + 1)
+            return
+
+        # bhkPlaneShape/unknown shapes: counted, not guessed.
+        key = "collision:" + block.type
+        self.unsupported_properties[key] = \
+            self.unsupported_properties.get(key, 0) + 1
+
+    def collision_shapes(self) -> list[CollisionShape]:
+        """All bhk collision shapes of this NIF, in NIF local space."""
+        out: list[CollisionShape] = []
+        visited: set[int] = set()
+        for index, block in enumerate(self.blocks):
+            if block.type not in ("bhkCollisionObject", "bhkPCollisionObject",
+                                  "bhkSPCollisionObject",
+                                  "bhkNPCollisionObject"):
+                continue
+            r = block.reader(self.data)
+            r.p += 6                          # target u32 + flags u16
+            body = r.u32()
+            if not (0 <= body < len(self.blocks)):
+                continue
+            body_block = self.blocks[body]
+            if body_block.type not in ("bhkRigidBody", "bhkRigidBodyT"):
+                continue
+            transform = self._body_transform(body_block)
+            br = body_block.reader(self.data)
+            shape = br.u32()
+            self._collect_shape(shape, transform, out, visited)
+        return out
 
     # ---- scene walk ----
 

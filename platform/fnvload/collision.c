@@ -1,8 +1,9 @@
-/* Capsule controller against the G5M terrain heightfield.
+/* Capsule controller against G5M terrain + static collision shapes.
  *
- * Stage 5 M2 only needs the ground: the player must not fall through and must
- * be able to walk up the Goodsprings slopes.  Static bhk primitives will be
- * resolved here in M3, before the terrain clamp.
+ * Static shapes come from NIF bhk blocks:
+ *   - boxes: OBB vs the player's vertical AABB (15-axis SAT);
+ *   - triangle meshes: sphere samples along the capsule axis vs triangle.
+ * The converter already bakes REFR transforms into world space.
  */
 
 #include <3ds.h>
@@ -11,13 +12,15 @@
 #include "collision.h"
 #include "game_data.h"
 
+#define COLLISION_EPS 0.01f
+#define COLLISION_PASSES 3
+
 static const G5mCell* cell_at(float x, float y)
 {
     int gx = (int)floorf(x / 4096.0f);
     int gy = (int)floorf(y / 4096.0f);
     const G5mCell* cell = game_data_find_cell(gx, gy);
     if (cell) return cell;
-    /* Cell borders: the shared terrain vertex makes either cell valid. */
     float tmp;
     for (int dx = -1; dx <= 1; ++dx)
         for (int dy = -1; dy <= 1; ++dy)
@@ -27,6 +30,344 @@ static const G5mCell* cell_at(float x, float y)
                 return cell;
         }
     return NULL;
+}
+
+static void cross3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static float dot3(const float a[3], const float b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static bool normalize3(float v[3])
+{
+    float len = sqrtf(dot3(v, v));
+    if (len < 1e-6f) return false;
+    v[0] /= len; v[1] /= len; v[2] /= len;
+    return true;
+}
+
+static void closest_point_triangle(const float p[3], const float a[3],
+                                   const float b[3], const float c[3],
+                                   float out[3])
+{
+    float ab[3], ac[3], ap[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        ab[i] = b[i] - a[i];
+        ac[i] = c[i] - a[i];
+        ap[i] = p[i] - a[i];
+    }
+    float d1 = dot3(ab, ap);
+    float d2 = dot3(ac, ap);
+    if (d1 <= 0.0f && d2 <= 0.0f)
+    {
+        for (int i = 0; i < 3; ++i) out[i] = a[i];
+        return;
+    }
+    float bp[3];
+    for (int i = 0; i < 3; ++i) bp[i] = p[i] - b[i];
+    float d3 = dot3(ab, bp);
+    float d4 = dot3(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3)
+    {
+        for (int i = 0; i < 3; ++i) out[i] = b[i];
+        return;
+    }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f)
+    {
+        float v = d1 / (d1 - d3);
+        for (int i = 0; i < 3; ++i) out[i] = a[i] + ab[i] * v;
+        return;
+    }
+    float cp[3];
+    for (int i = 0; i < 3; ++i) cp[i] = p[i] - c[i];
+    float d5 = dot3(ab, cp);
+    float d6 = dot3(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6)
+    {
+        for (int i = 0; i < 3; ++i) out[i] = c[i];
+        return;
+    }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f)
+    {
+        float w = d2 / (d2 - d6);
+        for (int i = 0; i < 3; ++i) out[i] = a[i] + ac[i] * w;
+        return;
+    }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+    {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        for (int i = 0; i < 3; ++i) out[i] = b[i] + (c[i] - b[i]) * w;
+        return;
+    }
+    float denom = 1.0f / (va + vb + vc);
+    float v = vb * denom;
+    float w = vc * denom;
+    for (int i = 0; i < 3; ++i)
+        out[i] = a[i] + ab[i] * v + ac[i] * w;
+}
+
+static bool aabb_overlap(const float center[3], const float half[3],
+                         const float bounds[6])
+{
+    return !(center[0] + half[0] < bounds[0] ||
+             center[0] - half[0] > bounds[3] ||
+             center[1] + half[1] < bounds[1] ||
+             center[1] - half[1] > bounds[4] ||
+             center[2] + half[2] < bounds[2] ||
+             center[2] - half[2] > bounds[5]);
+}
+
+/* Push the player AABB out of an OBB.  Returns true if it moved. */
+static bool resolve_box(const G5mShape* shape, float pos[3], float radius,
+                        float height)
+{
+    float center[3] = { pos[0], pos[1], pos[2] + height * 0.5f };
+    float half[3] = { radius, radius, height * 0.5f };
+    if (!aabb_overlap(center, half, shape->bounds))
+        return false;
+
+    const float* m = shape->transform;
+    float ax[3] = { m[0], m[1], m[2] };
+    float ay[3] = { m[4], m[5], m[6] };
+    float az[3] = { m[8], m[9], m[10] };
+    float bc[3] = { m[3], m[7], m[11] };
+    float d[3] = { center[0] - bc[0], center[1] - bc[1], center[2] - bc[2] };
+    float dims[3] = { shape->dims[0], shape->dims[1], shape->dims[2] };
+    normalize3(ax);
+    normalize3(ay);
+    normalize3(az);
+
+    float min_overlap = 1e30f;
+    float min_axis[3] = { 0.0f, 0.0f, 0.0f };
+    bool separated = false;
+
+    /* World axes. */
+    for (int i = 0; i < 3 && !separated; ++i)
+    {
+        float box_proj = dims[0] * fabsf(ax[i]) +
+                         dims[1] * fabsf(ay[i]) +
+                         dims[2] * fabsf(az[i]);
+        float overlap = half[i] + box_proj - fabsf(d[i]);
+        if (overlap <= 0.0f) { separated = true; break; }
+        if (overlap < min_overlap)
+        {
+            min_overlap = overlap;
+            min_axis[0] = min_axis[1] = min_axis[2] = 0.0f;
+            min_axis[i] = 1.0f;
+        }
+    }
+    if (separated) return false;
+
+    /* Box axes. */
+    const float* axes[3] = { ax, ay, az };
+    for (int i = 0; i < 3 && !separated; ++i)
+    {
+        float t = dot3(d, axes[i]);
+        float player_proj = half[0] * fabsf(axes[i][0]) +
+                            half[1] * fabsf(axes[i][1]) +
+                            half[2] * fabsf(axes[i][2]);
+        float overlap = dims[i] + player_proj - fabsf(t);
+        if (overlap <= 0.0f) { separated = true; break; }
+        if (overlap < min_overlap)
+        {
+            min_overlap = overlap;
+            min_axis[0] = axes[i][0];
+            min_axis[1] = axes[i][1];
+            min_axis[2] = axes[i][2];
+        }
+    }
+    if (separated) return false;
+
+    /* Cross axes: world axis x box axis. */
+    const float world[3][3] = { {1,0,0}, {0,1,0}, {0,0,1} };
+    for (int i = 0; i < 3 && !separated; ++i)
+        for (int j = 0; j < 3 && !separated; ++j)
+        {
+            float axis[3];
+            cross3(world[i], axes[j], axis);
+            if (!normalize3(axis)) continue;
+            float t = dot3(d, axis);
+            float player_proj = half[0] * fabsf(axis[0]) +
+                                half[1] * fabsf(axis[1]) +
+                                half[2] * fabsf(axis[2]);
+            float box_proj = dims[0] * fabsf(dot3(ax, axis)) +
+                             dims[1] * fabsf(dot3(ay, axis)) +
+                             dims[2] * fabsf(dot3(az, axis));
+            float overlap = player_proj + box_proj - fabsf(t);
+            if (overlap <= 0.0f) { separated = true; break; }
+            if (overlap < min_overlap)
+            {
+                min_overlap = overlap;
+                min_axis[0] = axis[0];
+                min_axis[1] = axis[1];
+                min_axis[2] = axis[2];
+            }
+        }
+    if (separated || min_overlap <= 0.0f)
+        return false;
+
+    if (dot3(d, min_axis) < 0.0f)
+    {
+        min_axis[0] = -min_axis[0];
+        min_axis[1] = -min_axis[1];
+        min_axis[2] = -min_axis[2];
+    }
+    float push = min_overlap + COLLISION_EPS;
+    pos[0] += min_axis[0] * push;
+    pos[1] += min_axis[1] * push;
+    pos[2] += min_axis[2] * push;
+    return true;
+}
+
+/* Sphere samples along the player's vertical capsule vs triangle soup. */
+static bool resolve_mesh(const G5mShape* shape, float pos[3], float radius,
+                         float height)
+{
+    if (shape->vertex_count < 3 || shape->index_count < 3)
+        return false;
+    float center[3] = { pos[0], pos[1], pos[2] + height * 0.5f };
+    float half[3] = { radius, radius, height * 0.5f };
+    if (!aabb_overlap(center, half, shape->bounds))
+        return false;
+
+    float samples[3][3];
+    float z0 = pos[2] + radius;
+    float z1 = pos[2] + height * 0.5f;
+    float z2 = pos[2] + height - radius;
+    for (int i = 0; i < 3; ++i)
+    {
+        samples[i][0] = pos[0];
+        samples[i][1] = pos[1];
+        samples[i][2] = i == 0 ? z0 : (i == 1 ? z1 : z2);
+    }
+
+    bool moved = false;
+    for (u32 t = 0; t + 2 < shape->index_count; t += 3)
+    {
+        u32 i0 = shape->indices[t];
+        u32 i1 = shape->indices[t + 1];
+        u32 i2 = shape->indices[t + 2];
+        if (i0 >= shape->vertex_count || i1 >= shape->vertex_count ||
+            i2 >= shape->vertex_count)
+            continue;
+        const float* a = &shape->vertices[i0 * 3];
+        const float* b = &shape->vertices[i1 * 3];
+        const float* c = &shape->vertices[i2 * 3];
+        float e1[3], e2[3], normal[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            e1[i] = b[i] - a[i];
+            e2[i] = c[i] - a[i];
+        }
+        cross3(e1, e2, normal);
+        if (!normalize3(normal))
+            continue;
+        /* Horizontal surfaces: support building floors that are clearly
+         * above the terrain, but ignore roads/ground (terrain handles them)
+         * and floors above the player (do not push down). */
+        if (fabsf(normal[2]) > 0.7f)
+        {
+            float ground;
+            bool has_ground = collision_terrain_height(pos[0], pos[1],
+                                                       &ground);
+            float p[3] = { pos[0], pos[1], pos[2] + 1.0f };
+            float closest[3];
+            closest_point_triangle(p, a, b, c, closest);
+            if (has_ground && closest[2] < ground + 32.0f)
+                continue;
+            if (closest[2] > pos[2] + 8.0f)
+                continue;
+            if (closest[2] < pos[2] - 128.0f)
+                continue;
+            float dx = p[0] - closest[0];
+            float dy = p[1] - closest[1];
+            if (dx * dx + dy * dy > radius * radius)
+                continue;
+            pos[2] = closest[2] + COLLISION_EPS;
+            moved = true;
+            continue;
+        }
+        for (int s = 0; s < 3; ++s)
+        {
+            float p[3] = { pos[0], pos[1], samples[s][2] };
+            float closest[3];
+            closest_point_triangle(p, a, b, c, closest);
+            float delta[3] = { p[0] - closest[0], p[1] - closest[1],
+                               p[2] - closest[2] };
+            float dist2 = dot3(delta, delta);
+            if (dist2 >= radius * radius)
+                continue;
+            float dist = sqrtf(dist2);
+            float dir[3];
+            if (dist > 1e-4f)
+            {
+                dir[0] = delta[0] / dist;
+                dir[1] = delta[1] / dist;
+                dir[2] = delta[2] / dist;
+            }
+            else
+            {
+                dir[0] = normal[0];
+                dir[1] = normal[1];
+                dir[2] = normal[2];
+            }
+            float push = radius - dist + COLLISION_EPS;
+            pos[0] += dir[0] * push;
+            pos[1] += dir[1] * push;
+            pos[2] += dir[2] * push;
+            samples[s][0] = pos[0];
+            samples[s][1] = pos[1];
+            samples[s][2] = (s == 0 ? pos[2] + radius
+                                    : (s == 1 ? pos[2] + height * 0.5f
+                                              : pos[2] + height - radius));
+            moved = true;
+        }
+    }
+    return moved;
+}
+
+static bool resolve_static(float pos[3], float radius, float height)
+{
+    int gx = (int)floorf(pos[0] / 4096.0f);
+    int gy = (int)floorf(pos[1] / 4096.0f);
+    bool any = false;
+    for (int pass = 0; pass < COLLISION_PASSES; ++pass)
+    {
+        bool moved = false;
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                const G5mCell* cell = game_data_find_cell(gx + dx, gy + dy);
+                if (!cell) continue;
+                for (int i = 0; i < cell->shape_count; ++i)
+                {
+                    const G5mShape* shape = &cell->shapes[i];
+                    if (shape->type == G5M_SHAPE_BOX)
+                    {
+                        if (resolve_box(shape, pos, radius, height))
+                            moved = true;
+                    }
+                    else if (shape->type == G5M_SHAPE_TRIANGLE_MESH)
+                    {
+                        if (resolve_mesh(shape, pos, radius, height))
+                            moved = true;
+                    }
+                }
+            }
+        if (moved) any = true;
+        else break;
+    }
+    return any;
 }
 
 void collision_reset(void)
@@ -43,13 +384,13 @@ bool collision_terrain_height(float x, float y, float* out_height)
 void collision_move_capsule(float pos[3], float vel[3], float radius,
                             float height, float dt, bool* grounded)
 {
-    (void)radius;
-    (void)height;
     if (dt <= 0.0f) return;
 
     pos[0] += vel[0] * dt;
     pos[1] += vel[1] * dt;
     pos[2] += vel[2] * dt;
+
+    resolve_static(pos, radius, height);
 
     float ground;
     if (collision_terrain_height(pos[0], pos[1], &ground))

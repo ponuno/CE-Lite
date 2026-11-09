@@ -260,9 +260,15 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
 - **M2 выполнен (terrain):** `G5M1` + `area.game`, капсула, гравитация,
   fixed step, спавн в Goodsprings; проверено в Azahar (600 кадров,
   `grounded 1`, FPS ~30 при 100% CPU).
-- **Данные для M3/M4 готовы:** `XTEL` читается, двери пишутся в
+- **M3 выполнен (static collision):** `nif.py` разбирает bhk
+  box/convex/capsule/sphere/packed tri-strips/mopp/list/transform;
+  `area.game` содержит 70 shape / 4602 треугольника для финальной площади
+  (8 ячеек, `--include-ref` для салуна). `collision.c` — OBB SAT +
+  triangle mesh sphere samples, полы зданий выше terrain поддерживаются.
+  Проверено в Azahar: игрок стоит на полу салуна и не проходит сквозь
+  стену (скользит вдоль неё); спавн в Goodsprings на terrain.
+- **Данные для M4 готовы:** `XTEL` читается, двери пишутся в
   `area.game` (14 дверей в Goodsprings 3×3, включая persistent-дверь
   салуна `0x0010901D` → interior `0x00108BD6`).
-- **Дальше:** M3 bhk-примитивы + broadphase; M4 `interact.c`, fade,
-  `interior.f3m`/`interior.game` и дверной цикл; M5 crosshair/HUD; M6
-  сборка и прогон на New 3DS.
+- **Дальше:** M4 `interact.c`, fade, `interior.f3m`/`interior.game` и
+  дверной цикл; M5 crosshair/HUD; M6 сборка и прогон на New 3DS.

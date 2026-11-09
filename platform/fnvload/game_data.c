@@ -105,7 +105,7 @@ bool game_data_load(const char* path)
         return false;
     }
     u32 version = rd_u32(&r);
-    if (version != 1)
+    if (version != 2)
     {
         plat_log("game: %s: unsupported G5M version %u\n", path,
                  (unsigned)version);
@@ -211,6 +211,7 @@ bool game_data_load(const char* path)
                 shape->type = rd_u32(&r);
                 rd_vec(&r, shape->transform, 16);
                 rd_vec(&r, shape->dims, 3);
+                rd_vec(&r, shape->bounds, 6);
                 u32 vcount = rd_u32(&r);
                 if (r.error || vcount > (1u << 20))
                 {

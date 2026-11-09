@@ -211,7 +211,13 @@ Stage 4 ищет `area.f3m` раньше `cells.f3m`. Бюджет площад�
   EDID, иначе центр первой ячейки на высоте terrain + 32.
 - doors: позиция/yaw, AABB, `dest_scene`/`dest_cell` (0 = эта сцена, -1 =
   сцена не входит в файл), `dest_pos`/`dest_yaw` из `XTEL`.
-- static shapes: зарезервированы под bhk-примитивы (M3); сейчас count = 0.
+- static shapes: bhk-примитивы из NIF (`bhkBoxShape`,
+  `bhkConvexVerticesShape`, `bhkCapsuleShape`, `bhkSphereShape`,
+  `bhkPackedNiTriStripsShape`/`bhkMoppBvTreeShape`, `bhkListShape`,
+  `bhkTransformShape`). Convex/capsule/sphere приближаются OBB, packed
+  tri-strips остаются треугольниками. Havok-геометрия умножается на
+  `HAVOK_SCALE = 7.0` (Gamebryo units per Havok unit), затем на матрицу REFR.
+  Каждый shape пишет world AABB (`bounds[6]`) для broadphase.
 
 Формат и writer/reader — `game_data.py`; runtime-читатель —
 `platform/fnvload/game_data.c`. Тесты: `test_game_data.py`,
@@ -221,10 +227,16 @@ Stage 4 ищет `area.f3m` раньше `cells.f3m`. Бюджет площад�
 
 ```bash
 python tools/assets/convert_area.py --game "D:/.../Fallout New Vegas enplczru" \
-    --cell Goodsprings --radius 3000 --max-refs 10 --out D:/fnv-area-game \
-    --max-texture 128 --max-normal 32 --lod-max-texture 64 \
-    --stream --game-data
+    --cell 0x000DAEB9 --center=-68500,3200 --radius 4000 \
+    --max-refs 12 --include-ref 0x1055e0 --include-ref 0x10636f \
+    --out D:/fnv-final --max-texture 64 --max-normal 32 \
+    --lod-max-texture 64 --stream --game-data
 ```
+
+`--include-ref` (repeatable) добавляет REFR, которые не попадают в
+`--radius`/`--max-refs` или лежат в persistent-группе (салун и его дверь).
+Итог: 8 ячеек, 70 collision shapes / 4602 треугольника, `area.f3m`
+4,35 МиБ, `area.game` 128 552 байта.
 
 ## NIF
 
