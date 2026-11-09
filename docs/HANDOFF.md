@@ -10,6 +10,10 @@
   (`LoadDataFiles returned 1`, лог `H:\3ds\fnv\fnvplat.log`).
   На железе последний watchdog — `alive 399` (≈33 мин на `LoadForm 66552`),
   затем загрузка завершилась; нового crash-дампа нет.
+- **Первый рендер на железе работает.** `platform/3dsviewer` загружает
+  `scene.f3m` + `.t3x`, сконвертированные `tools/assets/convert_model.py`, и
+  рисует статическую модель (проверено на `snowglobedisplay.nif`:
+  366 вершин, 741 треугольник, текстура 512×512 ETC1).
 - **Предыдущая сборка `1ec8fc75ff96` на железе упала** на `LoadForm 66552`:
   дамп 37, `PC=0x004cb764` (`TESForm::GetFormType`, `r0=0`),
   `LR=0x0051e6f8` (`InitReference`). Причина — шим `GetUsesLeveledTemplate`
@@ -155,9 +159,9 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
 
 ## Следующие шаги
 
-1. **Ассеты и первый рендер.** `tools/assets/` уже читает BSA/DDS и делает `.t3x`;
-   следующий шаг — выгрузить одну статическую модель, загрузить её текстуры через
-   `Tex3DS_TextureImportFD` и вывести на экран citro3d.
+1. **Первый рендер закрыт.** `tools/assets/convert_model.py` + `platform/3dsviewer`
+   выводят статическую модель на железо. Дальше: расширять покрытие NIF
+   (другие типы узлов, alpha, normal maps), затем переносить рендер в `fnvload`.
 2. **Логирование ручного режима.** Заменить `printf` в `wait_start()` на `SAY`,
    чтобы `Stage 3 finished` и приглашения попадали в `fnvplat.log` и без `auto.txt`
    (сделать в следующей сборке).

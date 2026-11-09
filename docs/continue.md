@@ -349,7 +349,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      newlib-куча на 3DS 72 МиБ (см. §2);
    - готов первый шаг конвертера ассетов: `tools/assets/` читает BSA v104,
      декодирует DXT1/3/5 и через `tex3ds` делает `.t3x` (ETC1, mipmaps,
-     `manifest.json`). Нормали `*_n.dds` пока пропускаются; NIF — следующий этап;
+     `manifest.json`). Нормали `*_n.dds` пока пропускаются;
+   - NIF-конвертер (`nif.py`, `convert_model.py`) и `platform/3dsviewer`
+     проверены на железе: статическая модель с текстурой рисуется citro3d
+     (`snowglobedisplay.nif`, 366 вершин, 512×512 ETC1). Следующий этап —
+     alpha/normal maps, больше типов узлов и перенос рендера в `fnvload`;
    - железо на сборке `1ec8fc75ff96` упало на `LoadForm 66552` (`PC=0x004cb764`,
      `TESForm::GetFormType` при `r0=0`). Это был шим `GetUsesLeveledTemplate`:
      он делал lazy-init значения `+0x24`, не проверив тип шаблона. Исправлено в
