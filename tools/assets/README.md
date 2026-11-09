@@ -7,6 +7,30 @@
 Пока поддерживаются только **текстуры**. NIF-меши, анимации, звук и упаковка
 обратно в BSA — следующие этапы.
 
+## Модели (первый рендер)
+
+`convert_model.py` читает статический NIF из `Data`/BSA и пишет простой
+бинарный меш `scene.f3m` (позиции, UV, нормали, индексы) плюс `.t3x` для
+диффузной текстуры:
+
+```bash
+python tools/assets/convert_model.py \
+    --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
+    --nif "meshes/clutter/snowglobes/snowglobedisplay.nif" \
+    --out D:/fnv-viewer --max-texture 512
+```
+
+Поддерживаются `BSFadeNode`/`NiNode`, `NiTriShape`/`NiTriStrips`,
+`NiTriShapeData`/`NiTriStripsData`, `BSShaderPPLightingProperty`,
+`BSShaderTextureSet`, `NiMaterialProperty`. Коллизии, скины, анимации и
+частицы пропускаются по размеру блока. NIF-версия — только Bethesda
+20.2.0.7 (BSVER 34, Fallout 3/NV).
+
+Результат проверяется приложением `platform/3dsviewer`: оно грузит
+`sdmc:/3ds/fnvviewer/scene.f3m`, текстуры через `Tex3DS_TextureImportStdio`
+и рисует модель с освещением citro3d.
+
+
 ## Что делает
 
 ```
