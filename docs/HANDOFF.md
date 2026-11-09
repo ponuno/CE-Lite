@@ -33,12 +33,13 @@
 
 ## Успешная сборка
 
-- ID: `2026-11-09T00:51:46Z-2797b3a0c8d5` (Stage 3 + stage 4 в Azahar)
+- ID: `2026-11-09T01:36:28Z-95bee43d4262` (Stage 3 + stage 4, без 64 КиБ буфера)
 - Артефакты:
-  `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-09T005146Z-2797b3a0c8d5\`
-- `fnvload.3dsx`: 12 686 540 байт,
-  SHA256 `0AA0AB0D629AFF999FE94021ACF7516B38C063F916714843A950ABC552972BBB`
-- Скопирован в `H:\3ds\fnvload.3dsx`; stage 4 на железе ещё не проверялся.
+  `%LOCALAPPDATA%\Temp\opencode\fnv-fixed-2026-11-09T013628Z-95bee43d4262\`
+- `fnvload.3dsx`: 12 686 652 байт,
+  SHA256 `A563CE49E69E1EBB6FE9BCF9E7A7E28A3ED16126813C2974BF99054F0A90E238`
+- `H:` был не смонтирован при сборке; скопировать в `H:\3ds\fnvload.3dsx`,
+  когда SD появится. Stage 4 на железе ещё не проверялся.
 
 ## Что было исправлено
 
@@ -150,6 +151,12 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
 - **Долгая пауза ~33 минуты на `LoadForm 66552` — это реальное чтение**, не deadlock.
   Кэш чтения пробовали: он замедлил (`fnvemu` 847 с против 588 с; Azahar ~24 мин
   против ~13) и был откатан. Ускоряет `cpu_clock_percentage=400`.
+- **`setvbuf` 64 КиБ не помогает** (проверено в Azahar, сборка `95bee43d4262`):
+  загрузка не дошла до `LoadForm 66552` за 25 минут, тогда как с буфером по
+  умолчанию доходила за 12–33 минуты. Доступ к ESM случайный, read-ahead только
+  добавляет физических чтений. Следующий шаг — offset-keyed block cache с
+  метриками (hit rate, число физических чтений), а не большой stdio-буфер.
+  Stage 3 теперь печатает своё время: `Stage 3 finished (N.N s)`.
 - **После `Stage 3 finished`** идут `MISSING` деструкторы (`_InitObj`, `AF3980`,
   `_obj_00af35e0` и т.п.) — это завершение процесса, к stage 3 не относится.
 - **`auto.txt`** — opt-in. На аппаратном SD его может не быть; тогда приложение

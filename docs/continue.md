@@ -357,6 +357,10 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      поднимает citro3d, грузит `sdmc:/3ds/fnvviewer/scene.f3m` и рисует тестовую
      модель. В Azahar — 600 кадров, штатный выход; на железе ждёт проверки.
      Следующий этап — alpha/normal maps и настоящий рендер игровых ячеек;
+   - `setvbuf` 64 КиБ для игровых файлов проверен и откатан: в Azahar загрузка
+     не дошла до `LoadForm 66552` за 25 минут (с буфером по умолчанию — 12–33).
+     ESM читается случайно; нужен offset-keyed block cache с метриками, а не
+     read-ahead. Время stage 3 теперь пишется в лог (`Stage 3 finished (N.N s)`).
    - железо на сборке `1ec8fc75ff96` упало на `LoadForm 66552` (`PC=0x004cb764`,
      `TESForm::GetFormType` при `r0=0`). Это был шим `GetUsesLeveledTemplate`:
      он делал lazy-init значения `+0x24`, не проверив тип шаблона. Исправлено в

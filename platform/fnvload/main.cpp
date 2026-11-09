@@ -21,6 +21,8 @@ unsigned long long os_mem_free(void);
 unsigned long long os_mem_used(void);
 unsigned long long os_mem_peak(void);
 unsigned long long os_mem_heap_left(void);
+unsigned long long os_ticks(void);
+unsigned long long os_tick_freq(void);
 const char* os_game_root(void);
 void os_log_open(void);
 int os_thread_start(void (*fn)(void*), void* arg, unsigned stack, int priority_delta, int core);
@@ -214,8 +216,12 @@ int main()
     SAY("-- done\n");
     if (wait_start("Done. Log: sdmc:/3ds/fnv/fnvplat.log"))
     {
+        unsigned long long t0 = os_ticks();
         stage3();
-        SAY("Stage 3 finished.\n");
+        unsigned long long t1 = os_ticks();
+        unsigned long long freq = os_tick_freq();
+        SAY("Stage 3 finished (%.1f s).\n",
+            freq ? (double)(t1 - t0) / (double)freq : 0.0);
         SAY("-- stage 4: citro3d render test\n");
         int frames = render_test_run("sdmc:/3ds/fnvviewer/scene.f3m",
                                      "sdmc:/3ds/fnvviewer/",

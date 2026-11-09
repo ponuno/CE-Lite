@@ -370,8 +370,11 @@ double _fabs(double x) { return fabs(x); }
 float  _logf(float x) { return logf(x); }
 
 /* ---------------- stdio: game paths ---------------- */
-/* Use libc-owned stdio buffers. The previous malloc + setvbuf path leaked the caller-owned buffer
- * at fclose; its performance benefit on hardware was never measured. */
+/* Keep the default 1 KiB newlib buffers.  A 64 KiB setvbuf was measured in
+ * Azahar: the loader did not reach LoadForm 66552 within 25 minutes (the
+ * default reached it in 12-33 minutes).  The ESM access pattern is random
+ * enough that a large read-ahead buffer only adds physical reads.  A proper
+ * block cache (offset-keyed, with metrics) is the next experiment. */
 static FILE* game_fopen(const char* name, const char* mode)
 {
     char path[512], m[8];
@@ -381,7 +384,7 @@ static FILE* game_fopen(const char* name, const char* mode)
     m[o] = 0;
     if (!plat_map_path(name, path, sizeof path)) return NULL;
     FILE* f = fopen(path, m);
-    if (!f && (m[0] == 'w' || m[0] == 'a')) plat_log("fopen(%s, %s) failed: %d\n", path, mode, errno);
+    if (!f && (m[0] == 'w' || m[0] == 'a')) plat_log("fopen(%s, %s) failed: %d\n", path, errno);
     return f;
 }
 FILE* __fnv_F_00ec9a47(const char* name, const char* mode) { return game_fopen(name, mode); }
