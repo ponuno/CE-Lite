@@ -352,8 +352,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      `manifest.json`). Нормали `*_n.dds` пока пропускаются;
    - NIF-конвертер (`nif.py`, `convert_model.py`) и `platform/3dsviewer`
      проверены на железе: статическая модель с текстурой рисуется citro3d
-     (`snowglobedisplay.nif`, 366 вершин, 512×512 ETC1). Следующий этап —
-     alpha/normal maps, больше типов узлов и перенос рендера в `fnvload`;
+     (`snowglobedisplay.nif`, 366 вершин, 512×512 ETC1);
+   - stage 4 встроен в `fnvload`: после `LoadDataFiles` тот же процесс
+     поднимает citro3d, грузит `sdmc:/3ds/fnvviewer/scene.f3m` и рисует тестовую
+     модель. В Azahar — 600 кадров, штатный выход; на железе ждёт проверки.
+     Следующий этап — alpha/normal maps и настоящий рендер игровых ячеек;
    - железо на сборке `1ec8fc75ff96` упало на `LoadForm 66552` (`PC=0x004cb764`,
      `TESForm::GetFormType` при `r0=0`). Это был шим `GetUsesLeveledTemplate`:
      он делал lazy-init значения `+0x24`, не проверив тип шаблона. Исправлено в

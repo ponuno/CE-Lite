@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
+#include "render_test.h"
+
 extern "C" {
 extern const char fnvload_build_id[];
 void plat_log(const char* fmt, ...);
@@ -88,11 +90,11 @@ static int auto_run(void)
     return v;
 }
 
-// returns 1 when B was pressed (run stage 3), 0 on START
+// returns 1 on B / auto.txt, 0 on START
 static int wait_start(const char* msg)
 {
-    if (auto_run()) { SAY("%s (auto.txt: running stage 3)\n", msg); return 1; }
-    printf("\n%s\nPress B for stage 3 (TES + LoadDataFiles),\nSTART to exit.\n", msg);
+    if (auto_run()) { SAY("%s (auto.txt)\n", msg); return 1; }
+    SAY("\n%s\nPress B to continue, START to exit.\n", msg);
     while (aptMainLoop())
     {
         hidScanInput();
@@ -213,7 +215,16 @@ int main()
     if (wait_start("Done. Log: sdmc:/3ds/fnv/fnvplat.log"))
     {
         stage3();
-        wait_start("Stage 3 finished. Log: sdmc:/3ds/fnv/fnvplat.log");
+        SAY("Stage 3 finished.\n");
+        SAY("-- stage 4: citro3d render test\n");
+        int frames = render_test_run("sdmc:/3ds/fnvviewer/scene.f3m",
+                                     "sdmc:/3ds/fnvviewer/",
+                                     auto_run() ? 600 : 0);
+        if (frames < 0)
+            SAY("stage 4: scene.f3m not found or invalid, skipped\n");
+        else
+            SAY("stage 4: rendered %d frames\n", frames);
+        wait_start("All done. Log: sdmc:/3ds/fnv/fnvplat.log");
     }
     gfxExit();
     return 0;

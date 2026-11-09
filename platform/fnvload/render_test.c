@@ -1,0 +1,280 @@
+/* Stage 4: load the converted sample mesh and draw it with citro3d inside the
+ * game process, after Stage 3 has left the runtime and the loaded data in
+ * place.  This is a bring-up test for the renderer in fnvload; the standalone
+ * platform/3dsviewer app keeps its own copy of the same loading/drawing code.
+ */
+
+#include <3ds.h>
+#include <citro3d.h>
+#include <tex3ds.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "plat.h"
+#include "render_test.h"
+#include "meshview_shbin.h"
+
+#define MAX_MESHES 32
+
+typedef struct
+{
+    float position[3];
+    float uv[2];
+    float normal[3];
+} Vertex;
+
+typedef struct
+{
+    u32 vertex_count;
+    u32 index_count;
+    Vertex* vertices;
+    u16* indices;
+    C3D_Tex tex;
+    bool has_texture;
+    Tex3DS_Texture tex3ds;
+} Mesh;
+
+static Mesh s_meshes[MAX_MESHES];
+static int s_mesh_count;
+static float s_min[3], s_max[3];
+static float s_center[3];
+static float s_distance;
+static float s_angle;
+
+static DVLB_s* s_dvlb;
+static shaderProgram_s s_program;
+static int s_uLoc_projection;
+static int s_uLoc_modelView;
+static C3D_Mtx s_projection;
+static C3D_LightEnv s_light_env;
+static C3D_Light s_light;
+static C3D_LightLut s_lut;
+
+static bool read_exact(FILE* f, void* out, size_t size)
+{
+    return fread(out, 1, size, f) == size;
+}
+
+static bool load_scene(const char* path, const char* asset_root)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f)
+    {
+        plat_log("render: cannot open %s\n", path);
+        return false;
+    }
+
+    char magic[4];
+    u32 version, count;
+    if (!read_exact(f, magic, 4) || memcmp(magic, "F3M1", 4) ||
+        !read_exact(f, &version, 4) || version != 1 ||
+        !read_exact(f, &count, 4) || count > MAX_MESHES ||
+        !read_exact(f, s_min, sizeof s_min) ||
+        !read_exact(f, s_max, sizeof s_max))
+    {
+        plat_log("render: %s is not a valid F3M1 scene\n", path);
+        fclose(f);
+        return false;
+    }
+
+    for (u32 i = 0; i < count; ++i)
+    {
+        Mesh* m = &s_meshes[s_mesh_count];
+        u32 tex_len;
+        float color[4];
+        if (!read_exact(f, &m->vertex_count, 4) ||
+            !read_exact(f, &m->index_count, 4) ||
+            !read_exact(f, color, sizeof color) ||
+            !read_exact(f, &tex_len, 4))
+            goto bad;
+
+        char* texpath = NULL;
+        if (tex_len)
+        {
+            texpath = (char*)malloc(tex_len + 1);
+            if (!texpath || !read_exact(f, texpath, tex_len)) goto bad;
+            texpath[tex_len] = 0;
+        }
+
+        m->vertices = (Vertex*)linearAlloc(m->vertex_count * sizeof(Vertex));
+        m->indices = (u16*)linearAlloc(m->index_count * sizeof(u16));
+        if (!m->vertices || !m->indices) goto bad;
+        if (!read_exact(f, m->vertices, m->vertex_count * sizeof(Vertex)) ||
+            !read_exact(f, m->indices, m->index_count * sizeof(u16)))
+            goto bad;
+
+        if (texpath)
+        {
+            char full[512];
+            snprintf(full, sizeof full, "%s%s", asset_root, texpath);
+            FILE* tf = fopen(full, "rb");
+            if (tf)
+            {
+                m->tex3ds = Tex3DS_TextureImportStdio(tf, &m->tex, NULL, false);
+                fclose(tf);
+            }
+            if (m->tex3ds)
+            {
+                m->has_texture = true;
+                C3D_TexSetFilter(&m->tex, GPU_LINEAR, GPU_LINEAR);
+            }
+            else
+            {
+                plat_log("render: texture missing: %s\n", full);
+            }
+            free(texpath);
+        }
+        plat_log("render: mesh %u: %u verts, %u tris%s\n", (unsigned)i,
+                 (unsigned)m->vertex_count, (unsigned)(m->index_count / 3),
+                 m->has_texture ? ", textured" : ", untextured");
+        s_mesh_count++;
+    }
+
+    fclose(f);
+    return s_mesh_count > 0;
+
+bad:
+    plat_log("render: %s is truncated or invalid\n", path);
+    fclose(f);
+    return false;
+}
+
+static void setup_gpu(void)
+{
+    s_dvlb = DVLB_ParseFile((u32*)meshview_shbin, meshview_shbin_size);
+    shaderProgramInit(&s_program);
+    shaderProgramSetVsh(&s_program, &s_dvlb->DVLE[0]);
+    C3D_BindProgram(&s_program);
+    s_uLoc_projection = shaderInstanceGetUniformLocation(s_program.vertexShader, "projection");
+    s_uLoc_modelView = shaderInstanceGetUniformLocation(s_program.vertexShader, "modelView");
+
+    C3D_AttrInfo* attr = C3D_GetAttrInfo();
+    AttrInfo_Init(attr);
+    AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 3);
+
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+
+    static const C3D_Material material =
+    {
+        { 0.35f, 0.35f, 0.35f },
+        { 0.85f, 0.85f, 0.85f },
+        { 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 0.0f },
+    };
+    C3D_LightEnvInit(&s_light_env);
+    C3D_LightEnvBind(&s_light_env);
+    C3D_LightEnvMaterial(&s_light_env, &material);
+    LightLut_Phong(&s_lut, 16);
+    C3D_LightEnvLut(&s_light_env, GPU_LUT_D0, GPU_LUTINPUT_LN, false, &s_lut);
+
+    C3D_FVec light_pos = FVec4_New(0.6f, 0.9f, 1.0f, 1.0f);
+    C3D_LightInit(&s_light, &s_light_env);
+    C3D_LightColor(&s_light, 1.0f, 1.0f, 1.0f);
+    C3D_LightPosition(&s_light, &light_pos);
+
+    for (int i = 0; i < 3; ++i)
+        s_center[i] = (s_min[i] + s_max[i]) * 0.5f;
+    float extent = 0.0f;
+    for (int i = 0; i < 3; ++i)
+    {
+        float e = s_max[i] - s_min[i];
+        if (e > extent) extent = e;
+    }
+    if (extent < 1.0f) extent = 1.0f;
+    s_distance = extent / (2.0f * tanf(C3D_AngleFromDegrees(20.0f))) * 1.35f;
+}
+
+static void draw_frame(C3D_RenderTarget* target)
+{
+    C3D_Mtx view, model, mv;
+    C3D_FVec eye = FVec4_New(s_center[0], s_center[1] - s_distance,
+                             s_center[2] + s_distance * 0.15f, 1.0f);
+    C3D_FVec at = FVec4_New(s_center[0], s_center[1], s_center[2], 1.0f);
+    C3D_FVec up = FVec4_New(0.0f, 0.0f, 1.0f, 0.0f);
+    Mtx_LookAt(&view, eye, at, up, false);
+
+    Mtx_Identity(&model);
+    Mtx_Translate(&model, -s_center[0], -s_center[1], -s_center[2], true);
+    Mtx_RotateZ(&model, s_angle, false);
+    Mtx_Multiply(&mv, &view, &model);
+
+    Mtx_PerspTilt(&s_projection, C3D_AngleFromDegrees(40.0f), C3D_AspectRatioTop,
+                  1.0f, s_distance * 10.0f, false);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &s_projection);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    for (int i = 0; i < s_mesh_count; ++i)
+    {
+        Mesh* m = &s_meshes[i];
+        C3D_TexEnvSrc(env, C3D_Both,
+                      m->has_texture ? GPU_TEXTURE0 : GPU_FRAGMENT_PRIMARY_COLOR,
+                      m->has_texture ? GPU_FRAGMENT_PRIMARY_COLOR : 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        if (m->has_texture) C3D_TexBind(0, &m->tex);
+
+        C3D_BufInfo* buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, m->vertices, sizeof(Vertex), 3, 0x210);
+        C3D_DrawElements(GPU_TRIANGLES, m->index_count, C3D_UNSIGNED_SHORT, m->indices);
+    }
+}
+
+static void free_scene(void)
+{
+    for (int i = 0; i < s_mesh_count; ++i)
+    {
+        Mesh* m = &s_meshes[i];
+        if (m->tex3ds) Tex3DS_TextureFree(m->tex3ds);
+        if (m->vertices) linearFree(m->vertices);
+        if (m->indices) linearFree(m->indices);
+    }
+    s_mesh_count = 0;
+}
+
+int render_test_run(const char* scene_path, const char* asset_root, int max_frames)
+{
+    if (!load_scene(scene_path, asset_root))
+        return -1;
+
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C3D_RenderTarget* target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
+        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+
+    setup_gpu();
+
+    int frames = 0;
+    while (aptMainLoop())
+    {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+        if (max_frames > 0 && frames >= max_frames) break;
+
+        s_angle += C3D_AngleFromDegrees(0.35f);
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
+        C3D_FrameDrawOn(target);
+        draw_frame(target);
+        C3D_FrameEnd(0);
+        ++frames;
+    }
+
+    plat_log("render: %d frames\n", frames);
+    shaderProgramFree(&s_program);
+    DVLB_Free(s_dvlb);
+    C3D_RenderTargetDelete(target);
+    C3D_Fini();
+    free_scene();
+    return frames;
+}
