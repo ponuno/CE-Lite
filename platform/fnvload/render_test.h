@@ -5,10 +5,10 @@
 extern "C" {
 #endif
 
-/* Load an F3M1 scene + .t3x textures, draw with citro3d, then release
- * everything.  If <asset_root>/camera.txt exists, it is used as a fixed
- * camera ("x y z yaw_deg pitch_deg"); otherwise the scene auto-fits and
- * rotates (scene.f3m compatibility).
+/* Load an F3M1 scene or an F3M2 multi-cell container + .t3x textures, draw
+ * with citro3d, then release everything.  For F3M1, <asset_root>/camera.txt is
+ * used when present ("x y z yaw_deg pitch_deg"); otherwise the scene auto-fits
+ * and rotates.  F3M2 cells carry their own camera and are switched with L/R.
  * max_frames <= 0 means "until START is pressed"; otherwise stop after that many
  * frames (used by auto.txt runs).
  * Returns the number of rendered frames, or -1 if the assets could not be loaded. */

@@ -174,6 +174,31 @@ class F3mTests(unittest.TestCase):
             with self.assertRaises(f3m.F3MError):
                 f3m.write_f3m(os.path.join(td, "x.f3m"), [mesh])
 
+    def test_f3m2_multicell_roundtrip(self):
+        a = make_mesh("a", "textures/a.dds")
+        b = make_mesh("b", "textures/b.dds", alpha_blend=True)
+        cells = [
+            {"name": "CellA", "bounds_min": [0, 0, 0],
+             "bounds_max": [10, 10, 10],
+             "camera": {"eye": [1, 2, 3], "yaw": 90.0, "pitch": -5.0},
+             "meshes": [a]},
+            {"name": "CellB", "bounds_min": [-5, -5, -5],
+             "bounds_max": [5, 5, 5],
+             "camera": {"eye": [0, 0, 0], "yaw": 0.0, "pitch": 0.0},
+             "meshes": [b]},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "cells.f3m")
+            f3m.write_f3m2(path, cells)
+            data = f3m.read_f3m2(path)
+        self.assertEqual(len(data["cells"]), 2)
+        self.assertEqual(data["cells"][0]["name"], "CellA")
+        self.assertEqual(data["cells"][0]["camera"]["eye"], [1.0, 2.0, 3.0])
+        self.assertEqual(data["cells"][0]["camera"]["yaw"], 90.0)
+        self.assertEqual(data["cells"][0]["meshes"][0].texture, "textures/a.dds")
+        self.assertLess(data["cells"][1]["meshes"][0].color[3], 0.999)
+        self.assertEqual(data["cells"][1]["camera"]["pitch"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

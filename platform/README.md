@@ -68,17 +68,21 @@ test/             host tests (make -C test run: ASan + UBSan)
 `platform/fnvload/render_test.c` loads an `F3M1` scene and draws it with
 citro3d after `LoadDataFiles` has finished:
 
-- picks `sdmc:/3ds/fnvviewer/cell.f3m` when present, otherwise falls back to
-  `scene.f3m`; `main.cpp` writes `stage 4: scene ...` to the log;
+- picks `sdmc:/3ds/fnvviewer/cells.f3m` (F3M2, several cells), then
+  `cell.f3m` (F3M1), otherwise falls back to `scene.f3m`; `main.cpp` writes
+  `stage 4: scene ...` to the log;
+- F3M2 stores per-cell bounds and camera; L/R switch cells. Only the current
+  cell's vertices/textures stay in the 8 MiB linear heap; switching frees the
+  old cell before loading the next. `autocycle.txt` cycles every 240 frames;
 - `sdmc:/3ds/fnvviewer/camera.txt` (`x y z yaw pitch`, degrees) fixes the
-  camera inside the cell; without it the old auto-fit/rotation path is used;
+  camera for a single F3M1 scene; without it the old auto-fit/rotation path is
+  used. F3M2 cells carry their own camera;
 - per-mesh `color[3]` selects an opaque or transparent batch. Opaque meshes are
   drawn first with depth writes; transparent meshes follow with
   `C3D_AlphaBlend` and `GPU_WRITE_COLOR` (no depth writes). The TEV constant
   colour carries the batch alpha;
-- `MAX_MESHES` is 64; vertices/indices and `.t3x` textures live in the linear
-  heap. The log prints mesh/vertex/triangle counts and
-  `linearSpaceFree()` before and after loading (`linear free A -> B bytes`).
+- `MAX_MESHES` is 64 per cell, `MAX_CELLS` is 8; the log prints mesh counts and
+  `linearSpaceFree()` before/after loading.
 
 The cell itself is produced offline by `tools/assets/convert_cell.py`; see
 `tools/assets/README.md`. The pilot `RanchHouseInterior03` needs ~221 KiB for

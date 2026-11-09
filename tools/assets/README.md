@@ -96,6 +96,45 @@ python tools/assets/trim_esm.py \
 нельзя. На SD удобно держать `FalloutNV.esm` и `FalloutNV.min.esm`, а выбор
 делать файлом `sdmc:/3ds/fnv/master.txt`.
 
+## Несколько ячеек (`convert_cells.py`)
+
+`convert_cells.py` запускает `convert_cell.py` для списка ячеек, объединяет
+деревья текстур и упаковывает всё в `cells.f3m` (F3M2). В приложении ячейки
+переключаются **L/R**; в памяти держится только текущая ячейка, остальные
+загружаются с SD по требованию.
+
+```bash
+python tools/assets/convert_cells.py \
+    --game "D:/.../Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 \
+    --cell NovacMotelRoomQueen1 \
+    --cell QJMachineShop \
+    --out D:/fnv-cells --max-texture 256
+```
+
+Выход: `cells.f3m`, `cells.json`, общий `textures/`. Формат:
+
+```
+char magic[4] = "F3M2"
+u32 version = 1
+u32 cell_count
+per cell:
+    u32 name_length
+    f32 bounds_min[3], bounds_max[3]
+    f32 camera_eye[3], f32 yaw, f32 pitch
+    u32 mesh_count
+    char name[name_length]
+    per mesh: как в F3M1
+```
+
+`fnvload` выбирает `cells.f3m` → `cell.f3m` → `scene.f3m`. В тестовом режиме
+`autocycle.txt` переключает ячейки каждые 240 кадров (для unattended-прогонов).
+
+Расход линейной памяти: пилотные три ячейки — 83 меша, из них одновременно
+загружается только одна. `RanchHouseInterior03` ~221 КиБ, `NovacMotelRoomQueen1`
+~1,05 МиБ, `QJMachineShop` ~1,35 МиБ; текстуры на диске ~2,8 МиБ. При
+переключении старая ячейка освобождается до загрузки новой.
+
 ## NIF
 
 `nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы

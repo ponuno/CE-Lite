@@ -386,6 +386,13 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
    `master.txt` + `tools/assets/trim_esm.py --minimal`: тестовый ESM ~9,9 МиБ,
    stage 3 в native `fnvemu` ~6 с (полный — 401 с), в Azahar ~18 с
    (полный — 258 с). Это тестовый мастер без WRLD, не для игры.
+- **Несколько ячеек (F3M2).** `convert_cells.py` собирает
+   `RanchHouseInterior03`, `NovacMotelRoomQueen1` и `QJMachineShop` в
+   `cells.f3m` (2 619 258 байт) + общий `textures/` (2 788 580 байт).
+   Runtime держит только текущую ячейку и переключает L/R; `autocycle.txt`
+   переключает каждые 240 кадров. В Azahar все 3 ячейки (83 меша) грузятся и
+   переключаются без ошибок; F3M1 `cell.f3m` остаётся fallback. На железе
+   multi-cell ещё не проверен.
    Ограничения: только `FalloutNV.esm`, нет exterior/
    water/portals/LOD, normal maps, alpha test и unlit-шейдеров; unlit-меши по
    умолчанию пропускаются (`--include-unlit` для эксперимента). Тесты:

@@ -72,6 +72,22 @@ python tools/assets/test_cell.py
 `2026-11-09T13:55:58Z-1a48b956305f`, SHA256 `fnvload.3dsx`
 `6D7668490173A074D4FEDAC60F9100B97749DB9BE4750129DEF377EE03EAB703`.
 
+## Несколько ячеек (F3M2, 2026-11-09)
+
+- `tools/assets/convert_cells.py` собирает несколько ячеек в `cells.f3m`
+  (контейнер F3M2) + общий `textures/`; `cell.f3m` остаётся fallback.
+- `render_test.c` читает F3M2, держит в памяти только текущую ячейку и
+  переключает L/R; `autocycle.txt` переключает каждые 240 кадров для
+  unattended-прогонов.
+- Проверено в Azahar: 3 ячейки (`RanchHouseInterior03`,
+  `NovacMotelRoomQueen1`, `QJMachineShop`), 83 меша, все три загружаются и
+  переключаются без ошибок; `cells.f3m` 2 619 258 байт, текстуры 2 788 580
+  байт. F3M1 `cell.f3m` по-прежнему работает.
+- Сборка `2026-11-09T14:17:37Z-88136f4ce963`, SHA256 `fnvload.3dsx`
+  `50806A942C617563D255EAB54DDDE7713E4E56CD83EED0849B32435EB66D828F`.
+  На железе multi-cell ещё не проверен.
+
+
 
 
 ## Обновление upstream (2026-11-09, stage 3 восстановлен)
@@ -293,8 +309,9 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
    3044 кадра без дампа. Осталось визуально сверить комнату с игрой и решить,
    нужны ли правки камеры/материалов. Быстрый прогон с `FalloutNV.min.esm`
    и `master.txt` на железе ещё не проверен — ожидается ~минута вместо 15.
-2. **Дальше — расширять рендер ячейки:** alpha test, normal maps, unlit
-   материалы, instancing/F3M2, несколько ячеек и exterior по радиусу.
+2. **Дальше — материалы и exterior:** alpha test/unlit-материалы, normal maps,
+   затем exterior-ячейка и загрузка по радиусу. Instancing не даёт выигрыша,
+   пока ячейка укладывается в 5–50 draw calls.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
 4. Если железо снова упадёт: прислать `fnvplat.log` + дамп Luma, разобрать
    `tools/emu/luma_dump.py ... fnvload.elf`. Воспроизвести в Azahar
