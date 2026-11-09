@@ -145,7 +145,7 @@ python tools/assets/convert_area.py \
     --game "D:/.../Fallout New Vegas enplczru" \
     --cell Goodsprings --radius 3000 --max-refs 10 \
     --out D:/fnv-area --max-texture 128 --max-normal 32 \
-    --lod-max-texture 64
+    --lod-max-texture 64 --stream
 ```
 
 - центр задаётся exterior-ячейкой (`--cell`) или точкой `--center x,y`
@@ -182,6 +182,13 @@ high-res terrain, отбрасываются; под ячейками без `LA
 не было дыр. LOD опускается на `--lod-z-offset 16`, чтобы не z-fighting'овать
 с terrain. Текстуры — ETC1, `--lod-max-texture 128`.
 `--no-lod`, `--lod-rings 1`, `--lod-max-blocks 24`.
+
+Streaming: `--stream` пишет `area.f3m` как F3M2 — по записи на ячейку
+(`cell_<gx>_<gy>`) плюс запись `lod`. Runtime держит кольцо 3×3 вокруг
+камеры и `lod`, дальние ячейки выгружает (с проверкой свободной линейной
+памяти). Камера свободная: circle pad — движение, D-pad/C-stick — поворот;
+`autocycle.txt` двигает камеру вперёд для unattended-прогонов. Без
+`--stream` файл остаётся F3M1 (все батчи слиты по материалам).
 
 Stage 4 ищет `area.f3m` раньше `cells.f3m`. Бюджет площади — 5 МиБ файла и
 7 МиБ оценки GPU (линейная куча 8 МиБ). Goodsprings `--radius 1500
@@ -379,6 +386,6 @@ python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
 
 1. Прогнать Goodsprings 3×3 и Lake Mead на New 3DS (в Azahar уже 600 кадров
    без missing): швы terrain, вода, стык high-res/LOD, линейная память.
-2. Streaming exterior по позиции камеры (F3M2-ячейки вместо одного
-   `area.f3m`) и free-fly камера для проверки.
-3. Instancing, если число draw calls начнёт мешать.
+2. Проверить streaming (`--stream`) на железе: загрузка/выгрузка 3×3-кольца,
+   поведение free-fly камеры, отсутствие фрагментации линейной кучи.
+3. Multi-layer terrain (`ATXT`/`VTXT`) и Instancing, если понадобится.

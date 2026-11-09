@@ -16,7 +16,7 @@
 #include "meshview_shbin.h"
 
 #define MAX_MESHES 160
-#define MAX_CELLS 8
+#define MAX_CELLS 32
 #define CELL_NAME 64
 
 typedef struct
@@ -78,12 +78,23 @@ typedef struct
     float yaw;
     float pitch;
     float angle;
+    int grid_x, grid_y;
+    bool is_cell;
+    bool is_lod;
+    bool loaded;
+    bool failed;
 } Cell;
 
 static Cell s_cells[MAX_CELLS];
 static Cell s_active;
+static Cell s_resident[MAX_CELLS];
 static int s_cell_count;
 static int s_cell;
+static bool s_streaming;
+static float s_cam_eye[3];
+static float s_cam_yaw;
+static float s_cam_pitch;
+static int s_stream_radius = 1;
 static char s_scene_path[512];
 static char s_asset_root[512];
 static u32 s_version = 2;   /* F3M file version: 1 has 8-float vertices */
@@ -106,10 +117,14 @@ static bool read_exact(FILE* f, void* out, size_t size)
  * frames, so an unattended auto.txt run exercises all of them. */
 static bool auto_cycle(void)
 {
-    FILE* f = fopen("sdmc:/3ds/fnv/autocycle.txt", "rb");
-    if (!f) return false;
-    fclose(f);
-    return true;
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/autocycle.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v != 0;
 }
 
 static void setup_cell(Cell* c);
@@ -397,6 +412,7 @@ static bool load_f3m1(FILE* f, const char* path)
     s_version = version;
     c->offset = ftell(f);
     c->mesh_count = (int)count;
+    s_streaming = false;
     float eye[3], yaw, pitch;
     if (read_camera(s_asset_root, eye, &yaw, &pitch))
     {
@@ -421,6 +437,7 @@ static bool load_f3m2(FILE* f, const char* path)
         return false;
     }
     s_version = version;
+    s_streaming = false;
     for (u32 ci = 0; ci < count; ++ci)
     {
         Cell* c = &s_cells[ci];
@@ -439,6 +456,10 @@ static bool load_f3m2(FILE* f, const char* path)
         if (!read_exact(f, c->name, name_len))
             return false;
         c->name[name_len] = 0;
+        c->is_cell = sscanf(c->name, "cell_%d_%d", &c->grid_x, &c->grid_y) == 2;
+        c->is_lod = strcmp(c->name, "lod") == 0;
+        if (c->is_cell || c->is_lod)
+            s_streaming = true;
         memcpy(c->min, min, sizeof min);
         memcpy(c->max, max, sizeof max);
         memcpy(c->eye, eye, sizeof eye);
@@ -489,30 +510,37 @@ static bool load_scene(const char* path, const char* asset_root)
     return ok;
 }
 
-/* Load one cell's geometry into s_active.  The metadata stays in s_cells so
- * F3M2 can switch cells without keeping all vertex buffers alive at once.
+static void unload_cell(Cell* c)
+{
+    free_meshes(c);
+    memset(c, 0, sizeof *c);
+}
+
+/* Load one cell's geometry into ``dst``.  The metadata stays in s_cells so
+ * F3M2 can switch/stream cells without keeping all vertex buffers alive.
  * The metadata (including the 160-entry mesh array) is copied field by field:
  * copying a whole Cell onto the stack is too large for the 3DS main thread. */
-static bool activate_cell(int index)
+static bool load_cell_into(int index, Cell* dst)
 {
     if (index < 0 || index >= s_cell_count)
         return false;
-    /* Free the previous cell first: the 8 MiB linear heap cannot hold two
-     * large interiors at once, and a switch does not need parallel residency. */
-    free_meshes(&s_active);
-    memset(&s_active, 0, sizeof s_active);
+    unload_cell(dst);
 
     Cell* src = &s_cells[index];
-    snprintf(s_active.name, sizeof s_active.name, "%s", src->name);
-    memcpy(s_active.min, src->min, sizeof s_active.min);
-    memcpy(s_active.max, src->max, sizeof s_active.max);
-    memcpy(s_active.eye, src->eye, sizeof s_active.eye);
-    s_active.yaw = src->yaw;
-    s_active.pitch = src->pitch;
-    s_active.has_camera = src->has_camera;
-    s_active.offset = src->offset;
-    s_active.size = src->size;
-    s_active.mesh_count = src->mesh_count;
+    snprintf(dst->name, sizeof dst->name, "%s", src->name);
+    memcpy(dst->min, src->min, sizeof dst->min);
+    memcpy(dst->max, src->max, sizeof dst->max);
+    memcpy(dst->eye, src->eye, sizeof dst->eye);
+    dst->yaw = src->yaw;
+    dst->pitch = src->pitch;
+    dst->has_camera = src->has_camera;
+    dst->offset = src->offset;
+    dst->size = src->size;
+    dst->mesh_count = src->mesh_count;
+    dst->grid_x = src->grid_x;
+    dst->grid_y = src->grid_y;
+    dst->is_cell = src->is_cell;
+    dst->is_lod = src->is_lod;
 
     FILE* f = fopen(s_scene_path, "rb");
     if (!f)
@@ -520,25 +548,34 @@ static bool activate_cell(int index)
         plat_log("render: cannot reopen %s\n", s_scene_path);
         return false;
     }
-    if (fseek(f, s_active.offset, SEEK_SET) != 0)
+    if (fseek(f, dst->offset, SEEK_SET) != 0)
     {
         fclose(f);
         return false;
     }
-    for (int i = 0; i < s_active.mesh_count; ++i)
+    for (int i = 0; i < dst->mesh_count; ++i)
     {
-        if (!load_mesh(f, &s_active.meshes[i], s_asset_root, s_active.name, i))
+        if (!load_mesh(f, &dst->meshes[i], s_asset_root, dst->name, i))
         {
             plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
-                     s_active.name, i, (unsigned)linearSpaceFree());
+                     dst->name, i, (unsigned)linearSpaceFree());
             fclose(f);
-            free_meshes(&s_active);
+            unload_cell(dst);
             return false;
         }
     }
     fclose(f);
+    dst->loaded = true;
+    setup_cell(dst);
+    return true;
+}
+
+/* Legacy F3M2 path: keep exactly one cell resident and switch with L/R. */
+static bool activate_cell(int index)
+{
+    if (!load_cell_into(index, &s_active))
+        return false;
     s_cell = index;
-    setup_cell(&s_active);
     return true;
 }
 
@@ -602,7 +639,7 @@ static void setup_cell(Cell* c)
                  c->name, c->eye[0], c->eye[1], c->eye[2], c->yaw, c->pitch);
 }
 
-static void draw_meshes(Cell* c, bool transparent)
+static void draw_meshes(Cell* c, bool transparent, int water_filter)
 {
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
@@ -610,9 +647,12 @@ static void draw_meshes(Cell* c, bool transparent)
      * draw of a TEV pass, PICA200 leaves the following lit meshes sampling
      * white instead of their diffuse map (seen with the window-glow batch).
      * In the transparent pass water goes before glass/props: it is the
-     * background layer, everything else should blend over it. */
+     * background layer, everything else should blend over it.
+     * water_filter: -1 = normal order, 0 = only non-water, 1 = only water. */
+    int wstart = transparent ? (water_filter >= 0 ? water_filter : 1) : 0;
+    int wend = transparent ? (water_filter >= 0 ? water_filter : 0) : 0;
     for (int textured = 1; textured >= 0; --textured)
-    for (int water = transparent ? 1 : 0; water >= 0; --water)
+    for (int water = wstart; water >= wend; --water)
     for (int i = 0; i < c->mesh_count; ++i)
     {
         Mesh* m = &c->meshes[i];
@@ -728,22 +768,191 @@ static void draw_frame(C3D_RenderTarget* target, Cell* c)
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
-    draw_meshes(c, false);
+    draw_meshes(c, false, -1);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
-    draw_meshes(c, true);
+    draw_meshes(c, true, -1);
+}
+
+/* ---- exterior streaming --------------------------------------------------- */
+
+static int resident_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_cell_count; ++i)
+        if (s_resident[i].loaded) ++n;
+    return n;
+}
+
+static void init_stream_camera(void)
+{
+    for (int i = 0; i < s_cell_count; ++i)
+    {
+        if (s_cells[i].is_cell && s_cells[i].has_camera)
+        {
+            memcpy(s_cam_eye, s_cells[i].eye, sizeof s_cam_eye);
+            s_cam_yaw = s_cells[i].yaw;
+            s_cam_pitch = s_cells[i].pitch;
+            return;
+        }
+    }
+    for (int i = 0; i < s_cell_count; ++i)
+    {
+        if (s_cells[i].has_camera)
+        {
+            memcpy(s_cam_eye, s_cells[i].eye, sizeof s_cam_eye);
+            s_cam_yaw = s_cells[i].yaw;
+            s_cam_pitch = s_cells[i].pitch;
+            return;
+        }
+    }
+}
+
+static void update_stream_camera(void)
+{
+    u32 held = hidKeysHeld();
+    float yaw = C3D_AngleFromDegrees(s_cam_yaw);
+    float pitch = C3D_AngleFromDegrees(s_cam_pitch);
+    float cp = cosf(pitch);
+    float fx = cp * cosf(yaw), fy = cp * sinf(yaw), fz = sinf(pitch);
+    float rx = sinf(yaw), ry = -cosf(yaw);
+    const float speed = 40.0f;
+
+    if (held & KEY_CPAD_UP)    { s_cam_eye[0] += fx * speed; s_cam_eye[1] += fy * speed; s_cam_eye[2] += fz * speed; }
+    if (held & KEY_CPAD_DOWN)  { s_cam_eye[0] -= fx * speed; s_cam_eye[1] -= fy * speed; s_cam_eye[2] -= fz * speed; }
+    if (held & KEY_CPAD_LEFT)  { s_cam_eye[0] -= rx * speed; s_cam_eye[1] -= ry * speed; }
+    if (held & KEY_CPAD_RIGHT) { s_cam_eye[0] += rx * speed; s_cam_eye[1] += ry * speed; }
+    if (held & KEY_DLEFT)      s_cam_yaw -= 1.2f;
+    if (held & KEY_DRIGHT)     s_cam_yaw += 1.2f;
+    if (held & KEY_DUP)        s_cam_pitch += 1.0f;
+    if (held & KEY_DDOWN)      s_cam_pitch -= 1.0f;
+    if (held & KEY_CSTICK_LEFT)  s_cam_yaw -= 1.8f;
+    if (held & KEY_CSTICK_RIGHT) s_cam_yaw += 1.8f;
+    if (held & KEY_CSTICK_UP)    s_cam_pitch += 1.3f;
+    if (held & KEY_CSTICK_DOWN)  s_cam_pitch -= 1.3f;
+    if (s_cam_pitch > 85.0f) s_cam_pitch = 85.0f;
+    if (s_cam_pitch < -85.0f) s_cam_pitch = -85.0f;
+
+    /* Unattended streaming test: autocycle.txt walks horizontally forward. */
+    if (auto_cycle())
+    {
+        s_cam_eye[0] += cosf(yaw) * 24.0f;
+        s_cam_eye[1] += sinf(yaw) * 24.0f;
+    }
+}
+
+static void stream_update(void)
+{
+    int cgx = (int)floorf(s_cam_eye[0] / 4096.0f);
+    int cgy = (int)floorf(s_cam_eye[1] / 4096.0f);
+
+    /* Unload first so a ring swap does not peak above the linear heap. */
+    for (int i = 0; i < s_cell_count; ++i)
+    {
+        Cell* meta = &s_cells[i];
+        if (!meta->is_cell) continue;
+        int dx = meta->grid_x - cgx;
+        int dy = meta->grid_y - cgy;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        bool want = dx <= s_stream_radius && dy <= s_stream_radius;
+        if (!want && s_resident[i].loaded)
+        {
+            plat_log("stream: unload '%s' (camera cell %d,%d)\n",
+                     meta->name, cgx, cgy);
+            unload_cell(&s_resident[i]);
+        }
+    }
+
+    for (int i = 0; i < s_cell_count; ++i)
+    {
+        Cell* meta = &s_cells[i];
+        bool want;
+        if (meta->is_lod)
+            want = true;
+        else if (meta->is_cell)
+        {
+            int dx = meta->grid_x - cgx;
+            int dy = meta->grid_y - cgy;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            want = dx <= s_stream_radius && dy <= s_stream_radius;
+        }
+        else
+            continue;
+        if (!want || s_resident[i].loaded || s_resident[i].failed)
+            continue;
+        /* Keep headroom for textures/command buffers; skip this frame if the
+         * cell's geometry does not fit, and retry after another unload. */
+        if (linearSpaceFree() < (size_t)meta->size + 256 * 1024)
+        {
+            plat_log("stream: defer '%s' (%ld bytes, linear free %u)\n",
+                     meta->name, meta->size,
+                     (unsigned)linearSpaceFree());
+            continue;
+        }
+        if (load_cell_into(i, &s_resident[i]))
+            plat_log("stream: load '%s' (camera cell %d,%d, resident %d)\n",
+                     meta->name, cgx, cgy, resident_count());
+        else
+        {
+            plat_log("stream: failed to load '%s'\n", meta->name);
+            s_resident[i].failed = true;
+        }
+    }
+}
+
+static void draw_stream_frame(C3D_RenderTarget* target)
+{
+    C3D_Mtx view, model, mv;
+    float yaw = C3D_AngleFromDegrees(s_cam_yaw);
+    float pitch = C3D_AngleFromDegrees(s_cam_pitch);
+    float cp = cosf(pitch);
+    C3D_FVec eye = FVec4_New(s_cam_eye[0], s_cam_eye[1], s_cam_eye[2], 1.0f);
+    C3D_FVec at = FVec4_New(s_cam_eye[0] + cp * cosf(yaw),
+                            s_cam_eye[1] + cp * sinf(yaw),
+                            s_cam_eye[2] + sinf(pitch), 1.0f);
+    C3D_FVec up = FVec4_New(0.0f, 0.0f, 1.0f, 0.0f);
+    Mtx_LookAt(&view, eye, at, up, false);
+    Mtx_Identity(&model);
+    Mtx_Multiply(&mv, &view, &model);
+    Mtx_PerspTilt(&s_projection, C3D_AngleFromDegrees(55.0f),
+                  C3D_AspectRatioTop, 1.0f, 400000.0f, false);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &s_projection);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+    for (int i = 0; i < s_cell_count; ++i)
+        if (s_resident[i].loaded)
+            draw_meshes(&s_resident[i], false, -1);
+
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    for (int i = 0; i < s_cell_count; ++i)
+        if (s_resident[i].loaded)
+            draw_meshes(&s_resident[i], true, 1);
+    for (int i = 0; i < s_cell_count; ++i)
+        if (s_resident[i].loaded)
+            draw_meshes(&s_resident[i], true, 0);
 }
 
 static void free_scene(void)
 {
     free_meshes(&s_active);
     memset(&s_active, 0, sizeof s_active);
+    for (int i = 0; i < MAX_CELLS; ++i)
+        unload_cell(&s_resident[i]);
     memset(s_cells, 0, sizeof s_cells);
     s_cell_count = 0;
     s_cell = 0;
+    s_streaming = false;
 }
 
 int render_test_run(const char* scene_path, const char* asset_root, int max_frames)
@@ -784,37 +993,79 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
         plat_log("render: cell %d/%d '%s': %d meshes\n", ci + 1,
                  s_cell_count, s_cells[ci].name, s_cells[ci].mesh_count);
     }
-    if (s_cell_count > 1)
-        plat_log("render: press L/R to switch cells (only one cell is resident)\n");
 
     setup_gpu();
-    if (!activate_cell(0))
+    if (s_streaming)
     {
-        plat_log("render: cannot load the first cell\n");
-        free_scene();
-        shaderProgramFree(&s_program);
-        DVLB_Free(s_dvlb);
-        C3D_RenderTargetDelete(target);
-        C3D_Fini();
-        return -1;
+        init_stream_camera();
+        stream_update();
+        if (resident_count() == 0)
+        {
+            plat_log("render: stream scene has no resident cells\n");
+            free_scene();
+            shaderProgramFree(&s_program);
+            DVLB_Free(s_dvlb);
+            C3D_RenderTargetDelete(target);
+            C3D_Fini();
+            return -1;
+        }
+        int textured = 0, transparent = 0, normals = 0, unlit = 0, tested = 0, water = 0;
+        for (int ci = 0; ci < s_cell_count; ++ci)
+        {
+            if (!s_resident[ci].loaded) continue;
+            for (int i = 0; i < s_resident[ci].mesh_count; ++i)
+            {
+                Mesh* m = &s_resident[ci].meshes[i];
+                if (m->has_texture) ++textured;
+                if (m->transparent) ++transparent;
+                if (m->has_normal) ++normals;
+                if (m->unlit) ++unlit;
+                if (m->alpha_test) ++tested;
+                if (m->water) ++water;
+            }
+        }
+        plat_log("render: stream scene %s: %d entries, %d resident, "
+                 "%d meshes (%d textured, %d normal-mapped, %d unlit, "
+                 "%d alpha-test, %d transparent, %d water), camera %.1f %.1f %.1f "
+                 "yaw %.1f pitch %.1f, linear free %u -> %u bytes\n",
+                 scene_path, s_cell_count, resident_count(), total_meshes,
+                 textured, normals, unlit, tested, transparent, water,
+                 s_cam_eye[0], s_cam_eye[1], s_cam_eye[2],
+                 s_cam_yaw, s_cam_pitch, (unsigned)linear_before,
+                 (unsigned)linearSpaceFree());
     }
-    int textured = 0, transparent = 0, normals = 0, unlit = 0, tested = 0, water = 0;
-    for (int i = 0; i < s_active.mesh_count; ++i)
+    else
     {
-        if (s_active.meshes[i].has_texture) ++textured;
-        if (s_active.meshes[i].transparent) ++transparent;
-        if (s_active.meshes[i].has_normal) ++normals;
-        if (s_active.meshes[i].unlit) ++unlit;
-        if (s_active.meshes[i].alpha_test) ++tested;
-        if (s_active.meshes[i].water) ++water;
+        if (s_cell_count > 1)
+            plat_log("render: press L/R to switch cells (only one cell is resident)\n");
+        if (!activate_cell(0))
+        {
+            plat_log("render: cannot load the first cell\n");
+            free_scene();
+            shaderProgramFree(&s_program);
+            DVLB_Free(s_dvlb);
+            C3D_RenderTargetDelete(target);
+            C3D_Fini();
+            return -1;
+        }
+        int textured = 0, transparent = 0, normals = 0, unlit = 0, tested = 0, water = 0;
+        for (int i = 0; i < s_active.mesh_count; ++i)
+        {
+            if (s_active.meshes[i].has_texture) ++textured;
+            if (s_active.meshes[i].transparent) ++transparent;
+            if (s_active.meshes[i].has_normal) ++normals;
+            if (s_active.meshes[i].unlit) ++unlit;
+            if (s_active.meshes[i].alpha_test) ++tested;
+            if (s_active.meshes[i].water) ++water;
+        }
+        plat_log("render: scene %s: %d cells, %d meshes total; active '%s' has "
+                 "%d meshes (%d textured, %d normal-mapped, %d unlit, %d alpha-test, "
+                 "%d transparent, %d water), linear free %u -> %u bytes\n",
+                 scene_path, s_cell_count, total_meshes, s_active.name,
+                 s_active.mesh_count, textured, normals, unlit, tested,
+                 transparent, water, (unsigned)linear_before,
+                 (unsigned)linearSpaceFree());
     }
-    plat_log("render: scene %s: %d cells, %d meshes total; active '%s' has "
-             "%d meshes (%d textured, %d normal-mapped, %d unlit, %d alpha-test, "
-             "%d transparent, %d water), linear free %u -> %u bytes\n",
-             scene_path, s_cell_count, total_meshes, s_active.name,
-             s_active.mesh_count, textured, normals, unlit, tested,
-             transparent, water, (unsigned)linear_before,
-             (unsigned)linearSpaceFree());
 
     int frames = 0;
     bool cycle = auto_cycle();
@@ -824,41 +1075,61 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
         u32 down = hidKeysDown();
         if (down & KEY_START) break;
         if (max_frames > 0 && frames >= max_frames) break;
-        if (cycle && s_cell_count > 1 && frames > 0 && (frames % 240) == 0)
+        if (s_streaming)
         {
-            int next = (s_cell + 1) % s_cell_count;
-            if (activate_cell(next))
-                plat_log("render: autocycle -> %d/%d '%s'\n", s_cell + 1,
-                         s_cell_count, s_active.name);
-            else
-                plat_log("render: autocycle failed for cell %d/%d\n", next + 1,
-                         s_cell_count);
+            update_stream_camera();
+            stream_update();
         }
-        if (s_cell_count > 1 && (down & (KEY_L | KEY_R)))
+        else
         {
-            int next = s_cell;
-            if (down & KEY_R) next = (s_cell + 1) % s_cell_count;
-            if (down & KEY_L) next = (s_cell + s_cell_count - 1) % s_cell_count;
-            if (next != s_cell)
+            if (cycle && s_cell_count > 1 && frames > 0 && (frames % 240) == 0)
             {
+                int next = (s_cell + 1) % s_cell_count;
                 if (activate_cell(next))
-                    plat_log("render: cell %d/%d '%s'\n", s_cell + 1,
+                    plat_log("render: autocycle -> %d/%d '%s'\n", s_cell + 1,
                              s_cell_count, s_active.name);
                 else
-                    plat_log("render: cell %d/%d failed to load, keeping '%s'\n",
-                             next + 1, s_cell_count, s_active.name);
+                    plat_log("render: autocycle failed for cell %d/%d\n", next + 1,
+                             s_cell_count);
+            }
+            if (s_cell_count > 1 && (down & (KEY_L | KEY_R)))
+            {
+                int next = s_cell;
+                if (down & KEY_R) next = (s_cell + 1) % s_cell_count;
+                if (down & KEY_L) next = (s_cell + s_cell_count - 1) % s_cell_count;
+                if (next != s_cell)
+                {
+                    if (activate_cell(next))
+                        plat_log("render: cell %d/%d '%s'\n", s_cell + 1,
+                                 s_cell_count, s_active.name);
+                    else
+                        plat_log("render: cell %d/%d failed to load, keeping '%s'\n",
+                                 next + 1, s_cell_count, s_active.name);
+                }
             }
         }
 
-        Cell* c = &s_active;
-        if (!c->has_camera)
-            c->angle += C3D_AngleFromDegrees(0.35f);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
         C3D_FrameDrawOn(target);
-        draw_frame(target, c);
+        if (s_streaming)
+            draw_stream_frame(target);
+        else
+        {
+            Cell* c = &s_active;
+            if (!c->has_camera)
+                c->angle += C3D_AngleFromDegrees(0.35f);
+            draw_frame(target, c);
+        }
         C3D_FrameEnd(0);
         ++frames;
+        if (s_streaming && (frames % 120) == 0)
+            plat_log("stream: frame %d eye %.0f %.0f %.0f, camera cell %d,%d, "
+                     "resident %d, linear free %u\n",
+                     frames, s_cam_eye[0], s_cam_eye[1], s_cam_eye[2],
+                     (int)floorf(s_cam_eye[0] / 4096.0f),
+                     (int)floorf(s_cam_eye[1] / 4096.0f), resident_count(),
+                     (unsigned)linearSpaceFree());
     }
 
     plat_log("render: %d frames\n", frames);

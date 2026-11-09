@@ -194,13 +194,22 @@ transparent-батчи не сортируются по треугольника
 - **Вода, проверка на реальной ячейке** `0x000DDEE4` (Lake Mead, grid 7,14,
   XCLW 3000, NVCleanWaterNoReflect): 1 ячейка + 9 LOD-блоков, 13 батчей,
   12 237 вершин, 41 455 треугольников, `area.f3m` 788 551 байт.
-- **Проверено в Azahar** (сборка `2026-11-09T19:27:22Z-4ff1b1c29972`,
-  SHA256 `FFB8E58545C9487802C020EA6B0FD4F632CE0AF847FAE670A68DD90875C50338`):
+- **Проверено в Azahar** (сборка `2026-11-09T20:04:13Z-f32f8686800d`,
+  SHA256 `B99CDC4240B6F97865885D960BB17FA56E8EDEACAD0F4AD75A30E487F30B23E5`):
   Goodsprings 3×3 и Lake Mead грузятся, 600 кадров, `MISSING`/ошибок текстур
   нет. Снимки окна Azahar (PrintWindow) подтвердили: high-res terrain с
   объектами, LOD-горы на горизонте, вода — зелёная плоскость на XCLW.
   Найден и исправлен ABGR-баг TEV (вода была бордовой).
-- Следующий шаг — streaming по позиции камеры и проверка на New 3DS.
+- **Streaming по камере:** `convert_area.py --stream` пишет F3M2, по одной
+  записи на ячейку (`cell_<gx>_<gy>`) плюс запись `lod`. Runtime распознаёт
+  имена, держит кольцо `s_stream_radius=1` (3×3) вокруг камеры и `lod`,
+  дальние ячейки выгружает. Камера свободная: circle pad — движение,
+  D-pad/C-stick — поворот; `autocycle.txt` двигает камеру вперёд для
+  unattended-прогонов. В Azahar: 600 кадров, resident 4 → 10 → 7 → 4,
+  linear free 4,9 → 1,05 → 3,5 МиБ, ошибок нет; `D:/fnv-area-stream`
+  (10 записей, 4 326 671 байт).
+- Следующий шаг — проверка streaming на New 3DS и multi-layer terrain
+  (`ATXT`/`VTXT`), если швы по текстурам будут мешать.
 
 
 
@@ -428,10 +437,10 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
    см. раздел выше). Exterior: исправлен VHGT, добавлены вода и level4 terrain
    LOD; `area.f3m` собирается (Goodsprings 3×3 — 39 батчей / 162 тыс.
    треугольников / 4,3 МиБ) и проверен в Azahar (600 кадров, без missing).
-   Осталось прогнать на New 3DS и посмотреть швы/воду/LOD. Дальше — streaming
-   по позиции камеры и multi-layer terrain (`ATXT`/`VTXT`), если швы по
-   текстурам будут мешать. Instancing не даёт выигрыша, пока ячейка
-   укладывается в 5–50 draw calls.
+   Streaming по камере (`--stream`, F3M2 + 3×3 ring) тоже проверен в Azahar.
+   Осталось прогнать F3M1/stream на New 3DS и посмотреть швы/воду/LOD. Дальше —
+   multi-layer terrain (`ATXT`/`VTXT`), если швы по текстурам будут мешать.
+   Instancing не даёт выигрыша, пока ячейка укладывается в 5–50 draw calls.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
 4. Если железо снова упадёт: прислать `fnvplat.log` + дамп Luma, разобрать
    `tools/emu/luma_dump.py ... fnvload.elf`. Воспроизвести в Azahar

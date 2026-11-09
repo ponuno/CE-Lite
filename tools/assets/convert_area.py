@@ -368,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="override water opacity (0..1; default: WATR.ANAM)")
     ap.add_argument("--no-lod", action="store_true",
                     help="do not add the baked level-4 terrain LOD")
+    ap.add_argument("--stream", action="store_true",
+                    help="write F3M2 with one entry per cell (+ a 'lod' entry) "
+                         "for camera-based streaming")
     ap.add_argument("--lod-rings", type=int, default=1,
                     help="LOD block rings around the selected cells (default 1)")
     ap.add_argument("--lod-max-blocks", type=int, default=24,
@@ -546,8 +549,42 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(exc))
 
     area_path = os.path.join(out, "area.f3m")
-    f3m.write_f3m(area_path, meshes, flip_v=not args.no_flip_v,
-                  transparent_last=True)
+    stream_cells: list[dict] = []
+    if args.stream:
+        # One F3M2 entry per exterior cell; the runtime keeps a ring of
+        # cells around the camera and loads the 'lod' entry once.
+        for item in converted:
+            cell = item["cell"]
+            cell_meshes = [mesh for mesh in item["scene"]["meshes"]
+                           if mesh.vertices and mesh.indices]
+            if not cell_meshes:
+                continue
+            lo, hi = f3m.compute_bounds(cell_meshes)
+            stream_cells.append({
+                "name": f"cell_{cell.grid_x}_{cell.grid_y}",
+                "bounds_min": lo,
+                "bounds_max": hi,
+                "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
+                "meshes": cell_meshes,
+            })
+        if lod_meshes:
+            lo, hi = f3m.compute_bounds(lod_meshes)
+            stream_cells.append({
+                "name": "lod",
+                "bounds_min": lo,
+                "bounds_max": hi,
+                "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
+                "meshes": lod_meshes,
+            })
+        f3m.write_f3m2(area_path, stream_cells, flip_v=not args.no_flip_v,
+                       transparent_last=True)
+    else:
+        # Merge batches by material across cell boundaries: terrain cells
+        # share a texture, props repeat, so this cuts draw calls without
+        # changing geometry.
+        meshes = convert_cell.group_meshes(meshes)
+        f3m.write_f3m(area_path, meshes, flip_v=not args.no_flip_v,
+                      transparent_last=True)
     with open(os.path.join(out, "camera.txt"), "w", encoding="utf-8") as f:
         f.write(convert_cell.camera_text(eye, yaw, pitch))
 
@@ -622,6 +659,7 @@ def main(argv: list[str] | None = None) -> int:
             "textures": len(tex_files),
         },
         "lod": lod_report,
+        "stream": bool(args.stream),
         "bounds_min": bounds_min,
         "bounds_max": bounds_max,
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},

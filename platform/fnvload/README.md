@@ -23,11 +23,16 @@ make
 - `sdmc:/3ds/fnv/renderonly.txt` — пропустить стадии 0–3 и сразу рисовать
   `sdmc:/3ds/fnvviewer/cells.f3m` / `cell.f3m` (секунды вместо полного ESM).
   Удалите файл, чтобы вернуться к обычному запуску.
-- `sdmc:/3ds/fnvviewer/area.f3m` — exterior-кусок мира (F3M1), собирается
+- `sdmc:/3ds/fnvviewer/area.f3m` — exterior-кусок мира, собирается
   `tools/assets/convert_area.py`; stage 4 предпочитает его остальным сценам.
   В area уже входят terrain (исправленный VHGT), вода (`XCLW`/`XCWT`) и
   level4 terrain LOD вокруг выбранных ячеек. Runtime рисует воду в
   transparent-проходе и включает `GPU_REPEAT` для тайлящихся текстур.
+- `area.f3m`, собранный с `--stream`, — F3M2: `cell_<gx>_<gy>` + `lod`.
+  Runtime держит 3×3 ячеек вокруг камеры и `lod`, дальние выгружает.
+  Управление: circle pad — движение, D-pad/C-stick — поворот.
+  `autocycle.txt` двигает камеру вперёд для unattended-прогонов (для
+  ручного осмотра файл удалить). F3M1 `area.f3m` работает по-старому.
 - `sdmc:/3ds/fnvviewer/cells.f3m` — несколько ячеек (F3M2). L/R переключают
   ячейки; в памяти держится только текущая. `sdmc:/3ds/fnv/autocycle.txt`
   переключает их каждые 240 кадров для unattended-прогонов.
