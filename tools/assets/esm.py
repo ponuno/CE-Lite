@@ -64,8 +64,10 @@ MODEL_RECORD_TYPES = {
     b"NAVI", b"TERM", b"TACT", b"CREA", b"NPC_",
 }
 ACTOR_RECORD_TYPES = {b"CREA", b"NPC_"}
+WORLD_RECORD_TYPES = {b"WRLD"}
 
 CELL_FLAG_INTERIOR = 0x0001
+CELL_SIZE = 4096.0          # Fallout 3/NV exterior cell size in game units
 
 
 class EsmError(Exception):
@@ -164,7 +166,8 @@ class RefInfo:
 
 
 class CellInfo:
-    __slots__ = ("form_id", "edid", "flags", "data", "refs", "achr_count")
+    __slots__ = ("form_id", "edid", "flags", "data", "refs", "achr_count",
+                 "grid_x", "grid_y", "xclc_flags", "world_id")
 
     def __init__(self, form_id: int):
         self.form_id = form_id
@@ -173,13 +176,36 @@ class CellInfo:
         self.data = b""
         self.refs: list[RefInfo] = []
         self.achr_count = 0
+        self.grid_x: int | None = None
+        self.grid_y: int | None = None
+        self.xclc_flags = 0
+        self.world_id: int | None = None
 
     @property
     def is_interior(self) -> bool:
         return bool(self.flags & CELL_FLAG_INTERIOR)
 
+    @property
+    def has_grid(self) -> bool:
+        return self.grid_x is not None and self.grid_y is not None
+
+    def center(self) -> tuple[float, float]:
+        if not self.has_grid:
+            return (0.0, 0.0)
+        return ((self.grid_x + 0.5) * CELL_SIZE,
+                (self.grid_y + 0.5) * CELL_SIZE)
+
+    def bounds(self) -> tuple[float, float, float, float]:
+        if not self.has_grid:
+            return (0.0, 0.0, 0.0, 0.0)
+        x0 = self.grid_x * CELL_SIZE
+        y0 = self.grid_y * CELL_SIZE
+        return (x0, y0, x0 + CELL_SIZE, y0 + CELL_SIZE)
+
     def __repr__(self) -> str:
-        return f"CellInfo({self.edid!r}, 0x{self.form_id:08X})"
+        grid = (f", grid {self.grid_x},{self.grid_y}"
+                if self.has_grid else "")
+        return f"CellInfo({self.edid!r}, 0x{self.form_id:08X}{grid})"
 
 
 class EsmFile:
@@ -189,6 +215,8 @@ class EsmFile:
         self.cells_by_id: dict[int, CellInfo] = {}
         self.cells_by_edid: dict[str, CellInfo] = {}
         self.forms: dict[int, FormInfo] = {}
+        self.worlds: dict[int, str] = {}
+        self.worlds_by_edid: dict[str, int] = {}
         self._refs_by_cell: dict[int, list[RefInfo]] = {}
         self._unknown_ref_cells = 0
         self._scan()
@@ -204,7 +232,7 @@ class EsmFile:
                 self._scan_range(mm, 0, size, None, top=True)
 
     def _scan_range(self, buf, start: int, end: int, cell_id: int | None,
-                    top: bool = False) -> None:
+                    top: bool = False, world_id: int | None = None) -> None:
         p = start
         while p + 4 <= end:
             sig = bytes(buf[p:p + 4])
@@ -216,10 +244,15 @@ class EsmFile:
                 if gsize < GROUP_HEADER.size or p + gsize > end:
                     return
                 child_cell = cell_id
+                child_world = world_id
                 if gtype in CELL_GROUP_TYPES:
                     child_cell = label or cell_id
+                elif gtype == GROUP_WORLD_CHILDREN:
+                    # The label is the WRLD form ID; exterior cells in this
+                    # subtree belong to that worldspace.
+                    child_world = label or world_id
                 self._scan_range(buf, p + GROUP_HEADER.size, p + gsize,
-                                 child_cell)
+                                 child_cell, world_id=child_world)
                 p += gsize
                 continue
 
@@ -232,12 +265,15 @@ class EsmFile:
                 return
             if top and form_id == 0 and sig == b"TES4":
                 self.header_flags = flags
-            if sig in (b"CELL", b"REFR", b"ACHR") or sig in MODEL_RECORD_TYPES:
+            if (sig in (b"CELL", b"REFR", b"ACHR")
+                    or sig in MODEL_RECORD_TYPES or sig in WORLD_RECORD_TYPES):
                 data = self._record_data(buf, body, rsize, flags)
                 if sig == b"CELL":
-                    self._handle_cell(form_id, data)
+                    self._handle_cell(form_id, data, world_id)
                 elif sig in (b"REFR", b"ACHR"):
                     self._handle_ref(sig, form_id, flags, data, cell_id)
+                elif sig == b"WRLD":
+                    self._handle_world(form_id, data)
                 else:
                     self._handle_form(sig, form_id, data)
             p = body + rsize
@@ -260,13 +296,16 @@ class EsmFile:
             return out
         return raw
 
-    def _handle_cell(self, form_id: int, data: bytes) -> None:
+    def _handle_cell(self, form_id: int, data: bytes,
+                     world_id: int | None = None) -> None:
         if form_id == 0:
             return
         cell = self.cells_by_id.get(form_id)
         if cell is None:
             cell = CellInfo(form_id)
             self.cells_by_id[form_id] = cell
+        if world_id is not None:
+            cell.world_id = world_id
         for stype, payload in parse_subrecords(data):
             if stype == b"EDID":
                 cell.edid = _cstring(payload)
@@ -274,6 +313,10 @@ class EsmFile:
                 cell.data = payload
                 if payload:
                     cell.flags = payload[0]
+            elif stype == b"XCLC" and len(payload) >= 8:
+                cell.grid_x, cell.grid_y = struct.unpack_from("<ii", payload, 0)
+                if len(payload) >= 12:
+                    cell.xclc_flags = struct.unpack_from("<I", payload, 8)[0]
         if cell.edid:
             self.cells_by_edid[cell.edid.lower()] = cell
 
@@ -300,6 +343,18 @@ class EsmFile:
             return
         self._refs_by_cell.setdefault(cell_id, []).append(ref)
 
+    def _handle_world(self, form_id: int, data: bytes) -> None:
+        if form_id == 0:
+            return
+        edid = ""
+        for stype, payload in parse_subrecords(data):
+            if stype == b"EDID":
+                edid = _cstring(payload)
+                break
+        if edid:
+            self.worlds[form_id] = edid
+            self.worlds_by_edid[edid.lower()] = form_id
+
     def _handle_form(self, sig: bytes, form_id: int, data: bytes) -> None:
         if form_id == 0:
             return
@@ -317,6 +372,39 @@ class EsmFile:
 
     def cells(self) -> list[CellInfo]:
         return list(self.cells_by_id.values())
+
+    def exterior_cells(self, world_id: int | None = None) -> list[CellInfo]:
+        return [c for c in self.cells_by_id.values()
+                if not c.is_interior and c.has_grid
+                and (world_id is None or c.world_id == world_id)]
+
+    def world_by_edid(self, edid: str) -> int | None:
+        return self.worlds_by_edid.get(edid.lower())
+
+    def find_world(self, value: str) -> int | None:
+        value = value.strip()
+        try:
+            world_id = int(value, 0)
+        except ValueError:
+            return self.world_by_edid(value)
+        return world_id if world_id in self.worlds else None
+
+    def cells_near(self, x: float, y: float, radius: float,
+                   world_id: int | None = None) -> list[CellInfo]:
+        """Exterior cells whose 4096-unit square intersects the circle.
+
+        The result is sorted by distance from the point to the cell centre.
+        """
+        result = []
+        for cell in self.exterior_cells(world_id):
+            x0, y0, x1, y1 = cell.bounds()
+            dx = max(x0 - x, 0.0, x - x1)
+            dy = max(y0 - y, 0.0, y - y1)
+            if dx * dx + dy * dy < radius * radius:
+                cx, cy = cell.center()
+                result.append(((cx - x) ** 2 + (cy - y) ** 2, cell))
+        result.sort(key=lambda item: item[0])
+        return [cell for _dist, cell in result]
 
     def cell_by_edid(self, edid: str) -> CellInfo | None:
         return self.cells_by_edid.get(edid.lower())

@@ -247,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="use at most N placed references")
     ap.add_argument("--radius", type=float, default=0.0,
                     help="keep references within this distance of the centre")
+    ap.add_argument("--center", default=None,
+                    help="radius centre x,y[,z]; default is the REFR centroid")
     ap.add_argument("--camera", default="auto",
                     help="'auto' or x,y,z,yaw,pitch (degrees)")
     ap.add_argument("--skip-transparent", action="store_true",
@@ -305,18 +307,39 @@ def main(argv: list[str] | None = None) -> int:
             continue
         candidates.append((ref, form))
 
+    center = None
+    if args.center:
+        parts = [p for p in args.center.replace(",", " ").split() if p]
+        if len(parts) not in (2, 3):
+            ap.error("--center must be x,y or x,y,z")
+        center = (float(parts[0]), float(parts[1]),
+                  float(parts[2]) if len(parts) == 3 else None)
+
+    def ref_distance(ref, c):
+        cx, cy, cz = c
+        if cz is None:
+            return math.hypot(ref.x - cx, ref.y - cy)
+        return math.dist((ref.x, ref.y, ref.z), (cx, cy, cz))
+
     if args.radius > 0 and candidates:
-        cx = sum(r.x for r, _f in candidates) / len(candidates)
-        cy = sum(r.y for r, _f in candidates) / len(candidates)
-        cz = sum(r.z for r, _f in candidates) / len(candidates)
+        if center is None:
+            center = (sum(r.x for r, _f in candidates) / len(candidates),
+                      sum(r.y for r, _f in candidates) / len(candidates),
+                      sum(r.z for r, _f in candidates) / len(candidates))
         kept = []
         for ref, form in candidates:
-            if math.dist((ref.x, ref.y, ref.z), (cx, cy, cz)) <= args.radius:
+            if ref_distance(ref, center) <= args.radius:
                 kept.append((ref, form))
             else:
                 skipped["outside radius"] += 1
         candidates = kept
     if args.max_refs and len(candidates) > args.max_refs:
+        if center is None:
+            center = (sum(r.x for r, _f in candidates) / len(candidates),
+                      sum(r.y for r, _f in candidates) / len(candidates),
+                      sum(r.z for r, _f in candidates) / len(candidates))
+        # Keep the nearest references, not the first ones in ESM order.
+        candidates.sort(key=lambda item: ref_distance(item[0], center))
         skipped["limit"] = len(candidates) - args.max_refs
         candidates = candidates[:args.max_refs]
 

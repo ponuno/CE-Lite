@@ -23,6 +23,8 @@ make
 - `sdmc:/3ds/fnv/renderonly.txt` — пропустить стадии 0–3 и сразу рисовать
   `sdmc:/3ds/fnvviewer/cells.f3m` / `cell.f3m` (секунды вместо полного ESM).
   Удалите файл, чтобы вернуться к обычному запуску.
+- `sdmc:/3ds/fnvviewer/area.f3m` — exterior-кусок мира (F3M1), собирается
+  `tools/assets/convert_area.py`; stage 4 предпочитает его остальным сценам.
 - `sdmc:/3ds/fnvviewer/cells.f3m` — несколько ячеек (F3M2). L/R переключают
   ячейки; в памяти держится только текущая. `sdmc:/3ds/fnv/autocycle.txt`
   переключает их каждые 240 кадров для unattended-прогонов.

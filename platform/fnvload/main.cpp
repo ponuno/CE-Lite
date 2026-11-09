@@ -237,26 +237,27 @@ static void stage4(void)
     gspWaitForVBlank();
     SAY("stage 4: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
         old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
-    const char* scenes[3] = {
+    const char* scenes[4] = {
+        "sdmc:/3ds/fnvviewer/area.f3m",
         "sdmc:/3ds/fnvviewer/cells.f3m",
         "sdmc:/3ds/fnvviewer/cell.f3m",
         "sdmc:/3ds/fnvviewer/scene.f3m"
     };
     int first = 0;
-    while (first < 3 && file_size(scenes[first]) == 0)
+    while (first < 4 && file_size(scenes[first]) == 0)
         ++first;
-    bool fallback = first < 0 || first >= 2;
-    if (first >= 3)
-        first = 2;
+    bool fallback = first > 1;
+    if (first >= 4)
+        first = 3;
     SAY("stage 4: scene %s%s\n", scenes[first],
-        fallback ? " (fallback: cells.f3m/cell.f3m missing)" : "");
+        fallback ? " (fallback: area.f3m/cells.f3m/cell.f3m missing)" : "");
     int frames = -1;
-    for (int i = first; i < 3; ++i)
+    for (int i = first; i < 4; ++i)
     {
         frames = render_test_run(scenes[i], "sdmc:/3ds/fnvviewer/",
                                  auto_run() ? 600 : 0);
         if (frames >= 0) break;
-        if (i + 1 < 3)
+        if (i + 1 < 4)
             SAY("stage 4: %s failed, falling back to %s\n", scenes[i],
                 scenes[i + 1]);
     }

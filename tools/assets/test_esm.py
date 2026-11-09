@@ -87,6 +87,59 @@ def build_esm() -> bytes:
     return tes4 + block
 
 
+def build_exterior_esm() -> bytes:
+    world_id = 0x000DA726
+    cell_id = 0x000DAEBB
+    stat_id = 0x000F2F64
+    tes4 = rec(b"TES4", 0, sub(b"HEDR", b"\x00" * 12))
+    world = rec(b"WRLD", world_id, sub(b"EDID", b"WastelandNV\0"))
+    cell = rec(b"CELL", cell_id,
+               sub(b"EDID", b"Goodsprings\0") +
+               sub(b"DATA", b"\x02") +
+               sub(b"XCLC", struct.pack("<iiI", -18, 0, 0)))
+    stat = rec(b"STAT", stat_id,
+               sub(b"EDID", b"TestRock\0") +
+               sub(b"MODL", b"landscape\\rocks\\rock.nif\0"))
+    ref = rec(b"REFR", 0x01000001,
+              sub(b"NAME", struct.pack("<I", stat_id)) +
+              sub(b"DATA", struct.pack("<6f", -71680.0, 2048.0, 9000.0,
+                                       0.0, 0.0, 0.0)))
+    world_children = grp(
+        world_id, esm.GROUP_WORLD_CHILDREN,
+        stat + cell + grp(cell_id, esm.GROUP_CELL_TEMPORARY, ref))
+    return tes4 + world + world_children
+
+
+class ExteriorTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.td.name, "exterior.esm")
+        with open(self.path, "wb") as f:
+            f.write(build_exterior_esm())
+        self.esm = esm.EsmFile(self.path)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_world_and_grid(self):
+        self.assertEqual(self.esm.world_by_edid("WastelandNV"), 0x000DA726)
+        self.assertEqual(self.esm.find_world("0x000DA726"), 0x000DA726)
+        self.assertEqual(self.esm.worlds[0x000DA726], "WastelandNV")
+        cell = self.esm.cell_by_edid("Goodsprings")
+        self.assertIsNotNone(cell)
+        self.assertFalse(cell.is_interior)
+        self.assertEqual((cell.grid_x, cell.grid_y), (-18, 0))
+        self.assertEqual(cell.world_id, 0x000DA726)
+        self.assertEqual(len(self.esm.refs(cell)), 1)
+
+    def test_cells_near_and_radius(self):
+        cx, cy = -71680.0, 2048.0
+        near = self.esm.cells_near(cx, cy, 2048.0, 0x000DA726)
+        self.assertEqual([c.form_id for c in near], [0x000DAEBB])
+        self.assertEqual(self.esm.cells_near(0.0, 0.0, 100.0, 0x000DA726), [])
+        self.assertEqual(self.esm.exterior_cells(0x000DA726), near)
+
+
 class EsmTests(unittest.TestCase):
     def setUp(self):
         self.data = build_esm()

@@ -135,6 +135,31 @@ per cell:
 ~1,05 МиБ, `QJMachineShop` ~1,35 МиБ; текстуры на диске ~2,8 МиБ. При
 переключении старая ячейка освобождается до загрузки новой.
 
+## Exterior (`convert_area.py`)
+
+`esm.py` читает `WRLD` и exterior-`CELL` (`XCLC` grid), `convert_area.py`
+собирает кусок мира в один `area.f3m`:
+
+```bash
+python tools/assets/convert_area.py \
+    --game "D:/.../Fallout New Vegas enplczru" \
+    --cell Goodsprings --radius 1500 --max-refs 60 \
+    --out D:/fnv-area --max-texture 128 --max-normal 32
+```
+
+- центр задаётся exterior-ячейкой (`--cell`) или точкой `--center x,y`
+  (+ `--world` при необходимости);
+- выбираются ячейки, чьи 4096-юнитовые квадраты пересекают радиус;
+- для каждой ячейки `convert_cell.py` получает фиксированные `--center/--radius`
+  и оставляет ближайшие REFR (`--max-refs` сортирует по расстоянию);
+- per-cell F3M1 сливаются в `area.f3m`, текстуры — в общий `textures/`;
+- камера по умолчанию смотрит на площадь сверху/со стороны, не eye-level.
+
+Stage 4 ищет `area.f3m` раньше `cells.f3m`. Terrain, LOD и water пока не
+конвертируются: объекты будут висеть без земли — это следующий этап.
+Ориентир по бюджету: Goodsprings `--radius 1500 --max-refs 60` даёт
+~47 тыс. вершин / 88 тыс. треугольников и `area.f3m` ~2,6 МиБ.
+
 ## NIF
 
 `nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы

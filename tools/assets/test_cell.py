@@ -16,6 +16,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(
     __file__.replace("\\", "/"))))
 
+import convert_area
 import convert_cell
 import f3m
 import nif
@@ -182,6 +183,18 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(stats["triangles"], 2)
         self.assertEqual(stats["normal_maps"], 0)
         self.assertEqual(stats["unlit"], 0)
+
+
+class AreaTests(unittest.TestCase):
+    def test_area_camera_looks_down_from_above(self):
+        eye, yaw, pitch = convert_area.area_camera(
+            [-100.0, -100.0, 0.0], [100.0, 100.0, 50.0], 1500.0)
+        self.assertGreater(eye[2], 50.0)
+        self.assertEqual(yaw, 90.0)
+        self.assertLess(pitch, 0.0)
+
+    def test_parse_point(self):
+        self.assertEqual(convert_area.parse_point("-1.5, 2"), (-1.5, 2.0))
 
 
 class CameraTests(unittest.TestCase):
