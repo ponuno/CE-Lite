@@ -7,9 +7,11 @@ are implemented:
     BSFadeNode / NiNode          hierarchy and transforms
     NiTriShape / NiTriStrips     geometry nodes
     NiTriShapeData / NiTriStripsData
-    BSShaderPPLightingProperty   diffuse texture reference
+    BSShaderPPLightingProperty   diffuse + normal texture references
     BSShaderTextureSet
     NiMaterialProperty           alpha / colours
+    NiAlphaProperty              blend / test / threshold
+    BSShaderNoLightingProperty   unlit flag + glow map
 
 Everything else (collision, animation, skinning, particles) is skipped by
 block size, which the header provides.  The format is the Bethesda NIF
@@ -136,10 +138,12 @@ class Mesh:
         self.uvs: list[tuple[float, float]] = []
         self.indices: list[int] = []
         self.texture: str | None = None
+        self.normal_texture: str | None = None
         self.material_alpha = 1.0
         self.material_color = (1.0, 1.0, 1.0)
         self.alpha_blend = False
         self.alpha_test = False
+        self.alpha_threshold = 128
         self.two_sided = False
         self.unlit = False
         self.transform = identity()
@@ -149,6 +153,7 @@ class Scene:
     def __init__(self):
         self.meshes: list[Mesh] = []
         self.textures: list[str] = []
+        self.normal_textures: list[str] = []
         self.unsupported_properties: dict[str, int] = {}
 
 
@@ -370,7 +375,12 @@ class NifFile:
     # ---- materials ----
 
     def _shader_property(self, block: Block):
-        """Return (texture, unlit) for a known shader property block."""
+        """Return (diffuse, normal, unlit) for a known shader property block.
+
+        ``BSShaderTextureSet`` slots are fixed for Bethesda shaders: 0 is the
+        diffuse map, 1 the normal map.  Slot 1 is only present on PP-lighting
+        materials; unlit materials carry a single glow-map name instead.
+        """
         r = block.reader(self.data)
         if block.type == "BSShaderPPLightingProperty":
             self._net(r)         # name / extra / controller
@@ -385,9 +395,11 @@ class NifFile:
                 tr = self.blocks[tex_set].reader(self.data)
                 count = tr.u32()
                 textures = [tr.sized_string() for _ in range(count)]
-                if textures and textures[0]:
-                    return textures[0], False
-            return None, False
+                diffuse = textures[0] if textures and textures[0] else None
+                normal = (textures[1] if len(textures) > 1 and textures[1]
+                          else None)
+                return diffuse, normal, False
+            return None, None, False
         if block.type == "BSShaderNoLightingProperty":
             # BSShaderLightingProperty = BSShaderProperty (16 bytes for
             # BSVER <= 34) + clamp mode; the no-lighting variant then stores
@@ -400,28 +412,34 @@ class NifFile:
             r.f32()              # environment map scale
             r.u32()              # texture clamp mode
             name = r.sized_string()
-            return (name or None), True
-        return None, False
+            return (name or None), None, True
+        return None, None, False
 
-    def _texture_for_shape(self, props):
+    def _textures_for_shape(self, props):
+        """Return (diffuse, normal) texture paths for a geometry node."""
+        diffuse = None
+        normal = None
         for prop in props:
             if not (0 <= prop < len(self.blocks)):
                 continue
             block = self.blocks[prop]
             if block.type in ("BSShaderPPLightingProperty",
                               "BSShaderNoLightingProperty"):
-                tex, _unlit = self._shader_property(block)
-                if tex:
-                    return tex
+                tex, nrm, _unlit = self._shader_property(block)
+                if tex and not diffuse:
+                    diffuse = tex
+                if nrm and not normal:
+                    normal = nrm
             elif block.type in UNSUPPORTED_SHADER_PROPERTIES:
                 self.unsupported_properties[block.type] = \
                     self.unsupported_properties.get(block.type, 0) + 1
-        return None
+        return diffuse, normal
 
     def _material(self, props):
         alpha, color = 1.0, (1.0, 1.0, 1.0)
         alpha_blend = False
         alpha_test = False
+        alpha_threshold = 128
         two_sided = False
         unlit = False
         for prop in props:
@@ -440,8 +458,8 @@ class NifFile:
             elif block.type == "NiAlphaProperty":
                 r = block.reader(self.data)
                 self._net(r)
-                flags = r.u16()
-                r.u8()               # threshold
+                flags = r.u16()      # blend 0x1, test 0x0200, func bits 10-12
+                alpha_threshold = r.u8()
                 alpha_blend = bool(flags & 0x0001)
                 alpha_test = bool(flags & 0x0200)
             elif block.type == "NiStencilProperty":
@@ -451,9 +469,10 @@ class NifFile:
                 two_sided = ((flags >> 10) & 0x3) == 0x3
             elif block.type in ("BSShaderPPLightingProperty",
                                 "BSShaderNoLightingProperty"):
-                _tex, prop_unlit = self._shader_property(block)
+                _tex, _nrm, prop_unlit = self._shader_property(block)
                 unlit = unlit or prop_unlit
-        return alpha, color, alpha_blend, alpha_test, two_sided, unlit
+        return (alpha, color, alpha_blend, alpha_test, alpha_threshold,
+                two_sided, unlit)
 
 
     # ---- scene walk ----
@@ -495,9 +514,11 @@ class NifFile:
                 mesh = Mesh()
                 mesh.name = name or block.type
                 mesh.transform = mat_mul(parent, local)
-                mesh.texture = self._texture_for_shape(props)
+                mesh.texture, mesh.normal_texture = \
+                    self._textures_for_shape(props)
                 (mesh.material_alpha, mesh.material_color, mesh.alpha_blend,
-                 mesh.alpha_test, mesh.two_sided, mesh.unlit) = self._material(props)
+                 mesh.alpha_test, mesh.alpha_threshold,
+                 mesh.two_sided, mesh.unlit) = self._material(props)
                 for i, v in enumerate(vertices):
                     mesh.vertices.append(transform_point(mesh.transform, v))
                     n = normals[i] if i < len(normals) else (0.0, 0.0, 1.0)
@@ -507,6 +528,9 @@ class NifFile:
                 scene.meshes.append(mesh)
                 if mesh.texture and mesh.texture not in scene.textures:
                     scene.textures.append(mesh.texture)
+                if (mesh.normal_texture
+                        and mesh.normal_texture not in scene.normal_textures):
+                    scene.normal_textures.append(mesh.normal_texture)
                 return
 
             # Unknown node type: do not guess its children.
@@ -531,7 +555,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"meshes: {len(scene.meshes)}")
     for m in scene.meshes:
         print(f"  {m.name!r}: {len(m.vertices)} vertices, {len(m.indices)//3} triangles, "
-              f"uv={len(m.uvs)}, texture={m.texture!r}")
+              f"uv={len(m.uvs)}, texture={m.texture!r}, normal={m.normal_texture!r}, "
+              f"blend={m.alpha_blend}, test={m.alpha_test}@{m.alpha_threshold}, "
+              f"unlit={m.unlit}")
     return 0
 
 

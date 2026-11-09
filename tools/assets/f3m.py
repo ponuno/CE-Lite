@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Reader/writer for the F3M1 mesh format used by the 3DS viewers.
+"""Reader/writer for the F3M1/F3M2 mesh formats used by the 3DS viewers.
 
 F3M1 is deliberately small: one static triangle mesh per batch, with
-per-vertex position/UV/normal and 16-bit indices.  The same file is consumed by
-``platform/3dsviewer`` and by stage 4 of ``platform/fnvload``.
+per-vertex position/UV/normal/tangent and 16-bit indices.  The same file is
+consumed by ``platform/3dsviewer`` and by stage 4 of ``platform/fnvload``.
 
-Layout (little-endian)::
+Layout (little-endian, version 2)::
 
     char magic[4] = "F3M1"
-    u32 version = 1
+    u32 version = 2
     u32 mesh_count
     f32 bounds_min[3]
     f32 bounds_max[3]
@@ -16,15 +16,23 @@ Layout (little-endian)::
         u32 vertex_count
         u32 index_count
         f32 color[4]                 # RGB tint + alpha (alpha < 1 = transparent)
+        u32 flags                    # bit0 unlit, bit1 alpha-test, bit2 two-sided,
+                                     # bits 8..15 alpha-test threshold
         u32 texture_length
+        u32 normal_length
         char texture[texture_length] # UTF-8, "/" separators; empty = untextured
-        f32 vertex[vertex_count][8]  # x y z | u v | nx ny nz
+        char normal[normal_length]   # normal map .t3x; empty = none
+        f32 vertex[vertex_count][11] # x y z | u v | nx ny nz | tx ty tz
         u16 index[index_count]
+
+Version 1 files stored only 8 floats per vertex (no tangent), no flags and no
+normal-map name; the reader accepts them for older assets.
 
 The writer accepts any object with ``vertices`` (list of 3-tuples),
 ``indices`` (list of ints), ``uvs``, ``normals``, ``material_color``,
-``material_alpha`` and ``texture`` attributes, i.e. ``nif.Mesh`` or the
-grouped meshes built by ``convert_cell``.
+``material_alpha``, ``texture``, ``normal_texture``, ``alpha_test``,
+``alpha_threshold``, ``two_sided`` and ``unlit`` attributes, i.e.
+``nif.Mesh`` or the grouped meshes built by ``convert_cell``.
 """
 
 from __future__ import annotations
@@ -32,15 +40,25 @@ from __future__ import annotations
 import struct
 
 MAGIC = b"F3M1"
-VERSION = 1
+VERSION = 2
 MAGIC2 = b"F3M2"
-VERSION2 = 1
-VERTEX_FORMAT = "<8f"
+VERSION2 = 2
+LEGACY_VERSION = 1
+
+VERTEX_FORMAT = "<11f"
 VERTEX_SIZE = struct.calcsize(VERTEX_FORMAT)
+LEGACY_VERTEX_FORMAT = "<8f"
+LEGACY_VERTEX_SIZE = struct.calcsize(LEGACY_VERTEX_FORMAT)
 
 SCENE_HEADER = struct.Struct("<4sII6f")
-MESH_HEADER = struct.Struct("<II4fI")
+MESH_HEADER = struct.Struct("<II4fIII")       # vcount, icount, color, flags, lens
+LEGACY_MESH_HEADER = struct.Struct("<II4fI")  # vcount, icount, color, tex_len
 CELL_HEADER = struct.Struct("<I6f5fI")   # name_len, bounds_min/max, eye, yaw, pitch, mesh_count
+
+FLAG_UNLIT = 0x01
+FLAG_ALPHA_TEST = 0x02
+FLAG_TWO_SIDED = 0x04
+ALPHA_SHIFT = 8
 
 
 class F3MError(Exception):
@@ -48,10 +66,10 @@ class F3MError(Exception):
 
 
 class F3MMesh:
-    """A mesh read back from an F3M1 file."""
+    """A mesh read back from an F3M1/F3M2 file."""
 
-    __slots__ = ("name", "vertices", "indices", "uvs", "normals", "color",
-                 "texture")
+    __slots__ = ("name", "vertices", "indices", "uvs", "normals", "tangents",
+                 "color", "texture", "normal_texture", "flags")
 
     def __init__(self):
         self.name = ""
@@ -59,8 +77,11 @@ class F3MMesh:
         self.indices: list[int] = []
         self.uvs: list[tuple[float, float]] = []
         self.normals: list[tuple[float, float, float]] = []
+        self.tangents: list[tuple[float, float, float]] = []
         self.color = (1.0, 1.0, 1.0, 1.0)
         self.texture: str | None = None
+        self.normal_texture: str | None = None
+        self.flags = 0
 
     @property
     def material_color(self):
@@ -69,6 +90,34 @@ class F3MMesh:
     @property
     def material_alpha(self):
         return self.color[3]
+
+    @property
+    def unlit(self):
+        return bool(self.flags & FLAG_UNLIT)
+
+    @property
+    def alpha_test(self):
+        return bool(self.flags & FLAG_ALPHA_TEST)
+
+    @property
+    def two_sided(self):
+        return bool(self.flags & FLAG_TWO_SIDED)
+
+    @property
+    def alpha_threshold(self):
+        return (self.flags >> ALPHA_SHIFT) & 0xFF
+
+
+def _flags(mesh) -> int:
+    flags = 0
+    if getattr(mesh, "unlit", False):
+        flags |= FLAG_UNLIT
+    if getattr(mesh, "alpha_test", False):
+        flags |= FLAG_ALPHA_TEST | (
+            (int(getattr(mesh, "alpha_threshold", 128)) & 0xFF) << ALPHA_SHIFT)
+    if getattr(mesh, "two_sided", False):
+        flags |= FLAG_TWO_SIDED
+    return flags
 
 
 def compute_bounds(meshes) -> tuple[list[float], list[float]]:
@@ -85,6 +134,83 @@ def compute_bounds(meshes) -> tuple[list[float], list[float]]:
         raise F3MError("scene has no vertices")
     return lo, hi
 
+
+# ---- tangents ---------------------------------------------------------------
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _normalize(v):
+    length = _dot(v, v) ** 0.5
+    return ((v[0] / length, v[1] / length, v[2] / length)
+            if length > 1e-20 else (0.0, 0.0, 0.0))
+
+
+def compute_tangents(vertices, normals, uvs, indices,
+                     flip_v: bool = False) -> list[tuple[float, float, float]]:
+    """Per-vertex tangent that matches the UVs stored in the file.
+
+    The PICA200 lighting unit derives the bitangent as ``N x T``; computing
+    the tangent from the same (possibly V-flipped) UVs keeps that frame
+    consistent with the normal-map sampling convention.
+    """
+    count = len(vertices)
+    accum = [[0.0, 0.0, 0.0] for _ in range(count)]
+
+    def uv(i):
+        u, v = uvs[i] if i < len(uvs) else (0.0, 0.0)
+        return (u, 1.0 - v) if flip_v else (u, v)
+
+    for t in range(0, len(indices) - 2, 3):
+        i0, i1, i2 = indices[t], indices[t + 1], indices[t + 2]
+        if max(i0, i1, i2) >= count:
+            continue
+        p0, p1, p2 = vertices[i0], vertices[i1], vertices[i2]
+        u0, v0 = uv(i0)
+        u1, v1 = uv(i1)
+        u2, v2 = uv(i2)
+        du1, dv1 = u1 - u0, v1 - v0
+        du2, dv2 = u2 - u0, v2 - v0
+        det = du1 * dv2 - du2 * dv1
+        if abs(det) < 1e-12:
+            continue
+        r = 1.0 / det
+        e1 = _sub(p1, p0)
+        e2 = _sub(p2, p0)
+        tx = (e1[0] * dv2 - e2[0] * dv1) * r
+        ty = (e1[1] * dv2 - e2[1] * dv1) * r
+        tz = (e1[2] * dv2 - e2[2] * dv1) * r
+        for i in (i0, i1, i2):
+            accum[i][0] += tx
+            accum[i][1] += ty
+            accum[i][2] += tz
+
+    result = []
+    for i in range(count):
+        n = _normalize(normals[i] if i < len(normals) else (0.0, 0.0, 1.0))
+        t = accum[i]
+        d = _dot(t, n)
+        t = (t[0] - n[0] * d, t[1] - n[1] * d, t[2] - n[2] * d)
+        if _dot(t, t) < 1e-12:
+            # Degenerate UVs: any direction perpendicular to the normal works.
+            t = ((0.0, 0.0, 1.0) if abs(n[2]) < 0.9 else (0.0, 1.0, 0.0))
+            t = _cross(n, t)
+        result.append(_normalize(t))
+    return result
+
+
+# ---- writing ----------------------------------------------------------------
 
 def write_f3m(path: str, meshes, flip_v: bool = True,
               transparent_last: bool = False) -> tuple[list[float], list[float]]:
@@ -115,19 +241,27 @@ def write_f3m(path: str, meshes, flip_v: bool = True,
 
 
 def _write_mesh(f, mesh, flip_v: bool) -> None:
-    name = (mesh.texture or "").encode("utf-8")
+    texture = (mesh.texture or "").encode("utf-8")
+    normal = (getattr(mesh, "normal_texture", None) or "").encode("utf-8")
     r, g, b = getattr(mesh, "material_color", (1.0, 1.0, 1.0))
     alpha = _alpha(mesh)
     f.write(MESH_HEADER.pack(len(mesh.vertices), len(mesh.indices),
-                             r, g, b, alpha, len(name)))
-    f.write(name)
+                             r, g, b, alpha, _flags(mesh),
+                             len(texture), len(normal)))
+    f.write(texture)
+    f.write(normal)
+    tangents = compute_tangents(mesh.vertices, getattr(mesh, "normals", ()),
+                                getattr(mesh, "uvs", ()), mesh.indices,
+                                flip_v=flip_v)
     for i, p in enumerate(mesh.vertices):
         u, v = mesh.uvs[i] if i < len(mesh.uvs) else (0.0, 0.0)
         if flip_v:
             v = 1.0 - v
         nx, ny, nz = (mesh.normals[i] if i < len(mesh.normals)
                       else (0.0, 0.0, 1.0))
-        f.write(struct.pack(VERTEX_FORMAT, p[0], p[1], p[2], u, v, nx, ny, nz))
+        tx, ty, tz = tangents[i]
+        f.write(struct.pack(VERTEX_FORMAT, p[0], p[1], p[2], u, v,
+                            nx, ny, nz, tx, ty, tz))
     f.write(struct.pack(f"<{len(mesh.indices)}H", *mesh.indices))
 
 
@@ -189,26 +323,52 @@ def _alpha(mesh) -> float:
     return alpha
 
 
-def _read_mesh(data: bytes, p: int, index: int) -> tuple[F3MMesh, int]:
-    if p + MESH_HEADER.size > len(data):
-        raise F3MError(f"mesh {index}: truncated header")
-    vcount, icount, r, g, b, a, tlen = MESH_HEADER.unpack_from(data, p)
-    p += MESH_HEADER.size
-    texture = data[p:p + tlen].decode("utf-8", "replace")
-    p += tlen
-    expected = vcount * VERTEX_SIZE + icount * 2
-    if p + expected > len(data):
-        raise F3MError(f"mesh {index}: truncated vertex/index data")
+# ---- reading ----------------------------------------------------------------
+
+def _read_mesh(data: bytes, p: int, index: int,
+               version: int = VERSION) -> tuple[F3MMesh, int]:
     mesh = F3MMesh()
     mesh.name = f"mesh{index}"
+    if version <= LEGACY_VERSION:
+        if p + LEGACY_MESH_HEADER.size > len(data):
+            raise F3MError(f"mesh {index}: truncated header")
+        vcount, icount, r, g, b, a, tlen = \
+            LEGACY_MESH_HEADER.unpack_from(data, p)
+        p += LEGACY_MESH_HEADER.size
+        texture = data[p:p + tlen].decode("utf-8", "replace")
+        p += tlen
+        nlen = 0
+        normal = ""
+        vertex_size = LEGACY_VERTEX_SIZE
+        vertex_fmt = LEGACY_VERTEX_FORMAT
+    else:
+        if p + MESH_HEADER.size > len(data):
+            raise F3MError(f"mesh {index}: truncated header")
+        (vcount, icount, r, g, b, a, flags, tlen,
+         nlen) = MESH_HEADER.unpack_from(data, p)
+        p += MESH_HEADER.size
+        texture = data[p:p + tlen].decode("utf-8", "replace")
+        p += tlen
+        normal = data[p:p + nlen].decode("utf-8", "replace")
+        p += nlen
+        vertex_size = VERTEX_SIZE
+        vertex_fmt = VERTEX_FORMAT
+        mesh.flags = flags
+
+    expected = vcount * vertex_size + icount * 2
+    if p + expected > len(data):
+        raise F3MError(f"mesh {index}: truncated vertex/index data")
     mesh.color = (r, g, b, a)
     mesh.texture = texture or None
+    mesh.normal_texture = normal or None
     for _ in range(vcount):
-        x, y, z, u, v, nx, ny, nz = struct.unpack_from(VERTEX_FORMAT, data, p)
-        p += VERTEX_SIZE
-        mesh.vertices.append((x, y, z))
-        mesh.uvs.append((u, v))
-        mesh.normals.append((nx, ny, nz))
+        values = struct.unpack_from(vertex_fmt, data, p)
+        p += vertex_size
+        mesh.vertices.append(values[0:3])
+        mesh.uvs.append((values[3], values[4]))
+        mesh.normals.append((values[5], values[6], values[7]))
+        if version > LEGACY_VERSION:
+            mesh.tangents.append((values[8], values[9], values[10]))
     if icount:
         mesh.indices = list(struct.unpack_from(f"<{icount}H", data, p))
         p += icount * 2
@@ -224,15 +384,16 @@ def read_f3m(path: str) -> dict:
     magic, version, count, *rest = SCENE_HEADER.unpack_from(data, 0)
     if magic != MAGIC:
         raise F3MError("not an F3M1 file")
-    if version != VERSION:
+    if version not in (LEGACY_VERSION, VERSION):
         raise F3MError(f"unsupported F3M1 version {version}")
     lo, hi = rest[:3], rest[3:]
     p = SCENE_HEADER.size
     meshes = []
     for i in range(count):
-        mesh, p = _read_mesh(data, p, i)
+        mesh, p = _read_mesh(data, p, i, version)
         meshes.append(mesh)
-    return {"bounds_min": lo, "bounds_max": hi, "meshes": meshes}
+    return {"bounds_min": lo, "bounds_max": hi, "meshes": meshes,
+            "version": version}
 
 
 def read_f3m2(path: str) -> dict:
@@ -244,7 +405,7 @@ def read_f3m2(path: str) -> dict:
     magic, version, count = struct.unpack_from("<4sII", data, 0)
     if magic != MAGIC2:
         raise F3MError("not an F3M2 file")
-    if version != VERSION2:
+    if version not in (LEGACY_VERSION, VERSION):
         raise F3MError(f"unsupported F3M2 version {version}")
     p = 12
     cells = []
@@ -258,7 +419,7 @@ def read_f3m2(path: str) -> dict:
         p += nlen
         meshes = []
         for mi in range(mcount):
-            mesh, p = _read_mesh(data, p, mi)
+            mesh, p = _read_mesh(data, p, mi, version)
             meshes.append(mesh)
         cells.append({
             "name": name,
@@ -267,4 +428,4 @@ def read_f3m2(path: str) -> dict:
             "camera": {"eye": [eye0, eye1, eye2], "yaw": yaw, "pitch": pitch},
             "meshes": meshes,
         })
-    return {"cells": cells}
+    return {"cells": cells, "version": version}

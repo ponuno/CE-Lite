@@ -24,7 +24,14 @@ typedef struct
     float position[3];
     float uv[2];
     float normal[3];
+    float tangent[3];
 } Vertex;
+
+/* F3M material flags (see tools/assets/f3m.py). */
+#define F3M_FLAG_UNLIT       0x01
+#define F3M_FLAG_ALPHA_TEST  0x02
+#define F3M_FLAG_TWO_SIDED   0x04
+#define F3M_ALPHA_SHIFT      8
 
 typedef struct
 {
@@ -34,9 +41,16 @@ typedef struct
     u16* indices;
     C3D_Tex tex;
     bool has_texture;
+    C3D_Tex normal_tex;
+    bool has_normal;
     bool transparent;
+    bool unlit;
+    bool alpha_test;
+    bool two_sided;
+    u8 alpha_threshold;
     float alpha;
     Tex3DS_Texture tex3ds;
+    Tex3DS_Texture normal_tex3ds;
 } Mesh;
 
 typedef struct
@@ -62,6 +76,7 @@ static int s_cell_count;
 static int s_cell;
 static char s_scene_path[512];
 static char s_asset_root[512];
+static u32 s_version = 2;   /* F3M file version: 1 has 8-float vertices */
 
 static DVLB_s* s_dvlb;
 static shaderProgram_s s_program;
@@ -111,20 +126,67 @@ static bool read_camera(const char* asset_root, float eye[3], float* yaw,
     return true;
 }
 
+static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
+                                   C3D_Tex* tex, bool* has)
+{
+    *has = false;
+    char full[512];
+    snprintf(full, sizeof full, "%s%s", asset_root, rel);
+    FILE* tf = fopen(full, "rb");
+    if (!tf)
+    {
+        plat_log("render: texture missing: %s\n", full);
+        return NULL;
+    }
+    Tex3DS_Texture t3x = Tex3DS_TextureImportStdio(tf, tex, NULL, false);
+    fclose(tf);
+    if (!t3x)
+    {
+        plat_log("render: texture import failed: %s\n", full);
+        return NULL;
+    }
+    *has = true;
+    C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+    return t3x;
+}
+
+static void fallback_tangent(float tangent[3], const float n[3])
+{
+    /* Any vector perpendicular to the interpolated normal is enough for the
+     * shader's Gram-Schmidt step; v1 files have no tangents at all. */
+    if (fabsf(n[0]) < 0.9f) { tangent[0] = 1.0f; tangent[1] = 0.0f; }
+    else                    { tangent[0] = 0.0f; tangent[1] = 1.0f; }
+    tangent[2] = 0.0f;
+}
+
 static bool load_mesh(FILE* f, Mesh* m, const char* asset_root,
                       const char* label, int index)
 {
-    u32 tex_len;
+    u32 tex_len, normal_len = 0, flags = 0;
     float color[4];
     if (!read_exact(f, &m->vertex_count, 4) ||
         !read_exact(f, &m->index_count, 4) ||
-        !read_exact(f, color, sizeof color) ||
-        !read_exact(f, &tex_len, 4))
+        !read_exact(f, color, sizeof color))
         return false;
+    if (s_version >= 2)
+    {
+        if (!read_exact(f, &flags, 4) ||
+            !read_exact(f, &tex_len, 4) ||
+            !read_exact(f, &normal_len, 4))
+            return false;
+    }
+    else if (!read_exact(f, &tex_len, 4))
+        return false;
+
     m->alpha = color[3];
     m->transparent = m->alpha < 0.999f;
+    m->unlit = (flags & F3M_FLAG_UNLIT) != 0;
+    m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
+    m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
+    m->alpha_threshold = (u8)((flags >> F3M_ALPHA_SHIFT) & 0xFF);
 
     char* texpath = NULL;
+    char* nrmpath = NULL;
     if (tex_len)
     {
         texpath = (char*)malloc(tex_len + 1);
@@ -135,48 +197,85 @@ static bool load_mesh(FILE* f, Mesh* m, const char* asset_root,
         }
         texpath[tex_len] = 0;
     }
+    if (normal_len)
+    {
+        nrmpath = (char*)malloc(normal_len + 1);
+        if (!nrmpath || !read_exact(f, nrmpath, normal_len))
+        {
+            free(texpath);
+            free(nrmpath);
+            return false;
+        }
+        nrmpath[normal_len] = 0;
+    }
 
     m->vertices = (Vertex*)linearAlloc(m->vertex_count * sizeof(Vertex));
     m->indices = (u16*)linearAlloc(m->index_count * sizeof(u16));
     if (!m->vertices || !m->indices || m->vertex_count == 0 || m->index_count == 0)
     {
         free(texpath);
+        free(nrmpath);
         return false;
     }
-    if (!read_exact(f, m->vertices, m->vertex_count * sizeof(Vertex)) ||
-        !read_exact(f, m->indices, m->index_count * sizeof(u16)))
+    if (s_version >= 2)
+    {
+        if (!read_exact(f, m->vertices, m->vertex_count * sizeof(Vertex)))
+        {
+            free(texpath);
+            free(nrmpath);
+            return false;
+        }
+        for (u32 i = 0; i < m->vertex_count; ++i)
+        {
+            float* t = m->vertices[i].tangent;
+            if (t[0] == 0.0f && t[1] == 0.0f && t[2] == 0.0f)
+                fallback_tangent(t, m->vertices[i].normal);
+        }
+    }
+    else
+    {
+        /* v1: position[3], uv[2], normal[3] only. */
+        for (u32 i = 0; i < m->vertex_count; ++i)
+        {
+            float v[8];
+            if (!read_exact(f, v, sizeof v))
+            {
+                free(texpath);
+                free(nrmpath);
+                return false;
+            }
+            Vertex* out = &m->vertices[i];
+            out->position[0] = v[0]; out->position[1] = v[1]; out->position[2] = v[2];
+            out->uv[0] = v[3]; out->uv[1] = v[4];
+            out->normal[0] = v[5]; out->normal[1] = v[6]; out->normal[2] = v[7];
+            fallback_tangent(out->tangent, out->normal);
+        }
+    }
+    if (!read_exact(f, m->indices, m->index_count * sizeof(u16)))
     {
         free(texpath);
+        free(nrmpath);
         return false;
     }
     GSPGPU_FlushDataCache(m->vertices, m->vertex_count * sizeof(Vertex));
     GSPGPU_FlushDataCache(m->indices, m->index_count * sizeof(u16));
 
     if (texpath)
-    {
-        char full[512];
-        snprintf(full, sizeof full, "%s%s", asset_root, texpath);
-        FILE* tf = fopen(full, "rb");
-        if (tf)
-        {
-            m->tex3ds = Tex3DS_TextureImportStdio(tf, &m->tex, NULL, false);
-            fclose(tf);
-        }
-        if (m->tex3ds)
-        {
-            m->has_texture = true;
-            C3D_TexSetFilter(&m->tex, GPU_LINEAR, GPU_LINEAR);
-        }
-        else
-        {
-            plat_log("render: texture missing: %s\n", full);
-        }
-        free(texpath);
-    }
-    plat_log("render: %s mesh %d: %u verts, %u tris%s%s, alpha %.2f\n",
+        m->tex3ds = load_texture(asset_root, texpath, &m->tex,
+                                 &m->has_texture);
+    if (nrmpath)
+        m->normal_tex3ds = load_texture(asset_root, nrmpath, &m->normal_tex,
+                                        &m->has_normal);
+    free(texpath);
+    free(nrmpath);
+
+    plat_log("render: %s mesh %d: %u verts, %u tris%s%s%s%s%s, alpha %.2f\n",
              label, index, (unsigned)m->vertex_count,
              (unsigned)(m->index_count / 3),
              m->has_texture ? ", textured" : ", untextured",
+             m->has_normal ? ", normal-mapped" : "",
+             m->unlit ? ", unlit" : "",
+             m->alpha_test ? ", alpha-test" : "",
              m->transparent ? ", transparent" : "", m->alpha);
     return true;
 }
@@ -188,6 +287,8 @@ static void free_meshes(Cell* c)
         Mesh* m = &c->meshes[i];
         if (m->tex3ds) Tex3DS_TextureFree(m->tex3ds);
         if (m->has_texture) C3D_TexDelete(&m->tex);
+        if (m->normal_tex3ds) Tex3DS_TextureFree(m->normal_tex3ds);
+        if (m->has_normal) C3D_TexDelete(&m->normal_tex);
         if (m->vertices) linearFree(m->vertices);
         if (m->indices) linearFree(m->indices);
     }
@@ -197,15 +298,25 @@ static void free_meshes(Cell* c)
 
 static bool skip_mesh(FILE* f)
 {
-    u32 vertex_count, index_count, tex_len;
+    u32 vertex_count, index_count, tex_len, normal_len = 0, flags;
     float color[4];
     if (!read_exact(f, &vertex_count, 4) ||
         !read_exact(f, &index_count, 4) ||
-        !read_exact(f, color, sizeof color) ||
-        !read_exact(f, &tex_len, 4))
+        !read_exact(f, color, sizeof color))
         return false;
-    long skip = (long)tex_len + (long)vertex_count * (long)sizeof(Vertex) +
-                (long)index_count * 2L;
+    if (s_version >= 2)
+    {
+        if (!read_exact(f, &flags, 4) ||
+            !read_exact(f, &tex_len, 4) ||
+            !read_exact(f, &normal_len, 4))
+            return false;
+    }
+    else if (!read_exact(f, &tex_len, 4))
+        return false;
+    long vertex_size = (s_version >= 2)
+        ? (long)sizeof(Vertex) : 8L * (long)sizeof(float);
+    long skip = (long)tex_len + (long)normal_len +
+                (long)vertex_count * vertex_size + (long)index_count * 2L;
     return fseek(f, skip, SEEK_CUR) == 0;
 }
 
@@ -217,7 +328,7 @@ static bool load_f3m1(FILE* f, const char* path)
     memset(c, 0, sizeof *c);
     snprintf(c->name, sizeof c->name, "cell");
     if (!read_exact(f, magic, 4) || memcmp(magic, "F3M1", 4) ||
-        !read_exact(f, &version, 4) || version != 1 ||
+        !read_exact(f, &version, 4) || (version != 1 && version != 2) ||
         !read_exact(f, &count, 4) || count > MAX_MESHES ||
         !read_exact(f, c->min, sizeof c->min) ||
         !read_exact(f, c->max, sizeof c->max))
@@ -225,6 +336,7 @@ static bool load_f3m1(FILE* f, const char* path)
         plat_log("render: %s is not a valid F3M1 scene\n", path);
         return false;
     }
+    s_version = version;
     c->offset = ftell(f);
     c->mesh_count = (int)count;
     float eye[3], yaw, pitch;
@@ -244,12 +356,13 @@ static bool load_f3m2(FILE* f, const char* path)
     char magic[4];
     u32 version, count;
     if (!read_exact(f, magic, 4) || memcmp(magic, "F3M2", 4) ||
-        !read_exact(f, &version, 4) || version != 1 ||
+        !read_exact(f, &version, 4) || (version != 1 && version != 2) ||
         !read_exact(f, &count, 4) || count > MAX_CELLS || count == 0)
     {
         plat_log("render: %s is not a valid F3M2 scene\n", path);
         return false;
     }
+    s_version = version;
     for (u32 ci = 0; ci < count; ++ci)
     {
         Cell* c = &s_cells[ci];
@@ -372,6 +485,7 @@ static void setup_gpu(void)
     AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
     AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(attr, 3, GPU_FLOAT, 3);   /* tangent */
 
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
@@ -387,6 +501,9 @@ static void setup_gpu(void)
     C3D_LightEnvInit(&s_light_env);
     C3D_LightEnvBind(&s_light_env);
     C3D_LightEnvMaterial(&s_light_env, &material);
+    /* Normal maps live in texture unit 1 and carry all three components. */
+    C3D_LightEnvBumpSel(&s_light_env, 1);
+    C3D_LightEnvBumpNormalZ(&s_light_env, true);
     LightLut_Phong(&s_lut, 16);
     C3D_LightEnvLut(&s_light_env, GPU_LUT_D0, GPU_LUTINPUT_LN, false, &s_lut);
 
@@ -423,6 +540,17 @@ static void draw_meshes(Cell* c, bool transparent)
         Mesh* m = &c->meshes[i];
         if (m->transparent != transparent) continue;
 
+        /* Unlit materials skip the fixed-function lighting unit entirely;
+         * the vertex-colour output (white) then modulates the texture. */
+        bool lit = !m->unlit;
+        C3D_LightEnvBind(lit ? &s_light_env : NULL);
+        if (lit)
+        {
+            C3D_LightEnvBumpMode(&s_light_env, m->has_normal
+                                 ? GPU_BUMP_AS_BUMP : GPU_BUMP_NOT_USED);
+            if (m->has_normal) C3D_TexBind(1, &m->normal_tex);
+        }
+
         u32 alpha = (u32)(m->alpha * 255.0f);
         if (alpha > 255) alpha = 255;
         C3D_TexEnvColor(env, 0xFFFFFF00u | alpha);
@@ -432,11 +560,14 @@ static void draw_meshes(Cell* c, bool transparent)
         C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
         if (m->has_texture) C3D_TexBind(0, &m->tex);
 
+        C3D_AlphaTest(m->alpha_test, GPU_GREATER, m->alpha_threshold);
+
         C3D_BufInfo* buf = C3D_GetBufInfo();
         BufInfo_Init(buf);
-        BufInfo_Add(buf, m->vertices, sizeof(Vertex), 3, 0x210);
+        BufInfo_Add(buf, m->vertices, sizeof(Vertex), 4, 0x3210);
         C3D_DrawElements(GPU_TRIANGLES, m->index_count, C3D_UNSIGNED_SHORT, m->indices);
     }
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
 }
 
 static void draw_frame(C3D_RenderTarget* target, Cell* c)
@@ -551,17 +682,22 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
         C3D_Fini();
         return -1;
     }
-    int textured = 0, transparent = 0;
+    int textured = 0, transparent = 0, normals = 0, unlit = 0, tested = 0;
     for (int i = 0; i < s_active.mesh_count; ++i)
     {
         if (s_active.meshes[i].has_texture) ++textured;
         if (s_active.meshes[i].transparent) ++transparent;
+        if (s_active.meshes[i].has_normal) ++normals;
+        if (s_active.meshes[i].unlit) ++unlit;
+        if (s_active.meshes[i].alpha_test) ++tested;
     }
     plat_log("render: scene %s: %d cells, %d meshes total; active '%s' has "
-             "%d meshes (%d textured, %d transparent), linear free %u -> %u bytes\n",
+             "%d meshes (%d textured, %d normal-mapped, %d unlit, %d alpha-test, "
+             "%d transparent), linear free %u -> %u bytes\n",
              scene_path, s_cell_count, total_meshes, s_active.name,
-             s_active.mesh_count, textured, transparent,
-             (unsigned)linear_before, (unsigned)linearSpaceFree());
+             s_active.mesh_count, textured, normals, unlit, tested,
+             transparent, (unsigned)linear_before,
+             (unsigned)linearSpaceFree());
 
     int frames = 0;
     bool cycle = auto_cycle();

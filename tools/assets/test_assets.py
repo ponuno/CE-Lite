@@ -59,6 +59,22 @@ class DdsTests(unittest.TestCase):
         for i in range(0, len(img.rgba), 4):
             self.assertEqual(tuple(img.rgba[i:i + 4]), (255, 255, 255, 255))
 
+    def test_bc5_normal_reconstructs_z(self):
+        block = struct.pack("<BB", 128, 128) + b"\x00" * 6
+        img = dds.decode_bytes(make_dds(4, 4, b"ATI2", block * 2))
+        for i in range(0, len(img.rgba), 4):
+            self.assertEqual(tuple(img.rgba[i:i + 2]), (128, 128))
+            self.assertGreaterEqual(img.rgba[i + 2], 254)
+            self.assertEqual(img.rgba[i + 3], 255)
+
+    def test_bc4_is_grayscale(self):
+        block = struct.pack("<BB", 200, 100) + b"\x00" * 6
+        img = dds.decode_bytes(make_dds(4, 4, b"ATI1", block))
+        for i in range(0, len(img.rgba), 4):
+            self.assertEqual(img.rgba[i], 200)
+            self.assertEqual(img.rgba[i + 1], 200)
+            self.assertEqual(img.rgba[i + 2], 200)
+
     def test_cubemap_rejected(self):
         data = bytearray(make_dds(4, 4, b"DXT1", b"\x00" * 8))
         struct.pack_into("<I", data, 4 + 108, 0x200)
@@ -113,11 +129,15 @@ class F3mTests(unittest.TestCase):
             path = os.path.join(td, "x.f3m")
             lo, hi = f3m.write_f3m(path, [self._mesh()])
             data = f3m.read_f3m(path)
+        self.assertEqual(data["version"], 2)
         self.assertEqual(data["bounds_min"], lo)
         self.assertEqual(data["bounds_max"], hi)
         self.assertEqual(len(data["meshes"]), 1)
-        self.assertEqual(data["meshes"][0].texture, "textures/test/x.t3x")
-        self.assertEqual(data["meshes"][0].color[3], 1.0)
+        mesh = data["meshes"][0]
+        self.assertEqual(mesh.texture, "textures/test/x.t3x")
+        self.assertEqual(mesh.color[3], 1.0)
+        self.assertEqual(len(mesh.tangents), 3)
+        self.assertAlmostEqual(mesh.tangents[0][0], 1.0)
 
     def test_alpha_is_stored_in_color_alpha(self):
         with tempfile.TemporaryDirectory() as td:
@@ -125,6 +145,58 @@ class F3mTests(unittest.TestCase):
             f3m.write_f3m(path, [self._mesh(alpha=0.5)])
             data = f3m.read_f3m(path)
         self.assertAlmostEqual(data["meshes"][0].color[3], 0.5)
+
+    def test_material_flags_and_normal_map(self):
+        mesh = self._mesh()
+        mesh.normal_texture = "textures/test/x_n.t3x"
+        mesh.alpha_test = True
+        mesh.alpha_threshold = 160
+        mesh.two_sided = True
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [mesh])
+            data = f3m.read_f3m(path)
+        out = data["meshes"][0]
+        self.assertEqual(out.normal_texture, "textures/test/x_n.t3x")
+        self.assertTrue(out.alpha_test)
+        self.assertEqual(out.alpha_threshold, 160)
+        self.assertTrue(out.two_sided)
+        self.assertFalse(out.unlit)
+
+    def test_tangent_follows_u_direction(self):
+        mesh = self._mesh()
+        mesh.vertices = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                         (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+        mesh.uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        mesh.normals = [(0.0, 0.0, 1.0)] * 4
+        mesh.indices = [0, 1, 2, 0, 2, 3]
+        for flip in (False, True):
+            tangents = f3m.compute_tangents(
+                mesh.vertices, mesh.normals, mesh.uvs, mesh.indices,
+                flip_v=flip)
+            for tangent in tangents:
+                self.assertAlmostEqual(tangent[0], 1.0)
+                self.assertAlmostEqual(tangent[1], 0.0)
+                self.assertAlmostEqual(tangent[2], 0.0)
+
+    def test_reads_legacy_version_1(self):
+        vertices = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+        body = f3m.LEGACY_MESH_HEADER.pack(3, 3, 1.0, 1.0, 1.0, 1.0, 0)
+        for p in vertices:
+            body += struct.pack(f3m.LEGACY_VERTEX_FORMAT,
+                                p[0], p[1], p[2], 0.0, 0.0, 0.0, 0.0, 1.0)
+        body += struct.pack("<3H", 0, 1, 2)
+        header = f3m.SCENE_HEADER.pack(
+            f3m.MAGIC, 1, 1, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "old.f3m")
+            with open(path, "wb") as f:
+                f.write(header + body)
+            data = f3m.read_f3m(path)
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(len(data["meshes"][0].vertices), 3)
+        self.assertEqual(data["meshes"][0].tangents, [])
+        self.assertFalse(data["meshes"][0].alpha_test)
 
 
 if __name__ == "__main__":

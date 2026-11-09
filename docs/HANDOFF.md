@@ -45,8 +45,8 @@ python tools/assets/test_cell.py
 ```
 
 Ограничения MVP: только `FalloutNV.esm`; exterior/water/portals/LOD нет;
-нормали и alpha test не подключены; unlit-геометрия по умолчанию
-пропускается; transparent-батчи не сортируются по треугольникам.
+transparent-батчи не сортируются по треугольникам; зеркальные UV-острова
+ломают handedness TBN (PICA200 выводит bitangent как `N x T`).
 
 ## Быстрые прогоны (2026-11-09)
 
@@ -86,6 +86,39 @@ python tools/assets/test_cell.py
 - Сборка `2026-11-09T14:17:37Z-88136f4ce963`, SHA256 `fnvload.3dsx`
   `50806A942C617563D255EAB54DDDE7713E4E56CD83EED0849B32435EB66D828F`.
   На железе multi-cell ещё не проверен.
+
+## Материалы: alpha test, unlit, normal maps (2026-11-09)
+
+- `NiAlphaProperty` теперь даёт не только blend, но и test + threshold
+  (бит 9, следующий байт). `NiAlphaProperty` может сочетать blend и test.
+- `BSShaderNoLightingProperty` больше не пропускается по умолчанию: runtime
+  отключает fixed-function lighting и модулирует текстуру белым.
+  `--skip-unlit` оставлен для сравнения; `--include-unlit` — no-op.
+- Normal maps: слот 1 `BSShaderTextureSet` читается как normal map. Конвертер
+  пишет их отдельно в RGB8 (`--max-normal`, по умолчанию 64 для ячеек и 256
+  для одной модели) — блочное сжатие портит векторы. Tangent считается из
+  позиций/UV при записи F3M.
+- PICA200 делает bump в lighting unit: `C3D_LightEnvBumpSel(1)`,
+  `GPU_BUMP_AS_BUMP`, normal map в texture unit 1. Vertex shader собран из
+  `examples/3ds/graphics/gpu/normal_mapping` и выводит `texcoord1` +
+  normal-quaternion.
+- Формат F3M1/F3M2 поднят до версии 2: `u32 flags`, `u32 normal_length`,
+  `char normal[]`, 11 float на вершину (`+ tx ty tz`). Runtime читает и
+  версию 1 (без tangent — подставляется перпендикуляр к нормали).
+- `DDS`: добавлены BC4/BC5 (ATI1/ATI2), Z восстанавливается из XY.
+- Бюджет: `--max-texture 256`, `--max-normal 64`; для `NovacMotelRoomQueen1`
+  это ~0,7 МиБ GPU на normal maps. `--max-normal 128` даёт ~2,9 МиБ и может
+  не влезть в линейную кучу 8 МиБ вместе с геометрией и diffuse.
+- Проверено офлайн: `RanchHouseInterior03` (7 батчей, 6 normal maps,
+  3 alpha-test), `NovacMotelRoomQueen1` (49 батчей, 44 normal maps) и
+  `QJMachineShop` (31 батч, 28 normal maps) собираются в F3M2; тесты
+  `test_assets.py`/`test_cell.py` зелёные. Unlit-меши без glow-текстуры
+  (маркеры, helper-плоскости) отбрасываются.
+- Собрано: `2026-11-09T14:43:38Z-35ace404b949`, `fnvload.3dsx` SHA256
+  `A936AE1B09E69690749CAC3057B08505D44FD8AA24B2A53AF0FD7DB52FE3CA01`.
+  `cells.f3m` (v2, 3 379 306 байт) и текстуры разложены в `D:/fnv-cells`,
+  `H:/3ds/fnvviewer` и Azahar SD; `fnvload.3dsx` — в `H:/3ds` и Azahar.
+  Запуск в Azahar/на железе ещё не делался.
 
 
 
@@ -309,9 +342,9 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
    3044 кадра без дампа. Осталось визуально сверить комнату с игрой и решить,
    нужны ли правки камеры/материалов. Быстрый прогон с `FalloutNV.min.esm`
    и `master.txt` на железе ещё не проверен — ожидается ~минута вместо 15.
-2. **Дальше — материалы и exterior:** alpha test/unlit-материалы, normal maps,
-   затем exterior-ячейка и загрузка по радиусу. Instancing не даёт выигрыша,
-   пока ячейка укладывается в 5–50 draw calls.
+2. **Материалы готовы офлайн:** alpha test, unlit и normal maps (см. раздел
+   выше); проверить их на железе. Затем exterior-ячейка и загрузка по радиусу.
+   Instancing не даёт выигрыша, пока ячейка укладывается в 5–50 draw calls.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
 4. Если железо снова упадёт: прислать `fnvplat.log` + дамп Luma, разобрать
    `tools/emu/luma_dump.py ... fnvload.elf`. Воспроизвести в Azahar

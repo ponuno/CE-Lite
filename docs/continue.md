@@ -355,14 +355,15 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      newlib-куча на 3DS 72 МиБ (см. §2);
    - готов первый шаг конвертера ассетов: `tools/assets/` читает BSA v104,
      декодирует DXT1/3/5 и через `tex3ds` делает `.t3x` (ETC1, mipmaps,
-     `manifest.json`). Нормали `*_n.dds` пока пропускаются;
+     `manifest.json`). Нормали `*_n.dds` теперь конвертируются отдельно в RGB8 (см. раздел про материалы);
    - NIF-конвертер (`nif.py`, `convert_model.py`) и `platform/3dsviewer`
      проверены на железе: статическая модель с текстурой рисуется citro3d
      (`snowglobedisplay.nif`, 366 вершин, 512×512 ETC1);
    - stage 4 встроен в `fnvload`: после `LoadDataFiles` тот же процесс
      поднимает citro3d, грузит `sdmc:/3ds/fnvviewer/scene.f3m` и рисует тестовую
      модель. В Azahar — 600 кадров, штатный выход; на железе ждёт проверки.
-     Следующий этап — alpha/normal maps и настоящий рендер игровых ячеек;
+     Alpha test, unlit и normal maps добавлены (F3M v2); следующий этап —
+     exterior и загрузка по радиусу;
    - `setvbuf` 64 КиБ для игровых файлов проверен и откатан: в Azahar загрузка
      не дошла до `LoadForm 66552` за 25 минут (с буфером по умолчанию — 12–33).
      ESM читается случайно; нужен offset-keyed block cache с метриками, а не
@@ -393,10 +394,13 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
    переключает каждые 240 кадров. В Azahar все 3 ячейки (83 меша) грузятся и
    переключаются без ошибок; F3M1 `cell.f3m` остаётся fallback. На железе
    multi-cell ещё не проверен.
-   Ограничения: только `FalloutNV.esm`, нет exterior/
-   water/portals/LOD, normal maps, alpha test и unlit-шейдеров; unlit-меши по
-   умолчанию пропускаются (`--include-unlit` для эксперимента). Тесты:
-   `test_assets.py`, `test_esm.py`, `test_cell.py`, `test_trim_esm.py`.
+   Материалы: alpha test (threshold из `NiAlphaProperty`), unlit
+   (`BSShaderNoLightingProperty`, по умолчанию включён) и normal maps
+   (slot 1, RGB8, bump в PICA200 lighting unit, tangent в F3M v2).
+   Ограничения: только `FalloutNV.esm`, нет exterior/water/portals/LOD;
+   transparent-батчи не сортируются; зеркальные UV ломают handedness TBN.
+   Тесты: `test_assets.py`, `test_esm.py`, `test_cell.py`,
+   `test_trim_esm.py`.
 3. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
    `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
    (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.

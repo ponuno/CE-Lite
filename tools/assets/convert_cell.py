@@ -35,9 +35,9 @@ import f3m
 import nif as nif_mod
 from gamefs import GameFiles
 
-MAX_F3M_BYTES = int(1.5 * 1024 * 1024)
-MAX_TEXTURE_BYTES = 2 * 1024 * 1024
-MAX_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_F3M_BYTES = int(2.5 * 1024 * 1024)
+MAX_TEXTURE_BYTES = 4 * 1024 * 1024      # diffuse + normal maps together
+MAX_TOTAL_BYTES = 6 * 1024 * 1024        # 8 MiB linear heap, leave headroom
 
 
 def host_path(value: str | None) -> str | None:
@@ -85,10 +85,12 @@ def transform_mesh(mesh, matrix):
     out = nif_mod.Mesh()
     out.name = mesh.name
     out.texture = mesh.texture
+    out.normal_texture = mesh.normal_texture
     out.material_alpha = mesh.material_alpha
     out.material_color = mesh.material_color
     out.alpha_blend = mesh.alpha_blend
     out.alpha_test = mesh.alpha_test
+    out.alpha_threshold = mesh.alpha_threshold
     out.two_sided = mesh.two_sided
     out.unlit = mesh.unlit
     for v in mesh.vertices:
@@ -104,14 +106,20 @@ def transform_mesh(mesh, matrix):
 
 def mesh_key(mesh) -> tuple:
     texture = (mesh.texture or "").replace("\\", "/").lower()
+    normal = (mesh.normal_texture or "").replace("\\", "/").lower()
     if mesh.alpha_blend or mesh.material_alpha < 0.999:
         alpha_mode = "blend"
     elif mesh.alpha_test:
         alpha_mode = "test"
     else:
         alpha_mode = "opaque"
+    # Alpha-test flags survive a blend material (test + blend is legal), so
+    # they are part of the key instead of replacing ``alpha_mode``.
+    test = (bool(mesh.alpha_test), int(mesh.alpha_threshold)) \
+        if mesh.alpha_test else (False, 0)
     color = tuple(round(c, 3) for c in mesh.material_color)
-    return (texture, alpha_mode, color)
+    alpha = round(out_alpha(mesh), 3)
+    return (texture, alpha_mode, test, normal, bool(mesh.unlit), alpha, color)
 
 
 def out_alpha(mesh) -> float:
@@ -132,10 +140,12 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
             chunk = nif_mod.Mesh()
             chunk.name = mesh.name
             chunk.texture = mesh.texture
+            chunk.normal_texture = mesh.normal_texture
             chunk.material_alpha = out_alpha(mesh)
             chunk.material_color = mesh.material_color
             chunk.alpha_blend = mesh.alpha_blend
             chunk.alpha_test = mesh.alpha_test
+            chunk.alpha_threshold = mesh.alpha_threshold
             chunk.two_sided = mesh.two_sided
             chunk.unlit = mesh.unlit
             chunks.append(chunk)
@@ -146,7 +156,7 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
         chunk.uvs.extend(mesh.uvs)
         chunk.indices.extend(base + i for i in mesh.indices)
     result = []
-    for key in sorted(groups, key=lambda k: (k[0], k[1], k[2])):
+    for key in sorted(groups):
         result.extend(groups[key])
     return result
 
@@ -157,7 +167,11 @@ def scene_stats(meshes) -> dict:
         "vertices": sum(len(m.vertices) for m in meshes),
         "triangles": sum(len(m.indices) // 3 for m in meshes),
         "textures": len({(m.texture or "").lower() for m in meshes if m.texture}),
+        "normal_maps": len({(m.normal_texture or "").lower()
+                            for m in meshes if m.normal_texture}),
         "transparent": sum(1 for m in meshes if m.material_alpha < 0.999),
+        "alpha_test": sum(1 for m in meshes if m.alpha_test),
+        "unlit": sum(1 for m in meshes if m.unlit),
     }
 
 
@@ -204,7 +218,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cell", required=True, help="cell EDID or form ID")
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--max-texture", type=int, default=256,
-                    help="largest texture side (default 256)")
+                    help="largest diffuse texture side (default 256)")
+    ap.add_argument("--max-normal", type=int, default=64,
+                    help="largest normal-map side (default 64; RGB8)")
     ap.add_argument("--max-refs", type=int, default=0,
                     help="use at most N placed references")
     ap.add_argument("--radius", type=float, default=0.0,
@@ -213,8 +229,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="'auto' or x,y,z,yaw,pitch (degrees)")
     ap.add_argument("--skip-transparent", action="store_true",
                     help="leave out alpha-blended materials (glass)")
+    ap.add_argument("--skip-unlit", action="store_true",
+                    help="leave out BSShaderNoLighting geometry")
     ap.add_argument("--include-unlit", action="store_true",
-                    help="keep BSEffectShader/NoLighting geometry (drawn lit)")
+                    help="deprecated no-op; unlit geometry is included by default")
+    ap.add_argument("--no-normal-maps", action="store_true",
+                    help="do not convert or reference normal maps")
     ap.add_argument("--no-textures", action="store_true",
                     help="write the mesh without converting textures")
     ap.add_argument("--no-flip-v", action="store_true",
@@ -304,7 +324,8 @@ def main(argv: list[str] | None = None) -> int:
     transformed: list[nif_mod.Mesh] = []
     used_refs = 0
     model_counts: dict[str, dict] = {}
-    skipped_mesh = {"no geometry": 0, "transparent": 0, "unlit": 0}
+    skipped_mesh = {"no geometry": 0, "transparent": 0, "unlit": 0,
+                    "unlit without texture": 0}
     for ref, form in candidates:
         info = model_cache.get(form.model.replace("\\", "/").lower())
         if not info or "scene" not in info:
@@ -319,9 +340,16 @@ def main(argv: list[str] | None = None) -> int:
                                           mesh.material_alpha < 0.999):
                 skipped_mesh["transparent"] += 1
                 continue
-            if mesh.unlit and not args.include_unlit:
+            if mesh.unlit and args.skip_unlit:
                 skipped_mesh["unlit"] += 1
                 continue
+            if mesh.unlit and not mesh.texture:
+                # Editor markers and helper planes: unlit without a glow map
+                # would be a solid white surface.
+                skipped_mesh["unlit without texture"] += 1
+                continue
+            if args.no_normal_maps:
+                mesh.normal_texture = None
             transformed.append(transform_mesh(mesh, matrix))
             used += 1
         if used:
@@ -353,40 +381,83 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  model error: {error}", file=sys.stderr)
 
     texture_report: dict[str, dict] = {}
+    normal_report: dict[str, dict] = {}
     missing_textures: list[str] = []
+    missing_normals: list[str] = []
     texture_bytes = 0
+    normal_bytes = 0
+    texture_gpu = 0
+    normal_gpu = 0
     tex3ds = None
-    if not args.no_textures and not args.dry_run and stats["textures"]:
-        tex3ds = convert_textures.find_tex3ds()
-        sources = game.all_texture_sources()
+
+    all_sources: dict | None = None
+
+    def texture_source(raw: str):
+        nonlocal all_sources
+        if all_sources is None:
+            all_sources = game.all_texture_sources()
+        return all_sources.get(raw) or game.read_texture_source(raw)
+
+    def convert_set(attr: str, max_side: int, fmt: str,
+                    report: dict[str, dict], missing: list[str],
+                    label: str) -> tuple[int, int]:
+        total = 0
+        gpu_total = 0
         for batch in batches:
-            raw = (batch.texture or "").replace("\\", "/").lower()
-            if not raw or raw in texture_report or raw in missing_textures:
+            raw = (getattr(batch, attr) or "").replace("\\", "/").lower()
+            if not raw or raw in report or raw in missing:
                 continue
-            source = sources.get(raw)
+            source = texture_source(raw)
             if source is None:
-                source = game.read_texture_source(raw)
-            if source is None:
-                missing_textures.append(raw)
+                missing.append(raw)
                 continue
             try:
                 info = convert_textures.convert_one(
-                    source, out_dir, args.max_texture, "auto-etc1", True,
-                    False, tex3ds, [])
-                texture_report[raw] = info
-                texture_bytes += info["output_size"]
-                print(f"  texture {raw}: {info['width']}x{info['height']} -> "
-                      f"{info['output']} ({info['output_size']} bytes)")
+                    source, out_dir, max_side, fmt, True, False, tex3ds, [])
+                report[raw] = info
+                total += info["output_size"]
+                gpu_total += info.get("gpu_bytes", info["output_size"])
+                print(f"  {label} {raw}: {info['width']}x{info['height']} -> "
+                      f"{info['output']} ({info['output_size']} bytes, "
+                      f"{info.get('gpu_bytes', 0)} GPU)")
             except Exception as exc:
-                missing_textures.append(raw)
-                errors.append(f"texture {raw}: {type(exc).__name__}: {exc}")
+                missing.append(raw)
+                errors.append(f"{label} {raw}: {type(exc).__name__}: {exc}")
         for batch in batches:
-            raw = (batch.texture or "").replace("\\", "/").lower()
-            info = texture_report.get(raw)
-            batch.texture = info["output"] if info else None
+            raw = (getattr(batch, attr) or "").replace("\\", "/").lower()
+            info = report.get(raw)
+            setattr(batch, attr, info["output"] if info else None)
+        return total, gpu_total
+
+    if not args.no_textures and not args.dry_run and (
+            stats["textures"] or stats["normal_maps"]):
+        tex3ds = convert_textures.find_tex3ds()
+        if stats["textures"]:
+            texture_bytes, texture_gpu = convert_set(
+                "texture", args.max_texture, "auto-etc1",
+                texture_report, missing_textures, "texture")
+        if stats["normal_maps"] and not args.no_normal_maps:
+            # Normal maps must not go through block compression: RGB8 keeps
+            # the vector precise enough for the PICA200 bump unit.
+            normal_bytes, normal_gpu = convert_set(
+                "normal_texture", args.max_normal, "rgb",
+                normal_report, missing_normals, "normal")
     elif args.no_textures:
         for batch in batches:
             batch.texture = None
+            batch.normal_texture = None
+
+    # An unlit batch whose glow map failed to convert would draw as a solid
+    # white surface; drop it instead.  Lit batches stay as untextured geometry.
+    dropped = [b for b in batches if b.unlit and not b.texture]
+    if dropped:
+        skipped_mesh["unlit without texture"] += len(dropped)
+        batches = [b for b in batches if not (b.unlit and not b.texture)]
+        stats = scene_stats(batches)
+        if not batches:
+            print("error: no renderable geometry after texture filtering",
+                  file=sys.stderr)
+            return 1
 
     bounds_min, bounds_max = f3m.compute_bounds(batches)
     try:
@@ -404,17 +475,21 @@ def main(argv: list[str] | None = None) -> int:
         with open(os.path.join(out_dir, "camera.txt"), "w", encoding="utf-8") as f:
             f.write(camera_text(eye, yaw, pitch))
 
-    estimate = stats["vertices"] * 32 + sum(
-        len(m.indices) * 2 for m in batches) + texture_bytes
+    total_texture_bytes = texture_bytes + normal_bytes
+    estimate = (stats["vertices"] * 44 + sum(
+        len(m.indices) * 2 for m in batches) + texture_gpu + normal_gpu)
     budget = {
         "f3m_bytes": f3m_size,
         "f3m_limit": MAX_F3M_BYTES,
         "texture_bytes": texture_bytes,
+        "normal_bytes": normal_bytes,
+        "texture_gpu_bytes": texture_gpu,
+        "normal_gpu_bytes": normal_gpu,
         "texture_limit": MAX_TEXTURE_BYTES,
         "estimated_gpu_bytes": estimate,
         "total_limit": MAX_TOTAL_BYTES,
         "ok": (f3m_size <= MAX_F3M_BYTES and
-               texture_bytes <= MAX_TEXTURE_BYTES and
+               total_texture_bytes <= MAX_TEXTURE_BYTES and
                estimate <= MAX_TOTAL_BYTES),
     }
 
@@ -432,10 +507,12 @@ def main(argv: list[str] | None = None) -> int:
         "batches": [
             {
                 "texture": (m.texture or ""),
+                "normal_texture": (m.normal_texture or ""),
                 "vertices": len(m.vertices),
                 "triangles": len(m.indices) // 3,
                 "alpha": m.material_alpha,
                 "alpha_test": m.alpha_test,
+                "alpha_threshold": m.alpha_threshold,
                 "two_sided": m.two_sided,
                 "unlit": m.unlit,
             }
@@ -446,7 +523,9 @@ def main(argv: list[str] | None = None) -> int:
         "bounds_max": bounds_max,
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
         "textures": texture_report,
+        "normal_maps": normal_report,
         "missing_textures": missing_textures,
+        "missing_normals": missing_normals,
         "unsupported_properties": unsupported,
         "errors": errors,
         "budget": budget,
@@ -461,7 +540,8 @@ def main(argv: list[str] | None = None) -> int:
                   encoding="utf-8") as f:
             json.dump(report, f, indent=1, sort_keys=True)
         print(f"wrote {f3m_path}: {f3m_size} bytes, "
-              f"{texture_bytes} bytes of textures")
+              f"{texture_bytes} bytes of textures, "
+              f"{normal_bytes} bytes of normal maps")
         print(f"camera: eye {eye}, yaw {yaw}, pitch {pitch}")
         if not budget["ok"]:
             print(f"warning: budget exceeded: {budget}", file=sys.stderr)

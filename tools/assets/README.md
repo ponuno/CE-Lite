@@ -8,11 +8,11 @@
 Поддерживаются:
 
 - BSA v104/v105 (`bsa.py`);
-- DDS DXT1/3/5 и несжатые RGB/RGBA (`dds.py`);
-- статические NIF `20.2.0.7` / BSVER 34 (`nif.py`);
+- DDS DXT1/3/5, BC4/BC5 и несжатые RGB/RGBA (`dds.py`);
+- статические NIF `20.2.0.7` / BSVER 34 (`nif.py`): diffuse + normal maps,
+  alpha test/blend, unlit;
 - ESM/TES4: ячейки, REFR и MODL базовых форм (`esm.py`);
-- сборка одной интерьерной ячейки в статическую сцену `F3M1`
-  (`convert_cell.py`).
+- сборка одной интерьерной ячейки в статическую сцену `F3M1` (`convert_cell.py`).
 
 ## Быстрый старт: ячейка
 
@@ -146,10 +146,11 @@ per cell:
 Геометрия: `NiTriShape`/`NiTriStrips` + `NiTriShapeData`/`NiTriStripsData`.
 Материалы:
 
-- `BSShaderPPLightingProperty` + `BSShaderTextureSet` — диффузная текстура;
+- `BSShaderPPLightingProperty` + `BSShaderTextureSet` — слот 0 diffuse,
+  слот 1 normal map;
 - `BSShaderNoLightingProperty` — FileName glow-карты, флаг `unlit`;
 - `NiMaterialProperty` — alpha и цвет;
-- `NiAlphaProperty` — blend/test;
+- `NiAlphaProperty` — blend (bit 0), test (bit 9), threshold (следующий байт);
 - `NiStencilProperty` — two-sided.
 
 Если нормалей или UV нет, подставляются `(0,0,1)` и `(0,0)`. Неизвестные
@@ -170,44 +171,56 @@ shader-свойства попадают в `cell.json` (`unsupported_properties
 
    Порядок поворотов зафиксирован в `ref_matrix()` и покрыт тестом; если
    стены/пол окажутся повёрнуты, менять его нужно в одном месте.
-5. Группирует треугольники по `(texture, alpha mode, color)`, режет батч при
-   65535 вершинах (16-битные индексы F3M1).
-6. Конвертирует только уникальные текстуры (по умолчанию 256 px,
-   `auto-etc1`, mipmaps).
-7. Считает бюджет: `cell.f3m` ≤ 1,5 МиБ, текстуры ≤ 2 МиБ, оценка GPU ≤ 4 МиБ.
-   Превышение — предупреждение в `cell.json`, не падение.
+5. Группирует треугольники по `(texture, alpha mode, alpha test, normal map,
+   unlit, color)`, режет батч при 65535 вершинах (16-битные индексы F3M1).
+6. Конвертирует только уникальные текстуры: diffuse — `auto-etc1` (256 px),
+   normal maps — RGB8 без блочного сжатия (64 px по умолчанию), mipmaps в
+   обоих случаях. `--max-normal 128` даёт больше деталей, но заметно больше
+   GPU-памяти (128² RGB8 ≈ 64 КиБ на карту с mipmaps).
+7. Считает бюджет: `cell.f3m` ≤ 2,5 МиБ, текстуры+нормали на диске ≤ 4 МиБ,
+   оценка GPU ≤ 6 МиБ (линейная куча 8 МиБ). Превышение — предупреждение в
+   `cell.json`, не падение.
 8. Пишет `cell.f3m`, `textures/`, `camera.txt`, `cell.json`.
 
 Полезные флаги: `--dry-run`, `--max-refs`, `--radius`,
-`--skip-transparent`, `--include-unlit`, `--no-textures`, `--no-flip-v`,
-`--camera auto|x,y,z,yaw,pitch`.
+`--skip-transparent`, `--skip-unlit`, `--no-normal-maps`, `--max-normal`,
+`--no-textures`, `--no-flip-v`, `--camera auto|x,y,z,yaw,pitch`.
 
-По умолчанию unlit-геометрия (`BSShaderNoLightingProperty`, например
-светящиеся плоскости окон) пропускается: корректного unlit-шейдера в MVP нет,
-и белая заливка портила бы картинку. Для эксперимента — `--include-unlit`.
+Unlit-геометрия (`BSShaderNoLightingProperty`, светящиеся плоскости окон)
+включается по умолчанию: runtime отключает для неё fixed-function lighting и
+модулирует текстуру белым цветом. `--skip-unlit` оставлен для сравнения.
+Нормали каждого батча считаются автоматически из позиций и UV при записи
+F3M.
 
 ## Формат F3M1 (`f3m.py`)
 
-Little-endian:
+Little-endian, версия 2 (читатель по-прежнему принимает старые файлы версии 1):
 
 ```
 char magic[4] = "F3M1"
-u32 version = 1
+u32 version = 2
 u32 mesh_count
 f32 bounds_min[3], bounds_max[3]
 per mesh:
     u32 vertex_count, u32 index_count
     f32 color[4]                  # RGB + alpha (alpha < 1 = transparent)
+    u32 flags                     # bit0 unlit, bit1 alpha test, bit2 two-sided,
+                                  # bits 8..15 alpha-test threshold
     u32 texture_length
+    u32 normal_length
     char texture[texture_length]  # путь .t3x от asset root; пусто = без текстуры
-    f32 vertex[vertex_count][8]   # x y z | u v | nx ny nz
+    char normal[normal_length]    # normal map .t3x; пусто = без карты
+    f32 vertex[vertex_count][11]  # x y z | u v | nx ny nz | tx ty tz
     u16 index[index_count]
 ```
 
-`color[3]` — единственный признак прозрачности в MVP: `1.0` — opaque,
-`< 1.0` — transparent batch. `convert_cell.py` ставит `0.99` для
-alpha-blended материалов; runtime рисует opaque первыми, затем transparent с
-`C3D_AlphaBlend`, без записи depth. Alpha test пока не эмулируется.
+`color[3] < 1.0` — alpha-blended batch: runtime рисует opaque первыми, затем
+transparent с `C3D_AlphaBlend`, без записи depth. Alpha-test-биты применяются
+через `C3D_AlphaTest(GPU_GREATER, threshold)` и могут сочетаться с blend.
+Unlit-батчи рисуются без fixed-function lighting. Normal map подключается к
+texture unit 1; PICA200 lighting unit делает per-pixel bump по
+касательному пространству, tangent считается конвертером и хранится в
+вершине.
 
 `camera.txt`: `eye_x eye_y eye_z yaw_deg pitch_deg`, `0/90` по yaw — +X/+Y.
 Если файла нет, stage 4 использует старое авто-вращение `scene.f3m`.
@@ -219,11 +232,13 @@ BSA (или loose-файл) -> DDS -> уменьшение с сохранени
                      -> TGA -> tex3ds -> .t3x
 ```
 
-- Декодирует DXT1/2/3/4/5 и несжатые RGB/RGBA.
+- Декодирует DXT1/2/3/4/5, BC4/BC5 (ATI1/ATI2) и несжатые RGB/RGBA.
 - `--max-size` ограничивает длинную сторону, `tex3ds` дополняет до степени
   двойки и делает ETC1/ETC1A4 + mipmaps.
-- Нормали (`*_n.dds`) по умолчанию пропускаются: ETC портит векторные данные.
-  Флаг `--include-normals` конвертирует их как обычные текстуры.
+- Нормали (`*_n.dds`): `convert_cell.py`/`convert_model.py` конвертируют их
+  отдельно в RGB8 (24 бита, без блочного сжатия), `--max-normal` ограничивает
+  сторону (по умолчанию 64 для ячеек, 256 для одной модели). Отдельный CLI `convert_textures.py` по
+  умолчанию пропускает `*_n.dds`; `--include-normals` включает их.
 
 `tex3ds` ищется в `PATH`, `C:/devkitPro/tools/bin/tex3ds.exe` и
 `/opt/devkitpro/tools/bin`; переопределение — `TEX3DS`.
@@ -278,19 +293,24 @@ python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
 
 ## Ограничения
 
-- Только base level DDS: mipmaps пересоздаются `tex3ds`; cube/volume/BC4/BC5
-  не поддерживаются.
+- Только base level DDS: mipmaps пересоздаются `tex3ds`; cube/volume не
+  поддерживаются.
 - DXT2/DXT4 трактуются как DXT3/DXT5.
 - NIF: только Bethesda 20.2.0.7 (BSVER 34, Fallout 3/NV); Havok, скины,
   анимации и частицы пропускаются по размеру блока.
 - MVP работает с одним `FalloutNV.esm`; DLC/моды и exterior-мир — следующие
-  этапы. Water, portals, LOD, normal maps, alpha test и unlit-шейдеры пока не
-  реализованы.
+  этапы. Water, portals и LOD пока не реализованы.
 - Прозрачность без сортировки треугольников: transparent-батчи рисуются
   после opaque, поэтому возможны артефакты у пересекающегося стекла.
+- Normal maps — RGB8 ради точности. При `--max-normal 64` одна карта с
+  mipmaps занимает ~16 КиБ; 44 карты Novac — ~0,7 МиБ. `--max-normal 128`
+  увеличивает это вчетверо (~2,9 МиБ) и может не влезть в линейную кучу.
+- Зеркальные UV-острова дают неверную handedness у TBN (PICA200 выводит
+  bitangent как `N x T`); это известное ограничение фиксированного конвейера.
 
 ## Следующий шаг
 
-1. Проверить `cell.f3m` на New 3DS, сверить положение стен/пола с игрой.
-2. Добавить alpha test/normal maps и unlit-материалы.
-3. Instancing/F3M2 и несколько ячеек, затем exterior по радиусу.
+1. Проверить новые материалы (`alpha test`, `unlit`, `normal maps`) на
+   New 3DS и сверить освещение с игрой.
+2. Exterior-ячейка и загрузка по радиусу.
+3. Instancing, если число draw calls начнёт мешать.

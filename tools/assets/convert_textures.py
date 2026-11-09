@@ -265,7 +265,34 @@ def convert_one(src: Source, out_root: str, max_size: int, fmt: str,
         "height": th,
         "output": out_rel,
         "output_size": os.path.getsize(out_path),
+        "gpu_bytes": _gpu_size(
+            tw, th, fmt, mipmaps,
+            has_alpha=any(pixels[i] < 255 for i in range(3, len(pixels), 4))),
     }
+
+
+def _gpu_size(width: int, height: int, fmt: str, mipmaps: bool,
+              has_alpha: bool = True) -> int:
+    """Approximate uncompressed size of the imported .t3x texture."""
+    def pow2(v: int) -> int:
+        return 1 << (v - 1).bit_length() if v > 1 else 1
+
+    fmt = (fmt or "").lower()
+    if fmt in ("rgb", "rgb8", "rgb888"):
+        bpp = 3.0
+    elif fmt in ("rgba", "rgba8", "rgba8888"):
+        bpp = 4.0
+    elif fmt in ("rgba5551", "rgb565", "rgba4", "rgba444", "la", "la8", "la88",
+                 "hilo", "hilo8", "hilo88"):
+        bpp = 2.0
+    elif fmt in ("auto-etc1", "etc1"):
+        bpp = 1.0 if has_alpha else 0.5
+    elif fmt == "etc1a4":
+        bpp = 1.0
+    else:
+        bpp = 1.0
+    size = pow2(width) * pow2(height) * bpp
+    return int(size * (4 / 3)) if mipmaps else int(size)
 
 
 def host_path(value: str) -> str:

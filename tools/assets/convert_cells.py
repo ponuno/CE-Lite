@@ -48,10 +48,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="cell EDID/FormID; repeat or use a comma list")
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-texture", type=int, default=256)
+    ap.add_argument("--max-normal", type=int, default=64)
     ap.add_argument("--max-refs", type=int, default=0)
     ap.add_argument("--radius", type=float, default=0.0)
     ap.add_argument("--skip-transparent", action="store_true")
-    ap.add_argument("--include-unlit", action="store_true")
+    ap.add_argument("--skip-unlit", action="store_true")
+    ap.add_argument("--include-unlit", action="store_true",
+                    help="deprecated no-op; unlit geometry is included by default")
+    ap.add_argument("--no-normal-maps", action="store_true")
     ap.add_argument("--no-textures", action="store_true")
     ap.add_argument("--no-flip-v", action="store_true")
     ap.add_argument("--keep-temp", action="store_true",
@@ -79,7 +83,8 @@ def main(argv: list[str] | None = None) -> int:
         cell_dir = os.path.join(build, safe_name(cell))
         cmd = [sys.executable, convert_cell, "--game", game,
                "--cell", cell, "--out", cell_dir,
-               "--max-texture", str(args.max_texture)]
+               "--max-texture", str(args.max_texture),
+               "--max-normal", str(args.max_normal)]
         if esm:
             cmd += ["--esm", esm]
         if args.max_refs:
@@ -88,8 +93,10 @@ def main(argv: list[str] | None = None) -> int:
             cmd += ["--radius", str(args.radius)]
         if args.skip_transparent:
             cmd.append("--skip-transparent")
-        if args.include_unlit:
-            cmd.append("--include-unlit")
+        if args.skip_unlit:
+            cmd.append("--skip-unlit")
+        if args.no_normal_maps:
+            cmd.append("--no-normal-maps")
         if args.no_textures:
             cmd.append("--no-textures")
         if args.no_flip_v:
@@ -131,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
             "camera": report.get("camera", {}),
             "errors": report.get("errors", []),
             "missing_textures": report.get("missing_textures", []),
+            "missing_normals": report.get("missing_normals", []),
             "source": os.path.relpath(scene_path, out),
         })
 

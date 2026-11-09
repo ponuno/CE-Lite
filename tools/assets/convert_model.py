@@ -79,8 +79,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="mesh path inside Data, e.g. meshes/clutter/.../x.nif")
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-texture", type=int, default=512)
+    ap.add_argument("--max-normal", type=int, default=256,
+                    help="largest normal-map side (default 256; RGB8)")
     ap.add_argument("--format", default="auto-etc1")
     ap.add_argument("--no-mipmaps", action="store_true")
+    ap.add_argument("--no-normal-maps", action="store_true")
     ap.add_argument("--no-textures", action="store_true",
                     help="write the mesh only (untextured)")
     ap.add_argument("--no-flip-v", action="store_true",
@@ -94,36 +97,52 @@ def main(argv: list[str] | None = None) -> int:
     scene = nif.scene()
     print(f"NIF: {args.nif} ({len(nif.blocks)} blocks, {len(scene.meshes)} meshes)")
 
-    textures: dict[str, str | None] = {}
-    if not args.no_textures:
+    def convert_set(paths, max_side: int, fmt: str,
+                    label: str) -> dict[str, str | None]:
+        result: dict[str, str | None] = {}
         tex3ds = convert_textures.find_tex3ds()
-        for raw in scene.textures:
+        for raw in paths:
             key = raw.replace("\\", "/").lower()
-            if key in textures:
+            if key in result:
                 continue
             if not key.lower().endswith(".dds"):
-                print(f"  texture {key}: not a DDS, skipped")
-                textures[key] = None
+                print(f"  {label} {key}: not a DDS, skipped")
+                result[key] = None
                 continue
             sources, _dups = convert_textures.collect(args.game, key)
             source = next((s for s in sources if s.path.lower() == key), None)
             if not source:
-                print(f"  texture {key}: not found in Data")
-                textures[key] = None
+                print(f"  {label} {key}: not found in Data")
+                result[key] = None
                 continue
-            print(f"  texture {key}: {source.size} bytes ({'loose' if source.loose else os.path.basename(source.archive)})")
+            print(f"  {label} {key}: {source.size} bytes "
+                  f"({'loose' if source.loose else os.path.basename(source.archive)})")
             info = convert_textures.convert_one(
-                source, args.out, args.max_texture, args.format,
+                source, args.out, max_side, fmt,
                 not args.no_mipmaps, False, tex3ds, [])
-            textures[key] = info["output"]
+            result[key] = info["output"]
             print(f"    -> {info['output']} ({info['width']}x{info['height']}, "
                   f"{info['output_size']} bytes)")
+        return result
+
+    textures: dict[str, str | None] = {}
+    normal_maps: dict[str, str | None] = {}
+    if not args.no_textures:
+        textures = convert_set(scene.textures, args.max_texture,
+                               args.format, "texture")
+        if scene.normal_textures and not args.no_normal_maps:
+            # RGB8: block compression corrupts normal vectors.
+            normal_maps = convert_set(scene.normal_textures,
+                                      args.max_normal, "rgb", "normal")
 
     # every mesh stores the path of its .t3x (or nothing)
     for mesh in scene.meshes:
         if mesh.texture:
             key = mesh.texture.replace("\\", "/").lower()
             mesh.texture = textures.get(key)
+        if mesh.normal_texture:
+            key = mesh.normal_texture.replace("\\", "/").lower()
+            mesh.normal_texture = normal_maps.get(key)
 
     os.makedirs(args.out, exist_ok=True)
     out_path = os.path.join(args.out, "scene.f3m")
@@ -136,13 +155,19 @@ def main(argv: list[str] | None = None) -> int:
         "bounds_min": lo,
         "bounds_max": hi,
         "textures": textures,
+        "normal_maps": normal_maps,
         "meshes": [
             {
                 "name": m.name,
                 "vertices": len(m.vertices),
                 "triangles": len(m.indices) // 3,
                 "texture": m.texture,
+                "normal_texture": m.normal_texture,
                 "alpha": m.material_alpha,
+                "alpha_test": m.alpha_test,
+                "alpha_threshold": m.alpha_threshold,
+                "unlit": m.unlit,
+                "two_sided": m.two_sided,
             }
             for m in scene.meshes if m.vertices and m.indices
         ],

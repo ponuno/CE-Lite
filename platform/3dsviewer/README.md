@@ -50,17 +50,22 @@ The result is `fnvviewer.3dsx` (copy it to `sdmc:/3ds/`). `picasso` compiles
 
 - One scene, static geometry only: no skinning, animation, particles or
   collision.
-- Diffuse texture only; normal/specular maps are ignored.
+- Diffuse texture + normal map. The PICA200 lighting unit does per-pixel bump
+  mapping from tangent space; the converter stores a per-vertex tangent and
+  the file version is F3M1 v2 (v1 is still readable).
+- Alpha blending and alpha test are enabled per material
+  (`NiAlphaProperty`): opaque first, then blended batches with depth writes
+  disabled.
+- `BSShaderNoLightingProperty` geometry is drawn unlit (lighting unit
+  unbound, texture modulated by white).
 - Double-sided rendering (`GPU_CULL_NONE`) while the winding convention is
   being verified.
-- Alpha blending is not enabled yet; `NiAlphaProperty` is parsed past but its
-  state is not used.
 - The mesh is pre-transformed into the NIF root space, Z-up. NIF UVs are
   flipped vertically for the 3DS texture origin in `convert_model.py`.
 
 ## Files
 
 - `source/main.c` — asset loading, camera, fixed-function lighting, draw loop.
-- `source/vshader.v.pica` — vertex shader from the citro3d `fragment_light`
-  example (position, texcoord, normal; outputs view/normal for the lighting
-  unit).
+- `source/vshader.v.pica` — vertex shader from the citro3d `normal_mapping`
+  example (position, texcoord, normal, tangent; outputs view/normal-quaternion
+  for the lighting unit).

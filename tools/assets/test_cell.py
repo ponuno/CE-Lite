@@ -23,14 +23,18 @@ import nif
 
 def make_mesh(name="m", texture="textures/a.dds", vertices=3,
               material_alpha=1.0, alpha_blend=False, alpha_test=False,
-              unlit=False):
+              unlit=False, normal_texture=None, alpha_threshold=128,
+              two_sided=False):
     mesh = nif.Mesh()
     mesh.name = name
     mesh.texture = texture
     mesh.material_alpha = material_alpha
     mesh.alpha_blend = alpha_blend
     mesh.alpha_test = alpha_test
+    mesh.alpha_threshold = alpha_threshold
     mesh.unlit = unlit
+    mesh.normal_texture = normal_texture
+    mesh.two_sided = two_sided
     for i in range(vertices):
         mesh.vertices.append((float(i), 0.0, 0.0))
         mesh.normals.append((0.0, 0.0, 1.0))
@@ -109,12 +113,49 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(len(out[0].vertices), 40000)
         self.assertEqual(len(out[1].vertices), 40000)
 
+    def test_separates_material_modes(self):
+        meshes = [
+            make_mesh("lit", "textures/a.dds"),
+            make_mesh("unlit", "textures/a.dds", unlit=True),
+            make_mesh("normal", "textures/a.dds",
+                      normal_texture="textures/a_n.dds"),
+            make_mesh("test", "textures/a.dds", alpha_test=True,
+                      alpha_threshold=64),
+            make_mesh("test2", "textures/a.dds", alpha_test=True,
+                      alpha_threshold=128),
+        ]
+        out = convert_cell.group_meshes(meshes)
+        self.assertEqual(len(out), 5)
+        self.assertEqual(sum(1 for m in out if m.unlit), 1)
+        self.assertEqual(sum(1 for m in out if m.normal_texture), 1)
+        self.assertEqual(sum(1 for m in out if m.alpha_test), 2)
+
+    def test_separates_alpha_values(self):
+        out = convert_cell.group_meshes([
+            make_mesh("glass", alpha_blend=True),
+            make_mesh("smoke", alpha_blend=True, material_alpha=0.5),
+        ])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(sorted(round(m.material_alpha, 2) for m in out),
+                         [0.5, 0.99])
+
+    def test_test_and_blend_keeps_both_flags(self):
+        mesh = make_mesh("glass", alpha_blend=True, alpha_test=True,
+                         alpha_threshold=32)
+        out = convert_cell.group_meshes([mesh])
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].alpha_test)
+        self.assertEqual(out[0].alpha_threshold, 32)
+        self.assertEqual(out[0].material_alpha, 0.99)
+
     def test_stats(self):
         out = convert_cell.group_meshes([make_mesh("a"), make_mesh("b")])
         stats = convert_cell.scene_stats(out)
         self.assertEqual(stats["batches"], 1)
         self.assertEqual(stats["vertices"], 6)
         self.assertEqual(stats["triangles"], 2)
+        self.assertEqual(stats["normal_maps"], 0)
+        self.assertEqual(stats["unlit"], 0)
 
 
 class CameraTests(unittest.TestCase):

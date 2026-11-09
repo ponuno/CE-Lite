@@ -4,6 +4,7 @@
 Supports the formats the game actually ships in its texture archives:
 
     DXT1 / DXT2 / DXT3 / DXT4 / DXT5
+    BC4 (ATI1) single channel and BC5 (ATI2) two-channel normal maps
     uncompressed RGB/RGBA with arbitrary channel masks (8 bits per channel)
 
 The decoder returns top-down RGBA8.  Mipmaps are ignored: the converter
@@ -102,12 +103,61 @@ def _decode_dxt5_alpha(block: bytes, out: bytearray, stride: int,
             out[(py * stride + px) * 4 + 3] = a
 
 
-def _decode_bc4(block: bytes, out: bytearray, width: int, height: int,
-                x: int, y: int, channel: int) -> None:
-    # ATI1/BC4: same alpha layout as DXT5, used as a single channel.  The red
-    # channel buffer is not initialised by the colour pass, so treat it as
-    # a separate convenience path only when asked for.
-    _decode_dxt5_alpha(block, out, width, height, x, y)
+def _bc4_values(block: bytes) -> list[int]:
+    """Decode the eight-byte BC4 block into 16 single-channel samples."""
+    a0, a1 = block[0], block[1]
+    bits = int.from_bytes(block[2:8], "little")
+    if a0 > a1:
+        table = [a0, a1] + [((7 - i) * a0 + i * a1) // 7 for i in range(1, 7)]
+    else:
+        table = ([a0, a1] + [((5 - i) * a0 + i * a1) // 5 for i in range(1, 5)]
+                 + [0, 255])
+    return [table[(bits >> (3 * i)) & 7] for i in range(16)]
+
+
+def _decode_bc4(payload: bytes, w: int, h: int) -> Image:
+    bw, bh = (w + 3) // 4, (h + 3) // 4
+    need = bw * bh * 8
+    if len(payload) < need:
+        raise DdsError(f"truncated BC4 data: want {need}, got {len(payload)}")
+    out = bytearray(w * h * 4)
+    for by in range(bh):
+        for bx in range(bw):
+            off = (by * bw + bx) * 8
+            values = _bc4_values(payload[off:off + 8])
+            for i, value in enumerate(values):
+                px, py = bx * 4 + (i & 3), by * 4 + (i >> 2)
+                if px < w and py < h:
+                    o = (py * w + px) * 4
+                    out[o:o + 4] = bytes((value, value, value, 255))
+    return Image(w, h, out, "BC4")
+
+
+def _decode_bc5(payload: bytes, w: int, h: int) -> Image:
+    """ATI2/BC5: X in the first BC4 block, Y in the second, Z reconstructed."""
+    bw, bh = (w + 3) // 4, (h + 3) // 4
+    need = bw * bh * 16
+    if len(payload) < need:
+        raise DdsError(f"truncated BC5 data: want {need}, got {len(payload)}")
+    out = bytearray(w * h * 4)
+    for by in range(bh):
+        for bx in range(bw):
+            off = (by * bw + bx) * 16
+            xs = _bc4_values(payload[off:off + 8])
+            ys = _bc4_values(payload[off + 8:off + 16])
+            for i in range(16):
+                px, py = bx * 4 + (i & 3), by * 4 + (i >> 2)
+                if px >= w or py >= h:
+                    continue
+                x = xs[i] / 255.0 * 2.0 - 1.0
+                y = ys[i] / 255.0 * 2.0 - 1.0
+                z = max(0.0, 1.0 - x * x - y * y) ** 0.5
+                o = (py * w + px) * 4
+                out[o] = xs[i]
+                out[o + 1] = ys[i]
+                out[o + 2] = int(z * 255.0 + 0.5)
+                out[o + 3] = 255
+    return Image(w, h, out, "BC5")
 
 
 def _uncompressed(data: bytes, header: bytes, w: int, h: int) -> Image:
@@ -178,8 +228,10 @@ def decode_bytes(data: bytes, name: str = "<memory>") -> Image:
             return _decode_blocks(payload, width, height, 16, "DXT3", dxt=3)
         if fourcc in (DXT4, DXT5):
             return _decode_blocks(payload, width, height, 16, "DXT5", dxt=5)
-        if fourcc in (ATI1, BC4U, ATI2, BC5U):
-            raise DdsError(f"{name}: BC4/BC5 normal maps are not converted")
+        if fourcc in (ATI1, BC4U):
+            return _decode_bc4(payload, width, height)
+        if fourcc in (ATI2, BC5U):
+            return _decode_bc5(payload, width, height)
         raise DdsError(f"{name}: unsupported FourCC {fourcc!r}")
     return _uncompressed(payload, header, width, height)
 
