@@ -1572,3 +1572,12 @@ __attribute__((weak)) void* __fnv_F_00460ff0(void* self)
 {
     return (char*)self + 0x148;
 }
+
+/* FaceGen stream open (0x00ac5540) lives in a unit that does not compile yet. During data loading the facegen
+ * .ctl file is not needed; report "not opened" so the loader leaves the facegen cache alone. */
+__attribute__((weak)) int __fnv_F_00ac5540(void* self, void* fileDataRef)
+{
+    (void)self;
+    (void)fileDataRef;
+    return 0;
+}
