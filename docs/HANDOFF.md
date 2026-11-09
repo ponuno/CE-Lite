@@ -23,7 +23,12 @@
   `LoadDataFiles returned 1`, `Stage 3 finished (258.3 s)`,
   `stage 4: scene sdmc:/3ds/fnvviewer/cell.f3m`,
   5 мешей (1 transparent), 600 кадров, `linear free 6775808 -> 5899008`.
-  На железе ещё не проверено.
+- **Проверено на New 3DS** (та же сборка `5664f83dc605`):
+  `LoadDataFiles returned 1`, `Stage 3 finished (900.2 s)`,
+  `stage 4: scene sdmc:/3ds/fnvviewer/cell.f3m`, 5 мешей (1 transparent),
+  `render: 3044 frames`, `linear free 6775808 -> 5899008`.
+  Краш-дампа нет; в логе только ожидаемые `MISSING`-заглушки и
+  `ClearIdleData: skipped`. Ячейка отрисована на железе.
 - `fnvload.3dsx` SHA256:
   `9648828620F15CADA6C720D1AC58A9DC6ADA3194E9146B91E750590491D59AC7`.
 
@@ -258,11 +263,10 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
 
 ## Следующие шаги
 
-1. **Проверить `cell.f3m` на железе.** Скопировать `fnvload.3dsx` в
-   `H:\3ds\fnvload.3dsx`, а `D:\fnv-cell\cell.f3m`, `camera.txt` и
-   `textures\*` — в `H:\3ds\fnvviewer\`. После `LoadDataFiles` в логе должны
-   быть `stage 4: scene cell.f3m` и `rendered N frames`; на верхнем экране —
-   комната (`RanchHouseInterior03`). Сверить положение стен/пола с игрой.
+1. **`cell.f3m` проверен на железе** (сборка `5664f83dc605`): stage 3
+   `LoadDataFiles returned 1` за 900.2 с, stage 4 загрузил `cell.f3m` и отрисовал
+   3044 кадра без дампа. Осталось визуально сверить комнату с игрой и решить,
+   нужны ли правки камеры/материалов.
 2. **Дальше — расширять рендер ячейки:** alpha test, normal maps, unlit
    материалы, instancing/F3M2, несколько ячеек и exterior по радиусу.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
