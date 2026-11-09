@@ -165,12 +165,17 @@ transparent-батчи не сортируются по треугольника
   `LTEX.TNAM → TXST.TX00`. `convert_area` включает terrain по умолчанию,
   `--no-land` отключает.
 - **Вода:** `CELL.XCLW` (высота; `+FLT_MAX` = воды нет) и `CELL.XCWT`
-  (WATR). Из WATR читаются `NNAM` (текстура) и `ANAM` (opacity), для ячеек без
-  `XCWT` берётся `NVCleanWater`. На ячейку строится плоскость на высоте XCLW,
-  alpha-blend + two-sided; terrain выше воды перекрывает её depth-тестом.
-  `convert_area` включает воду по умолчанию (`--no-water`, `--water-uv`,
-  `--water-alpha`). Runtime рисует water-меши первыми в transparent-проходе;
-  текстуры теперь с `GPU_REPEAT` (иначе тайлящиеся UV земли/воды обрезаются).
+  (WATR). Из WATR читаются `NNAM` (normal/noise-карта), `ANAM` (opacity) и
+  `DNAM` (shallow/deep/reflection RGB). Плоскость воды красится по shallow-цвету
+  из DNAM (alpha-blend + two-sided); `NNAM` пока не используется, потому что
+  в простом lit-проходе bump-карта без water-шейдера даёт красную плитку.
+  Для ячеек без `XCWT` берётся `NVCleanWater`. `convert_area` включает воду по
+  умолчанию (`--no-water`, `--water-alpha`, `--water-uv` — repeats для будущей
+  normal-карты). Runtime рисует water-меши первыми в transparent-проходе;
+  текстуры теперь с `GPU_REPEAT` (иначе тайлящиеся UV земли обрезаются).
+- **ABGR:** TEV-константа на PICA200 хранится как ABGR, а `render_test.c`
+  паковал RGBA. Белые/серые меши не выдавали ошибку, а зелёная вода
+  рендерилась бордовой. Исправлены `load_mesh` и `C3D_TexEnvColor`.
 - **LOD:** `meshes\landscape\lod\<world>\<world>.level4.xN.yN.nif` — блок 4×4
   ячейки, один меш и одна текстура на блок. `convert_area` берёт блоки вокруг
   выбранных ячеек (`--lod-rings`, по умолчанию 1), отбрасывает треугольники,
@@ -183,16 +188,19 @@ transparent-батчи не сортируются по треугольника
 - **Test Goodsprings 3×3** (`--radius 3000 --max-refs 10 --max-texture 128
   --max-normal 32 --lod-max-texture 64`): 9 ячеек, 39 батчей
   (после слияния материалов через границы ячеек), 76 001 вершина,
-  162 584 треугольника; `area.f3m` 4 325 083 байта, текстуры 353 664 байта,
+  162 584 треугольника; `area.f3m` 4 324 117 байт, текстуры 353 664 байта,
   оценка GPU 4,73 МиБ. Лимит площади поднят до 5 МиБ (файл) / 7 МиБ (оценка),
   чтобы LOD не считался ошибкой.
 - **Вода, проверка на реальной ячейке** `0x000DDEE4` (Lake Mead, grid 7,14,
   XCLW 3000, NVCleanWaterNoReflect): 1 ячейка + 9 LOD-блоков, 13 батчей,
-  12 237 вершин, 41 455 треугольников, `area.f3m` 789 299 байт.
-- Сборка runtime с water/LOD-флагами и `MAX_MESHES=160` собрана локально
-  (syntax-check devkitARM); **в Azahar/на железе ещё не прогонялась**.
-  Следующий шаг — разложить `D:/fnv-area-3x3-new` на SD и посмотреть швы,
-  воду и стык high-res/LOD, затем streaming по позиции камеры.
+  12 237 вершин, 41 455 треугольников, `area.f3m` 788 551 байт.
+- **Проверено в Azahar** (сборка `2026-11-09T19:27:22Z-4ff1b1c29972`,
+  SHA256 `FFB8E58545C9487802C020EA6B0FD4F632CE0AF847FAE670A68DD90875C50338`):
+  Goodsprings 3×3 и Lake Mead грузятся, 600 кадров, `MISSING`/ошибок текстур
+  нет. Снимки окна Azahar (PrintWindow) подтвердили: high-res terrain с
+  объектами, LOD-горы на горизонте, вода — зелёная плоскость на XCLW.
+  Найден и исправлен ABGR-баг TEV (вода была бордовой).
+- Следующий шаг — streaming по позиции камеры и проверка на New 3DS.
 
 
 
@@ -419,10 +427,11 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
 2. **Материалы готовы и проверены на железе** (alpha test, unlit, normal maps;
    см. раздел выше). Exterior: исправлен VHGT, добавлены вода и level4 terrain
    LOD; `area.f3m` собирается (Goodsprings 3×3 — 39 батчей / 162 тыс.
-   треугольников / 4,3 МиБ). Осталось прогнать на Azahar/железе и посмотреть
-   швы, воду и стык high-res/LOD. Дальше — streaming по позиции камеры и
-   multi-layer terrain (`ATXT`/`VTXT`), если швы по текстурам будут мешать.
-   Instancing не даёт выигрыша, пока ячейка укладывается в 5–50 draw calls.
+   треугольников / 4,3 МиБ) и проверен в Azahar (600 кадров, без missing).
+   Осталось прогнать на New 3DS и посмотреть швы/воду/LOD. Дальше — streaming
+   по позиции камеры и multi-layer terrain (`ATXT`/`VTXT`), если швы по
+   текстурам будут мешать. Instancing не даёт выигрыша, пока ячейка
+   укладывается в 5–50 draw calls.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
 4. Если железо снова упадёт: прислать `fnvplat.log` + дамп Luma, разобрать
    `tools/emu/luma_dump.py ... fnvload.elf`. Воспроизвести в Azahar

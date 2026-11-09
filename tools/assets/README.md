@@ -169,10 +169,12 @@ python tools/assets/convert_area.py \
 (дополнительные слои) не конвертируются.
 
 Вода: `CELL.XCLW` (высота; `+FLT_MAX` = воды нет), `CELL.XCWT` → `WATR`
-(`NNAM` — текстура, `ANAM` — opacity); без `XCWT` используется
-`NVCleanWater`. Плоскость на высоте XCLW рисуется с alpha-blend, terrain выше
-неё перекрывает воду depth-тестом. `--no-water`, `--water-uv 8`,
-`--water-alpha` (override).
+(`NNAM` — ripple normal/noise map, `ANAM` — opacity, `DNAM` — shallow/deep/
+reflection RGB). Плоскость на высоте XCLW красится shallow-цветом из DNAM,
+рисуется с alpha-blend и two-sided; terrain выше неё перекрывает воду
+depth-тестом. `NNAM` пока не используется: без water-шейдера bump-карта даёт
+красную плитку. `--no-water`, `--water-alpha`, `--water-uv` (repeats для
+будущей normal-карты).
 
 LOD: level4-блоки `landscape\lod\<world>\<world>.level4.xN.yN.nif` (4×4
 ячейки) вокруг выбранной площади. Треугольники, целиком накрытые ячейками с
@@ -375,8 +377,8 @@ python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
 
 ## Следующий шаг
 
-1. Прогнать Goodsprings 3×3 и Lake Mead на Azahar/New 3DS: швы terrain,
-   вода, стык high-res/LOD, расход линейной памяти.
+1. Прогнать Goodsprings 3×3 и Lake Mead на New 3DS (в Azahar уже 600 кадров
+   без missing): швы terrain, вода, стык high-res/LOD, линейная память.
 2. Streaming exterior по позиции камеры (F3M2-ячейки вместо одного
    `area.f3m`) и free-fly камера для проверки.
 3. Instancing, если число draw calls начнёт мешать.

@@ -121,11 +121,14 @@ def build_exterior_esm() -> bytes:
     txst = rec(b"TXST", txst_id,
                sub(b"EDID", b"TestTextureSet\0") +
                sub(b"TX00", b"Landscape\\TestGround.dds\0"))
+    water_dnam = bytearray(196)
+    water_dnam[40:52] = bytes((52, 75, 66, 0, 22, 41, 34, 0, 21, 32, 23, 0))
     water = rec(b"WATR", water_id,
                 sub(b"EDID", b"NVCleanWater\0") +
                 sub(b"NNAM",
                     b"Data\\Textures\\Water\\WastelandWaterPotomac.dds\0") +
-                sub(b"ANAM", b"\x32"))
+                sub(b"ANAM", b"\x32") +
+                sub(b"DNAM", bytes(water_dnam)))
     vhgt = (struct.pack("<f", 1000.0) + bytes([1]) * (33 * 33) + b"\0\0\0")
     land = rec(b"LAND", 0x000DB00E,
                sub(b"DATA", struct.pack("<I", 0)) +
@@ -198,6 +201,9 @@ class ExteriorTests(unittest.TestCase):
         self.assertEqual(
             water.texture,
             "Data\\Textures\\Water\\WastelandWaterPotomac.dds")
+        self.assertEqual(water.shallow_color, (52, 75, 66))
+        self.assertEqual(water.deep_color, (22, 41, 34))
+        self.assertEqual(water.reflection_color, (21, 32, 23))
         self.assertEqual(self.esm.default_water_id, 0x00038A29)
 
     def test_cell_without_water(self):

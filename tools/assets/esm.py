@@ -254,17 +254,22 @@ class WaterInfo:
     (``NVCleanWater`` in vanilla FalloutNV.esm).
     """
 
-    __slots__ = ("form_id", "edid", "texture", "opacity")
+    __slots__ = ("form_id", "edid", "texture", "opacity",
+                 "shallow_color", "deep_color", "reflection_color")
 
     def __init__(self, form_id: int):
         self.form_id = form_id
         self.edid = ""
-        self.texture: str | None = None
+        self.texture: str | None = None       # NNAM: ripple normal/noise map
         self.opacity = 0
+        self.shallow_color = (0, 0, 0)        # DNAM bytes 40..42
+        self.deep_color = (0, 0, 0)           # DNAM bytes 44..46
+        self.reflection_color = (0, 0, 0)     # DNAM bytes 48..50
 
     def __repr__(self) -> str:
         return (f"WaterInfo(0x{self.form_id:08X}, {self.edid!r}, "
-                f"texture={self.texture!r}, opacity={self.opacity})")
+                f"normal={self.texture!r}, opacity={self.opacity}, "
+                f"shallow={self.shallow_color})")
 
 
 def decode_vhgt(payload: bytes) -> list[float]:
@@ -529,6 +534,13 @@ class EsmFile:
                     water.texture = path
             elif stype == b"ANAM" and payload:
                 water.opacity = payload[0]
+            elif stype == b"DNAM" and len(payload) >= 51:
+                # FO3/FNV pack three RGB colours at 40/44/48; the float
+                # section starts at 56 (unlike Skyrim, where colours are
+                # floats after ten floats).
+                water.shallow_color = tuple(payload[40:43])
+                water.deep_color = tuple(payload[44:47])
+                water.reflection_color = tuple(payload[48:51])
         self.waters[form_id] = water
 
     def _handle_land(self, form_id: int, data: bytes,

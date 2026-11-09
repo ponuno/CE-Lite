@@ -223,7 +223,8 @@ static bool load_mesh(FILE* f, Mesh* m, const char* asset_root,
         u32 r = (u32)(fminf(fmaxf(color[0], 0.0f), 1.0f) * 255.0f + 0.5f);
         u32 g = (u32)(fminf(fmaxf(color[1], 0.0f), 1.0f) * 255.0f + 0.5f);
         u32 b = (u32)(fminf(fmaxf(color[2], 0.0f), 1.0f) * 255.0f + 0.5f);
-        m->tint = (r << 24) | (g << 16) | (b << 8);
+        /* TEV constant colours are ABGR (the 3DS register layout). */
+        m->tint = r | (g << 8) | (b << 16);
     }
     m->unlit = (flags & F3M_FLAG_UNLIT) != 0;
     m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
@@ -635,9 +636,10 @@ static void draw_meshes(Cell* c, bool transparent)
         u32 alpha = (u32)(m->alpha * 255.0f);
         if (alpha > 255) alpha = 255;
         /* Textures already carry the diffuse colour; only untextured
-         * geometry (window glows, small props) uses the material colour. */
-        u32 tint = m->has_texture ? 0xFFFFFF00u : m->tint;
-        C3D_TexEnvColor(env, tint | alpha);
+         * geometry (window glows, water, small props) uses the material
+         * colour.  TEV colours are ABGR. */
+        u32 tint = m->has_texture ? 0x00FFFFFFu : m->tint;
+        C3D_TexEnvColor(env, (alpha << 24) | tint);
         if (m->unlit)
         {
             if (m->has_texture)

@@ -134,9 +134,6 @@ def mesh_key(mesh) -> tuple:
             bool(getattr(mesh, "water", False)), alpha, blend, color)
 
 
-WATER_FALLBACK_TEXTURE = "Data\\Textures\\Water\\WastelandWaterPotomac.dds"
-
-
 def water_alpha(water, override: float | None = None) -> float:
     """WATR.ANAM is the surface opacity in percent (50 = half transparent)."""
     if override is not None:
@@ -148,12 +145,23 @@ def water_alpha(water, override: float | None = None) -> float:
     return 0.55
 
 
-def water_mesh(cell, water, uv_scale: float = 8.0,
+def water_color(water):
+    """Shallow water colour from WATR.DNAM, lifted for the simple lit pass."""
+    if water is not None and any(water.shallow_color):
+        r, g, b = water.shallow_color
+        return tuple(min(1.0, (channel / 255.0) * 1.35 + 0.04)
+                     for channel in (r, g, b))
+    return (0.32, 0.48, 0.52)
+
+
+def water_mesh(cell, water, uv_scale: float = 4.0,
                alpha: float | None = None):
     """A flat water plane for one exterior cell (XCLW height).
 
     The plane covers the whole cell; terrain above the water line occludes
-    it through the depth buffer, exactly like the game's water plane.
+    it through the depth buffer, exactly like the game's water plane.  The
+    WATR.NNAM map is a ripple normal map, not a diffuse texture, so the
+    surface colour comes from DNAM.
     """
     if cell.water_height is None or not cell.has_grid:
         return None
@@ -161,10 +169,13 @@ def water_mesh(cell, water, uv_scale: float = 8.0,
     z = float(cell.water_height)
     mesh = nif_mod.Mesh()
     mesh.name = f"water_{cell.grid_x}_{cell.grid_y}"
-    mesh.texture = (water.texture if water and water.texture
-                    else WATER_FALLBACK_TEXTURE)
-    mesh.material_color = (0.55, 0.75, 0.85) if not (water and water.texture) \
-        else (1.0, 1.0, 1.0)
+    mesh.texture = None
+    # WATR.NNAM is a normal/noise map for the game's water shader.  The
+    # simple lit pass has no water shader: using it as a bump map turns the
+    # surface into a red/brown noise pattern, so the plane is flat-coloured
+    # from DNAM for now (the NNAM path stays in water.json for later).
+    mesh.normal_texture = None
+    mesh.material_color = water_color(water)
     mesh.material_alpha = water_alpha(water, alpha)
     mesh.alpha_blend = mesh.material_alpha < 0.999
     mesh.two_sided = True
@@ -363,8 +374,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="terrain texture repeats per cell (default 16)")
     ap.add_argument("--include-water", action="store_true",
                     help="add the exterior XCLW water plane")
-    ap.add_argument("--water-uv", type=float, default=8.0,
-                    help="water texture repeats per cell (default 8)")
+    ap.add_argument("--water-uv", type=float, default=4.0,
+                    help="water normal-map repeats per cell (default 4)")
     ap.add_argument("--water-alpha", type=float, default=None,
                     help="override water opacity (0..1; default: WATR.ANAM)")
     ap.add_argument("--skip-unlit", action="store_true",
@@ -557,13 +568,15 @@ def main(argv: list[str] | None = None) -> int:
                 "height": round(cell.water_height, 2),
                 "type": (f"0x{water.form_id:08X}" if water else None),
                 "type_edid": water.edid if water else None,
-                "texture": mesh.texture,
+                "normal_map": water.texture if water else None,
+                "color": [round(c, 3) for c in mesh.material_color],
                 "alpha": round(mesh.material_alpha, 3),
                 "vertices": len(mesh.vertices),
                 "triangles": len(mesh.indices) // 3,
             }
             print(f"  water: {cell.water_height:.0f}, "
-                  f"texture={mesh.texture!r}, alpha={mesh.material_alpha:.2f}")
+                  f"color={mesh.material_color!r}, "
+                  f"alpha={mesh.material_alpha:.2f}")
 
     if not transformed:
         print("error: no geometry after filtering", file=sys.stderr)

@@ -264,13 +264,17 @@ class WaterTests(unittest.TestCase):
         water = esm_mod.WaterInfo(0x5678)
         water.texture = "Data\\Textures\\Water\\test.dds"
         water.opacity = 50
+        water.shallow_color = (52, 75, 66)
         mesh = convert_cell.water_mesh(cell, water, uv_scale=4.0)
         self.assertIsNotNone(mesh)
         self.assertTrue(mesh.water)
         self.assertTrue(mesh.alpha_blend)
         self.assertTrue(mesh.two_sided)
         self.assertAlmostEqual(mesh.material_alpha, 0.5)
-        self.assertEqual(mesh.texture, "Data\\Textures\\Water\\test.dds")
+        self.assertIsNone(mesh.texture)
+        self.assertIsNone(mesh.normal_texture)
+        for got, raw in zip(mesh.material_color, (52, 75, 66)):
+            self.assertAlmostEqual(got, (raw / 255.0) * 1.35 + 0.04)
         self.assertEqual(len(mesh.vertices), 4)
         self.assertEqual(mesh.indices, [0, 1, 2, 0, 2, 3])
         x0, y0, x1, y1 = cell.bounds()
@@ -278,12 +282,14 @@ class WaterTests(unittest.TestCase):
         self.assertEqual(mesh.vertices[2], (x1, y1, 2600.0))
         self.assertEqual(mesh.uvs[2], (4.0, 4.0))
 
-    def test_water_without_type_uses_fallback_texture(self):
+    def test_water_without_type_uses_default_color(self):
         cell = esm_mod.CellInfo(0x1234)
         cell.grid_x, cell.grid_y = 0, 0
         cell.water_height = 100.0
         mesh = convert_cell.water_mesh(cell, None)
-        self.assertEqual(mesh.texture, convert_cell.WATER_FALLBACK_TEXTURE)
+        self.assertIsNone(mesh.texture)
+        self.assertIsNone(mesh.normal_texture)
+        self.assertEqual(mesh.material_color, (0.32, 0.48, 0.52))
         self.assertAlmostEqual(mesh.material_alpha, 0.55)
 
     def test_water_alpha_override(self):
@@ -292,6 +298,11 @@ class WaterTests(unittest.TestCase):
         self.assertAlmostEqual(convert_cell.water_alpha(water), 0.2)
         self.assertAlmostEqual(convert_cell.water_alpha(water, 0.8), 0.8)
         self.assertAlmostEqual(convert_cell.water_alpha(None), 0.55)
+
+    def test_water_color_falls_back_without_dnam(self):
+        self.assertEqual(convert_cell.water_color(None), (0.32, 0.48, 0.52))
+        empty = esm_mod.WaterInfo(1)
+        self.assertEqual(convert_cell.water_color(empty), (0.32, 0.48, 0.52))
 
 
 class CameraTests(unittest.TestCase):

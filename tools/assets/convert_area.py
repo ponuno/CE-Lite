@@ -271,6 +271,9 @@ def build_lod(esm: esm_mod.EsmFile, game: GameFiles, world_id: int | None,
             mesh.lod = True
             if mesh.texture:
                 mesh.texture = normalize_texture_path(mesh.texture)
+            # Distant LOD does not need a normal map: dropping it saves the
+            # RGB8 textures and avoids "texture missing" logs at runtime.
+            mesh.normal_texture = None
             triangles = clip_lod_mesh(mesh, rects)
             if not triangles:
                 continue
@@ -359,8 +362,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="terrain texture repeats per cell (default 16)")
     ap.add_argument("--no-water", action="store_true",
                     help="do not add XCLW water planes")
-    ap.add_argument("--water-uv", type=float, default=8.0,
-                    help="water texture repeats per cell (default 8)")
+    ap.add_argument("--water-uv", type=float, default=4.0,
+                    help="water normal-map repeats per cell (default 4)")
     ap.add_argument("--water-alpha", type=float, default=None,
                     help="override water opacity (0..1; default: WATR.ANAM)")
     ap.add_argument("--no-lod", action="store_true",
