@@ -143,6 +143,11 @@ def main(argv: list[str] | None = None) -> int:
         if mesh.normal_texture:
             key = mesh.normal_texture.replace("\\", "/").lower()
             mesh.normal_texture = normal_maps.get(key)
+        if (mesh.unlit and not mesh.texture
+                and "marker" not in (mesh.name or "").lower()
+                and max(mesh.material_emissive) >= 0.01):
+            # Solid emissive pane (window glow), not an editor marker.
+            mesh.material_color = mesh.material_emissive
 
     os.makedirs(args.out, exist_ok=True)
     out_path = os.path.join(args.out, "scene.f3m")

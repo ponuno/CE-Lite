@@ -24,10 +24,11 @@ import nif
 def make_mesh(name="m", texture="textures/a.dds", vertices=3,
               material_alpha=1.0, alpha_blend=False, alpha_test=False,
               unlit=False, normal_texture=None, alpha_threshold=128,
-              two_sided=False):
+              two_sided=False, material_emissive=(0.0, 0.0, 0.0)):
     mesh = nif.Mesh()
     mesh.name = name
     mesh.texture = texture
+    mesh.material_emissive = material_emissive
     mesh.material_alpha = material_alpha
     mesh.alpha_blend = alpha_blend
     mesh.alpha_test = alpha_test
@@ -129,6 +130,16 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(sum(1 for m in out if m.unlit), 1)
         self.assertEqual(sum(1 for m in out if m.normal_texture), 1)
         self.assertEqual(sum(1 for m in out if m.alpha_test), 2)
+
+    def test_unlit_textureless_glow_detection(self):
+        glow = make_mesh("UshomRmWindow01:4", texture=None, unlit=True,
+                         material_emissive=(1.0, 1.0, 1.0))
+        marker = make_mesh("EditorMarker:0", texture=None, unlit=True,
+                           material_emissive=(0.47, 0.47, 0.47))
+        dark = make_mesh("Plane:0", texture=None, unlit=True)
+        self.assertTrue(convert_cell.unlit_textureless_glow(glow))
+        self.assertFalse(convert_cell.unlit_textureless_glow(marker))
+        self.assertFalse(convert_cell.unlit_textureless_glow(dark))
 
     def test_separates_alpha_values(self):
         out = convert_cell.group_meshes([

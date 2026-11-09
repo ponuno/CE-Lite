@@ -49,6 +49,7 @@ typedef struct
     bool two_sided;
     u8 alpha_threshold;
     float alpha;
+    u32 tint;                  /* material colour for untextured geometry */
     Tex3DS_Texture tex3ds;
     Tex3DS_Texture normal_tex3ds;
 } Mesh;
@@ -180,6 +181,12 @@ static bool load_mesh(FILE* f, Mesh* m, const char* asset_root,
 
     m->alpha = color[3];
     m->transparent = m->alpha < 0.999f;
+    {
+        u32 r = (u32)(fminf(fmaxf(color[0], 0.0f), 1.0f) * 255.0f + 0.5f);
+        u32 g = (u32)(fminf(fmaxf(color[1], 0.0f), 1.0f) * 255.0f + 0.5f);
+        u32 b = (u32)(fminf(fmaxf(color[2], 0.0f), 1.0f) * 255.0f + 0.5f);
+        m->tint = (r << 24) | (g << 16) | (b << 8);
+    }
     m->unlit = (flags & F3M_FLAG_UNLIT) != 0;
     m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
     m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
@@ -535,16 +542,23 @@ static void draw_meshes(Cell* c, bool transparent)
 {
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
+    /* Textured meshes must come first.  If an untextured mesh is the first
+     * draw of a TEV pass, PICA200 leaves the following lit meshes sampling
+     * white instead of their diffuse map (seen with the window-glow batch). */
+    for (int textured = 1; textured >= 0; --textured)
     for (int i = 0; i < c->mesh_count; ++i)
     {
         Mesh* m = &c->meshes[i];
         if (m->transparent != transparent) continue;
+        if ((int)m->has_texture != textured) continue;
 
-        /* Unlit materials skip the fixed-function lighting unit entirely;
-         * the vertex-colour output (white) then modulates the texture. */
-        bool lit = !m->unlit;
-        C3D_LightEnvBind(lit ? &s_light_env : NULL);
-        if (lit)
+        /* Keep the light environment bound even for unlit materials: the TEV
+         * REPLACE below ignores lighting, but un-binding it here made the
+         * following lit meshes in the same pass lose their diffuse texture. */
+        C3D_LightEnvBind(&s_light_env);
+        if (m->unlit)
+            C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
+        else
         {
             C3D_LightEnvBumpMode(&s_light_env, m->has_normal
                                  ? GPU_BUMP_AS_BUMP : GPU_BUMP_NOT_USED);
@@ -553,11 +567,24 @@ static void draw_meshes(Cell* c, bool transparent)
 
         u32 alpha = (u32)(m->alpha * 255.0f);
         if (alpha > 255) alpha = 255;
-        C3D_TexEnvColor(env, 0xFFFFFF00u | alpha);
-        C3D_TexEnvSrc(env, C3D_Both,
-                      m->has_texture ? GPU_TEXTURE0 : GPU_FRAGMENT_PRIMARY_COLOR,
-                      GPU_CONSTANT, 0);
-        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        /* Textures already carry the diffuse colour; only untextured
+         * geometry (window glows, small props) uses the material colour. */
+        u32 tint = m->has_texture ? 0xFFFFFF00u : m->tint;
+        C3D_TexEnvColor(env, tint | alpha);
+        if (m->unlit)
+        {
+            C3D_TexEnvSrc(env, C3D_Both,
+                          m->has_texture ? GPU_TEXTURE0 : GPU_CONSTANT, 0, 0);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+        }
+        else
+        {
+            C3D_TexEnvSrc(env, C3D_Both,
+                          m->has_texture ? GPU_TEXTURE0
+                                         : GPU_FRAGMENT_PRIMARY_COLOR,
+                          GPU_CONSTANT, 0);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        }
         if (m->has_texture) C3D_TexBind(0, &m->tex);
 
         C3D_AlphaTest(m->alpha_test, GPU_GREATER, m->alpha_threshold);

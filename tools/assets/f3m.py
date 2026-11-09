@@ -220,7 +220,7 @@ def write_f3m(path: str, meshes, flip_v: bool = True,
         raise F3MError("scene has no renderable geometry")
 
     if transparent_last:
-        batches.sort(key=lambda m: 1 if _alpha(m) < 0.999 else 0)
+        batches.sort(key=_draw_order)
 
     for mesh in batches:
         if len(mesh.vertices) > 0xFFFF:
@@ -280,7 +280,7 @@ def write_f3m2(path: str, cells, flip_v: bool = True,
         if not batches:
             continue
         if transparent_last:
-            batches.sort(key=lambda m: 1 if _alpha(m) < 0.999 else 0)
+            batches.sort(key=_draw_order)
         for mesh in batches:
             if len(mesh.vertices) > 0xFFFF:
                 raise F3MError(
@@ -309,6 +309,18 @@ def write_f3m2(path: str, cells, flip_v: bool = True,
             f.write(raw)
             for mesh in batches:
                 _write_mesh(f, mesh, flip_v)
+
+
+def _draw_order(mesh):
+    """Opaque before transparent, and textured before untextured.
+
+    The PICA200 TEV pass behaves best when its first draw has a diffuse
+    texture; untextured window-glow batches go last so they cannot leave the
+    following lit meshes sampling white.
+    """
+    transparent = 1 if _alpha(mesh) < 0.999 else 0
+    untextured = 0 if getattr(mesh, "texture", None) else 1
+    return (transparent, untextured)
 
 
 def _alpha(mesh) -> float:

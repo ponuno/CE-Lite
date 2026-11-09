@@ -328,14 +328,19 @@ static void draw_pass(bool transparent)
 {
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
+    /* Textured first: an untextured first draw in a TEV pass makes PICA200
+     * sample white for the following lit meshes. */
+    for (int textured = 1; textured >= 0; --textured)
     for (int i = 0; i < s_mesh_count; ++i)
     {
         Mesh* m = &s_meshes[i];
         if (m->transparent != transparent) continue;
+        if ((int)m->has_texture != textured) continue;
 
-        bool lit = !m->unlit;
-        C3D_LightEnvBind(lit ? &s_light_env : NULL);
-        if (lit)
+        C3D_LightEnvBind(&s_light_env);
+        if (m->unlit)
+            C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
+        else
         {
             C3D_LightEnvBumpMode(&s_light_env, m->has_normal
                                  ? GPU_BUMP_AS_BUMP : GPU_BUMP_NOT_USED);
@@ -353,11 +358,30 @@ static void draw_pass(bool transparent)
         {
             u32 alpha = (u32)(m->color[3] * 255.0f);
             if (alpha > 255) alpha = 255;
-            C3D_TexEnvColor(env, 0xFFFFFF00u | alpha);
-            C3D_TexEnvSrc(env, C3D_Both,
-                          m->has_texture ? GPU_TEXTURE0 : GPU_FRAGMENT_PRIMARY_COLOR,
-                          GPU_CONSTANT, 0);
-            C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            u32 tint = 0xFFFFFF00u;
+            if (!m->has_texture)
+            {
+                u32 r = (u32)(fminf(fmaxf(m->color[0], 0.0f), 1.0f) * 255.0f + 0.5f);
+                u32 g = (u32)(fminf(fmaxf(m->color[1], 0.0f), 1.0f) * 255.0f + 0.5f);
+                u32 b = (u32)(fminf(fmaxf(m->color[2], 0.0f), 1.0f) * 255.0f + 0.5f);
+                tint = (r << 24) | (g << 16) | (b << 8);
+            }
+            C3D_TexEnvColor(env, tint | alpha);
+            if (m->unlit)
+            {
+                C3D_TexEnvSrc(env, C3D_Both,
+                              m->has_texture ? GPU_TEXTURE0 : GPU_CONSTANT,
+                              0, 0);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            }
+            else
+            {
+                C3D_TexEnvSrc(env, C3D_Both,
+                              m->has_texture ? GPU_TEXTURE0
+                                             : GPU_FRAGMENT_PRIMARY_COLOR,
+                              GPU_CONSTANT, 0);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            }
         }
         if (m->has_texture)
             C3D_TexBind(0, &m->tex);

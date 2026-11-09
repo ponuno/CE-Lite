@@ -141,6 +141,7 @@ class Mesh:
         self.normal_texture: str | None = None
         self.material_alpha = 1.0
         self.material_color = (1.0, 1.0, 1.0)
+        self.material_emissive = (0.0, 0.0, 0.0)
         self.alpha_blend = False
         self.alpha_test = False
         self.alpha_threshold = 128
@@ -437,6 +438,7 @@ class NifFile:
 
     def _material(self, props):
         alpha, color = 1.0, (1.0, 1.0, 1.0)
+        emissive = (0.0, 0.0, 0.0)
         alpha_blend = False
         alpha_test = False
         alpha_threshold = 128
@@ -450,7 +452,7 @@ class NifFile:
                 r = block.reader(self.data)
                 self._net(r)
                 spec = r.vec3()
-                r.vec3()             # emissive
+                emissive = tuple(min(1.0, max(0.0, c)) for c in r.vec3())
                 r.f32()              # glossiness
                 alpha = r.f32()
                 color = (tuple(min(1.0, max(0.0, c)) for c in spec)
@@ -471,8 +473,8 @@ class NifFile:
                                 "BSShaderNoLightingProperty"):
                 _tex, _nrm, prop_unlit = self._shader_property(block)
                 unlit = unlit or prop_unlit
-        return (alpha, color, alpha_blend, alpha_test, alpha_threshold,
-                two_sided, unlit)
+        return (alpha, color, emissive, alpha_blend, alpha_test,
+                alpha_threshold, two_sided, unlit)
 
 
     # ---- scene walk ----
@@ -516,7 +518,8 @@ class NifFile:
                 mesh.transform = mat_mul(parent, local)
                 mesh.texture, mesh.normal_texture = \
                     self._textures_for_shape(props)
-                (mesh.material_alpha, mesh.material_color, mesh.alpha_blend,
+                (mesh.material_alpha, mesh.material_color,
+                 mesh.material_emissive, mesh.alpha_blend,
                  mesh.alpha_test, mesh.alpha_threshold,
                  mesh.two_sided, mesh.unlit) = self._material(props)
                 for i, v in enumerate(vertices):

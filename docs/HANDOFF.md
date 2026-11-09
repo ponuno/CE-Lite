@@ -109,16 +109,24 @@ transparent-батчи не сортируются по треугольника
 - Бюджет: `--max-texture 256`, `--max-normal 64`; для `NovacMotelRoomQueen1`
   это ~0,7 МиБ GPU на normal maps. `--max-normal 128` даёт ~2,9 МиБ и может
   не влезть в линейную кучу 8 МиБ вместе с геометрией и diffuse.
-- Проверено офлайн: `RanchHouseInterior03` (7 батчей, 6 normal maps,
-  3 alpha-test), `NovacMotelRoomQueen1` (49 батчей, 44 normal maps) и
-  `QJMachineShop` (31 батч, 28 normal maps) собираются в F3M2; тесты
-  `test_assets.py`/`test_cell.py` зелёные. Unlit-меши без glow-текстуры
-  (маркеры, helper-плоскости) отбрасываются.
-- Собрано: `2026-11-09T14:43:38Z-35ace404b949`, `fnvload.3dsx` SHA256
-  `A936AE1B09E69690749CAC3057B08505D44FD8AA24B2A53AF0FD7DB52FE3CA01`.
-  `cells.f3m` (v2, 3 379 306 байт) и текстуры разложены в `D:/fnv-cells`,
-  `H:/3ds/fnvviewer` и Azahar SD; `fnvload.3dsx` — в `H:/3ds` и Azahar.
-  Запуск в Azahar/на железе ещё не делался.
+- Unlit-плоскости окон (`BSShaderNoLightingProperty`, пустая glow-карта,
+  emissive = 1) теперь не выбрасываются: цвет берётся из
+  `NiMaterialProperty.emissive`, runtime рисует их через `GPU_REPLACE` при
+  **привязанном** light env. Маркеры (`*Marker*`) по-прежнему пропускаются.
+- **Важный порядок отрисовки:** если unlit/untextured-меш нарисовать первым в
+  TEV-проходе, PICA200 начинает отдавать белый цвет для последующих lit-мешей
+  (диффузная текстура «исчезает»). Runtime рисует сначала все textured-меши,
+  затем untextured; `f3m._draw_order` пишет файл в том же порядке. Проверено
+  в Azahar: Ranch снова с обоями и окнами, без белой заливки.
+- Проверено офлайн: `RanchHouseInterior03` (8 батчей, 6 normal maps,
+  3 alpha-test, 1 unlit), `NovacMotelRoomQueen1` (50 батчей, 44 normal maps)
+  и `QJMachineShop` (31 батч, 28 normal maps) собираются в F3M2; тесты
+  `test_assets.py`/`test_cell.py` зелёные.
+- Собрано: `2026-11-09T15:12:20Z-fd001e233f9f`, `fnvload.3dsx` SHA256
+  `AB8A28831435CAB23CD82E88F8BB7CC4AE12F167FDA2B63A1A23EEFEBE31C278`.
+  `cells.f3m` (v2, 3 380 882 байт) и текстуры разложены в `D:/fnv-cells` и
+  Azahar SD; `fnvload.3dsx` — в Azahar. `H:` была отключена при сборке —
+  на карту и на железо ещё не скопировано.
 
 
 

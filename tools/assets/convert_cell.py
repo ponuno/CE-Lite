@@ -88,6 +88,7 @@ def transform_mesh(mesh, matrix):
     out.normal_texture = mesh.normal_texture
     out.material_alpha = mesh.material_alpha
     out.material_color = mesh.material_color
+    out.material_emissive = mesh.material_emissive
     out.alpha_blend = mesh.alpha_blend
     out.alpha_test = mesh.alpha_test
     out.alpha_threshold = mesh.alpha_threshold
@@ -120,6 +121,19 @@ def mesh_key(mesh) -> tuple:
     color = tuple(round(c, 3) for c in mesh.material_color)
     alpha = round(out_alpha(mesh), 3)
     return (texture, alpha_mode, test, normal, bool(mesh.unlit), alpha, color)
+
+
+def unlit_textureless_glow(mesh) -> bool:
+    """True for an unlit mesh that should be kept as a solid emissive plane.
+
+    Fallout's window panes are often ``BSShaderNoLightingProperty`` quads with
+    no glow map: the emissive colour in ``NiMaterialProperty`` is the whole
+    material.  Editor markers also have no texture, but their names identify
+    them and they must not become white walls.
+    """
+    if "marker" in (mesh.name or "").lower():
+        return False
+    return max(mesh.material_emissive) >= 0.01
 
 
 def out_alpha(mesh) -> float:
@@ -344,10 +358,13 @@ def main(argv: list[str] | None = None) -> int:
                 skipped_mesh["unlit"] += 1
                 continue
             if mesh.unlit and not mesh.texture:
-                # Editor markers and helper planes: unlit without a glow map
-                # would be a solid white surface.
-                skipped_mesh["unlit without texture"] += 1
-                continue
+                if not unlit_textureless_glow(mesh):
+                    # Editor markers and helper planes: unlit without a glow
+                    # map and without an emissive colour.
+                    skipped_mesh["unlit without texture"] += 1
+                    continue
+                # Window panes: use the emissive colour as the solid colour.
+                mesh.material_color = tuple(mesh.material_emissive)
             if args.no_normal_maps:
                 mesh.normal_texture = None
             transformed.append(transform_mesh(mesh, matrix))
@@ -446,18 +463,6 @@ def main(argv: list[str] | None = None) -> int:
         for batch in batches:
             batch.texture = None
             batch.normal_texture = None
-
-    # An unlit batch whose glow map failed to convert would draw as a solid
-    # white surface; drop it instead.  Lit batches stay as untextured geometry.
-    dropped = [b for b in batches if b.unlit and not b.texture]
-    if dropped:
-        skipped_mesh["unlit without texture"] += len(dropped)
-        batches = [b for b in batches if not (b.unlit and not b.texture)]
-        stats = scene_stats(batches)
-        if not batches:
-            print("error: no renderable geometry after texture filtering",
-                  file=sys.stderr)
-            return 1
 
     bounds_min, bounds_max = f3m.compute_bounds(batches)
     try:
