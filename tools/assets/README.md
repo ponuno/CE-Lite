@@ -238,6 +238,25 @@ python tools/assets/convert_area.py --game "D:/.../Fallout New Vegas enplczru" \
 Итог: 8 ячеек, 70 collision shapes / 4602 треугольника, `area.f3m`
 4,35 МиБ, `area.game` 128 552 байта.
 
+Интерьер для дверного цикла:
+
+```bash
+python tools/assets/convert_area.py --game "D:/.../Fallout New Vegas enplczru" \
+    --interior GSProspectorSaloonInterior --center 470,492 --radius 800 \
+    --max-refs 0 --signatures STAT,FURN,DOOR,ACTI,CONT,TERM \
+    --out D:/fnv-saloon-int --max-texture 128 --max-normal 32 --game-data
+```
+
+Выход: `interior.f3m` (F3M1) + `interior.game` (G5M, interior-сцена).
+`--signatures` отбрасывает мелкий декор, `--center/--radius` оставляют
+входную часть комнаты. Дверные bhk-боксы не попадают в collision: дверь —
+интерактивный триггер, а не стена.
+
+**V-координаты:** по умолчанию UV не инвертируются (top-left origin
+PICA200/tex3ds). `--flip-v` включает старый flip; `--no-flip-v` —
+deprecated no-op. Если ассеты собраны старым конвертером, их нужно
+пересобрать.
+
 ## NIF
 
 `nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы

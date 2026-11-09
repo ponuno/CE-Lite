@@ -375,6 +375,23 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   пустым содержимым идёт прямо, `turn` — по кругу.
 - Дальше: M4 двери/interior.
 
+### Stage 5 M4: двери и interior (2026-11-10)
+
+- `convert_area.py --interior <cell>`: `interior.f3m` (F3M1) +
+  `interior.game` (G5M). Для салуна 2,79 МиБ / 123 shape; `--signatures`
+  и `--center/--radius` оставляют входную часть.
+- `interact.c`: луч 128 units по AABB дверей, prompt «A: open» на нижнем
+  экране. `A` → fade 12 кадров → загрузка второго мира → игрок в
+  `XTEL.dest_pos`/`dest_yaw+π`, 30 кадров cooldown/settle.
+- Дверные bhk-боксы не пишутся в collision. `resolve_floors` — отдельный
+  проход по горизонтальным треугольникам после статики; обнуляет `vel.z`.
+- Проверено в Azahar: цикл `салун ↔ улица` несколько раз, `grounded 1`,
+  `interior 1/0`, linear free ~1,9 МиБ, без падений.
+- **V-flip:** UV больше не инвертируются по умолчанию (top-left origin
+  PICA200/tex3ds); `--flip-v` — legacy opt-in, `--no-flip-v` — no-op.
+  Ассеты пересобраны; это исправляет перевёрнутые плакаты/надписи.
+- Дальше: M5 HUD/crosshair, M6 железо.
+
 ## 5. Следующие шаги
 
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий

@@ -19,12 +19,14 @@ static F3mCell s_resident[F3M_MAX_CELLS];
 static bool s_defer_logged[F3M_MAX_CELLS];
 static int s_count;
 static int s_radius = 1;
+static bool s_single;
 
 void stream_init(void)
 {
     memset(s_resident, 0, sizeof s_resident);
     memset(s_defer_logged, 0, sizeof s_defer_logged);
     s_count = f3m_cell_count();
+    s_single = !f3m_streaming();
 }
 
 int stream_resident_count(void)
@@ -52,6 +54,34 @@ bool stream_cell_resident(int gx, int gy)
 
 void stream_update(const float eye[3])
 {
+    if (s_single)
+    {
+        if (s_count <= 0 || s_resident[0].loaded || s_resident[0].failed)
+            return;
+        F3mCell* meta = f3m_cell(0);
+        if (!meta) return;
+        if (linearSpaceFree() < (size_t)meta->size + 256 * 1024)
+        {
+            if (!s_defer_logged[0])
+            {
+                plat_log("stream: defer single cell (%ld bytes, linear free %u)\n",
+                         meta->size, (unsigned)linearSpaceFree());
+                s_defer_logged[0] = true;
+            }
+            return;
+        }
+        s_defer_logged[0] = false;
+        if (f3m_load_cell_into(0, &s_resident[0]))
+            plat_log("stream: load single cell '%s' (linear free %u)\n",
+                     s_resident[0].name, (unsigned)linearSpaceFree());
+        else
+        {
+            plat_log("stream: failed to load single cell\n");
+            s_resident[0].failed = true;
+        }
+        return;
+    }
+
     int cgx = (int)floorf(eye[0] / 4096.0f);
     int cgy = (int)floorf(eye[1] / 4096.0f);
 
@@ -147,5 +177,7 @@ void stream_free(void)
     for (int i = 0; i < F3M_MAX_CELLS; ++i)
         f3m_unload_cell(&s_resident[i]);
     memset(s_resident, 0, sizeof s_resident);
+    memset(s_defer_logged, 0, sizeof s_defer_logged);
     s_count = 0;
+    s_single = false;
 }

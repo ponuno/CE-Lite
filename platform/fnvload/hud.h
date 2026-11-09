@@ -13,7 +13,7 @@ extern "C" {
 void hud_init(void);
 void hud_update(const float pos[3], float yaw_deg, bool grounded,
                 bool crouched, bool running, int resident, int frames,
-                float fps, unsigned linear_free);
+                float fps, unsigned linear_free, const char* prompt);
 
 #ifdef __cplusplus
 }

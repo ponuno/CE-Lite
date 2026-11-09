@@ -283,6 +283,25 @@ bool game_data_load(const char* path)
                  si, (unsigned)scene->form_id, scene->grid_x, scene->grid_y,
                  scene->cell_count, doors, shapes, scene->spawn[0],
                  scene->spawn[1], scene->spawn[2], scene->spawn_yaw);
+        for (int ci = 0; ci < scene->cell_count; ++ci)
+        {
+            G5mCell* cell = &scene->cells[ci];
+            int boxes = 0, meshes = 0, verts = 0, tris = 0;
+            for (int shi = 0; shi < cell->shape_count; ++shi)
+            {
+                G5mShape* shape = &cell->shapes[shi];
+                if (shape->type == G5M_SHAPE_BOX) ++boxes;
+                else if (shape->type == G5M_SHAPE_TRIANGLE_MESH)
+                {
+                    ++meshes;
+                    verts += shape->vertex_count;
+                    tris += shape->index_count / 3;
+                }
+            }
+            plat_log("game: cell %d,%d: %d shapes (%d box, %d mesh, "
+                     "%d verts, %d tris)\n", cell->gx, cell->gy,
+                     cell->shape_count, boxes, meshes, verts, tris);
+        }
     }
     return true;
 }

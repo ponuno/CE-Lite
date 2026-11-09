@@ -49,6 +49,29 @@
   Azahar: Goodsprings, 7 resident, linear free ~1,9 МиБ, FPS ~20 при
   100% CPU (финальная площадь больше прежней 3×3).
 
+### Stage 5 M4 (2026-11-10, двери и interior)
+
+- `convert_area.py --interior <cell>` собирает `interior.f3m` (F3M1) +
+  `interior.game` (G5M interior-сцена). Для салуна: `GSProspectorSaloonInterior`,
+  `--center 470,492 --radius 800 --signatures STAT,FURN,DOOR,ACTI,CONT,TERM`,
+  `interior.f3m` 2,79 МиБ, `interior.game` 110 254 байта, 123 shapes.
+- `interact.c`: луч из камеры 128 units по AABB дверей; prompt «A: open»
+  на нижнем экране; `A` запускает fade (12 кадров), загрузку второго мира
+  и постановку игрока в `XTEL.dest_pos`/`dest_yaw+π`.
+- `game.c`: exterior `area.f3m` ↔ interior `interior.f3m`; после перехода
+  30 кадров cooldown и settle. Дверные bhk-боксы исключены из collision.
+- `resolve_floors`: отдельный проход по горизонтальным треугольникам после
+  статики; обнуляет `vel.z`, поэтому игрок стоит на полу интерьера.
+- Проверено в Azahar: цикл `салун ↔ улица` несколько раз,
+  `interior 1/0`, `grounded 1`, без падений и утечек; linear free
+  ~1,9 МиБ после каждого перехода.
+- **V-flip:** PICA200/tex3ds используют top-left origin, поэтому UV больше
+  не инвертируются по умолчанию. `--flip-v` — legacy opt-in,
+  `--no-flip-v` — deprecated no-op. Ассеты пересобраны; это должно
+  исправить перевёрнутые плакаты/надписи.
+- Сборка `2026-11-09T23:46:33Z-3fbb48a0101b`, `fnvload.3dsx` SHA256
+  `F6A142B209F376A264A32B605A449A512FC1FFE052C19481C1BB6045BAEE0785`.
+
 ## Cell pipeline (2026-11-09, stage 4 рисует настоящую ячейку)
 
 - Добавлен офлайн-путь «ESM → NIF → F3M1»:

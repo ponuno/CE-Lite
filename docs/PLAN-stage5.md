@@ -270,5 +270,13 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
 - **Данные для M4 готовы:** `XTEL` читается, двери пишутся в
   `area.game` (14 дверей в Goodsprings 3×3, включая persistent-дверь
   салуна `0x0010901D` → interior `0x00108BD6`).
-- **Дальше:** M4 `interact.c`, fade, `interior.f3m`/`interior.game` и
-  дверной цикл; M5 crosshair/HUD; M6 сборка и прогон на New 3DS.
+- **M4 выполнен (двери/interior):** `convert_area.py --interior` собирает
+  `interior.f3m` + `interior.game`; `interact.c` — луч/AABB, prompt,
+  fade; `game.c` переключает exterior ↔ interior и ставит игрока в
+  `XTEL.dest_pos`. Проверено в Azahar: цикл салун ↔ улица несколько раз,
+  `grounded 1`, linear free ~1,9 МиБ. Дверные bhk-боксы исключены из
+  collision; `resolve_floors` обнуляет `vel.z` на полу.
+- **V-flip исправлен:** UV больше не инвертируются по умолчанию
+  (PICA200/tex3ds top-left origin); `--flip-v` — legacy opt-in. Это должно
+  исправить перевёрнутые плакаты и надписи.
+- **Дальше:** M5 crosshair/HUD; M6 сборка и прогон на New 3DS.

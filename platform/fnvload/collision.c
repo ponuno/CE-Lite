@@ -336,6 +336,71 @@ static bool resolve_mesh(const G5mShape* shape, float pos[3], float radius,
     return moved;
 }
 
+static bool resolve_floors(float pos[3], float radius, float height)
+{
+    int gx = (int)floorf(pos[0] / 4096.0f);
+    int gy = (int)floorf(pos[1] / 4096.0f);
+    float best_z = -1e30f;
+    for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            const G5mCell* cell = game_data_find_cell(gx + dx, gy + dy);
+            if (!cell) continue;
+            for (int si = 0; si < cell->shape_count; ++si)
+            {
+                const G5mShape* shape = &cell->shapes[si];
+                if (shape->type != G5M_SHAPE_TRIANGLE_MESH)
+                    continue;
+                float center[3] = { pos[0], pos[1], pos[2] + height * 0.5f };
+                float half[3] = { radius, radius, height * 0.5f };
+                if (!aabb_overlap(center, half, shape->bounds))
+                    continue;
+                for (u32 t = 0; t + 2 < shape->index_count; t += 3)
+                {
+                    u32 i0 = shape->indices[t];
+                    u32 i1 = shape->indices[t + 1];
+                    u32 i2 = shape->indices[t + 2];
+                    if (i0 >= shape->vertex_count || i1 >= shape->vertex_count ||
+                        i2 >= shape->vertex_count)
+                        continue;
+                    const float* a = &shape->vertices[i0 * 3];
+                    const float* b = &shape->vertices[i1 * 3];
+                    const float* c = &shape->vertices[i2 * 3];
+                    float e1[3], e2[3], normal[3];
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        e1[i] = b[i] - a[i];
+                        e2[i] = c[i] - a[i];
+                    }
+                    cross3(e1, e2, normal);
+                    if (!normalize3(normal))
+                        continue;
+                    if (fabsf(normal[2]) <= 0.7f)
+                        continue;
+                    float p[3] = { pos[0], pos[1], pos[2] + 1.0f };
+                    float closest[3];
+                    closest_point_triangle(p, a, b, c, closest);
+                    if (closest[2] > pos[2] + 32.0f)
+                        continue;           /* floor above the player */
+                    if (closest[2] < pos[2] - 64.0f)
+                        continue;           /* floor far below */
+                    float ddx = pos[0] - closest[0];
+                    float ddy = pos[1] - closest[1];
+                    if (ddx * ddx + ddy * ddy > radius * radius)
+                        continue;
+                    if (closest[2] > best_z)
+                        best_z = closest[2];
+                }
+            }
+        }
+    if (best_z > -1e29f)
+    {
+        pos[2] = best_z + COLLISION_EPS;
+        return true;
+    }
+    return false;
+}
+
 static bool resolve_static(float pos[3], float radius, float height)
 {
     int gx = (int)floorf(pos[0] / 4096.0f);
@@ -391,6 +456,9 @@ void collision_move_capsule(float pos[3], float vel[3], float radius,
     pos[2] += vel[2] * dt;
 
     resolve_static(pos, radius, height);
+    bool on_floor = resolve_floors(pos, radius, height);
+    if (on_floor && vel[2] < 0.0f)
+        vel[2] = 0.0f;
 
     float ground;
     if (collision_terrain_height(pos[0], pos[1], &ground))
@@ -403,5 +471,5 @@ void collision_move_capsule(float pos[3], float vel[3], float radius,
             return;
         }
     }
-    *grounded = false;
+    *grounded = on_floor;
 }

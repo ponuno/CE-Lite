@@ -352,6 +352,12 @@ def find_spawn(esm: esm_mod.EsmFile, converted, override: str | None):
             if "playerstart" in edid:
                 return [ref.x, ref.y, ref.z + 32.0], ref.rz
     for item in converted:
+        if not item["cell"].is_interior:
+            continue
+        for ref in esm.refs(item["cell"]):
+            if ref.teleport is not None:
+                return [ref.x, ref.y, ref.z], ref.rz
+    for item in converted:
         cell = item["cell"]
         mesh = None
         for candidate in item["scene"]["meshes"]:
@@ -378,6 +384,8 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                   for index, item in enumerate(converted)}
     game_cells_by_grid = {}
     model_shapes: dict[str, list] = {}
+    is_interior_scene = bool(converted) and all(
+        item["cell"].is_interior for item in converted)
     for item in converted:
         cell = item["cell"]
         gx = cell.grid_x if cell.grid_x is not None else 0
@@ -406,13 +414,21 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
             form = esm.form(ref.base_id)
             if form is None or not form.model:
                 continue
+            if form.signature == "DOOR":
+                # Doors are interaction triggers; their collision boxes would
+                # block the doorway and push the player off the threshold.
+                continue
             model_key = form.model.replace("\\", "/").lower()
             if model_key not in used_models:
                 continue
-            rgx = math.floor(ref.x / esm_mod.CELL_SIZE)
-            rgy = math.floor(ref.y / esm_mod.CELL_SIZE)
-            if (rgx, rgy) != (gx, gy):
-                continue
+            if is_interior_scene:
+                if ref.cell_id != cell.form_id:
+                    continue
+            else:
+                rgx = math.floor(ref.x / esm_mod.CELL_SIZE)
+                rgy = math.floor(ref.y / esm_mod.CELL_SIZE)
+                if (rgx, rgy) != (gx, gy):
+                    continue
             if center is not None and radius > 0:
                 if math.hypot(ref.x - center[0], ref.y - center[1]) > radius:
                     continue
@@ -470,9 +486,17 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
             form = esm.form(ref.base_id)
             if form is None or form.signature != "DOOR":
                 continue
-            gx = math.floor(ref.x / esm_mod.CELL_SIZE)
-            gy = math.floor(ref.y / esm_mod.CELL_SIZE)
-            game_cell = game_cells_by_grid.get((gx, gy))
+            if is_interior_scene:
+                if ref.cell_id != cell.form_id:
+                    continue
+            else:
+                gx = math.floor(ref.x / esm_mod.CELL_SIZE)
+                gy = math.floor(ref.y / esm_mod.CELL_SIZE)
+                game_cell = game_cells_by_grid.get((gx, gy))
+                if game_cell is None:
+                    continue
+            if is_interior_scene:
+                game_cell = game_cells_by_grid.get((0, 0))
             if game_cell is None:
                 continue
             dest_ref = esm.ref(ref.teleport.dest_id)
@@ -515,6 +539,144 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
     return scene
 
 
+def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
+    """Build one interior cell into interior.f3m + interior.game."""
+    out = host_path(args.out)
+    cell = esm.find_cell(args.interior)
+    if cell is None:
+        print(f"error: cell {args.interior!r} not found", file=sys.stderr)
+        return 1
+    if not cell.is_interior:
+        print(f"error: {args.interior!r} is not an interior cell",
+              file=sys.stderr)
+        return 1
+    print(f"interior: {cell.edid} (0x{cell.form_id:08X}), "
+          f"refs {len(esm.refs(cell))}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    convert_cell_py = os.path.join(here, "convert_cell.py")
+    build = os.path.join(out, "_build")
+    os.makedirs(build, exist_ok=True)
+    cell_dir = os.path.join(build, safe_name(f"{cell.form_id:08X}"))
+    cmd = [sys.executable, convert_cell_py,
+           "--game", game_root, "--cell", f"0x{cell.form_id:08X}",
+           "--out", cell_dir,
+           "--max-texture", str(args.max_texture),
+           "--max-normal", str(args.max_normal)]
+    if args.esm:
+        cmd += ["--esm", host_path(args.esm)]
+    if args.center:
+        cmd += ["--center", args.center]
+    if args.radius:
+        cmd += ["--radius", str(args.radius)]
+    if args.max_refs:
+        cmd += ["--max-refs", str(args.max_refs)]
+    for value in args.include_ref:
+        cmd += ["--include-ref", value]
+    if args.signatures:
+        cmd += ["--signatures", args.signatures]
+    if args.skip_transparent:
+        cmd.append("--skip-transparent")
+    if args.skip_unlit:
+        cmd.append("--skip-unlit")
+    if args.no_normal_maps:
+        cmd.append("--no-normal-maps")
+    if args.no_textures:
+        cmd.append("--no-textures")
+    if args.flip_v:
+        cmd.append("--flip-v")
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        print(f"error: convert_cell.py exited {proc.returncode}",
+              file=sys.stderr)
+        return 1
+
+    scene_path = os.path.join(cell_dir, "cell.f3m")
+    report_path = os.path.join(cell_dir, "cell.json")
+    scene = f3m.read_f3m(scene_path)
+    with open(report_path, encoding="utf-8") as f:
+        report = json.load(f)
+    src_tex = os.path.join(cell_dir, "textures")
+    if os.path.isdir(src_tex):
+        shutil.copytree(src_tex, os.path.join(out, "textures"),
+                        dirs_exist_ok=True)
+    item = {"cell": cell, "scene": scene, "report": report,
+            "report_path": report_path}
+    meshes = convert_cell.group_meshes(scene["meshes"])
+    if not meshes:
+        print("error: interior scene has no geometry", file=sys.stderr)
+        return 1
+    lo, hi = f3m.compute_bounds(meshes)
+    try:
+        eye, yaw, pitch = convert_cell.parse_camera(args.camera, lo, hi)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    f3m_path = os.path.join(out, "interior.f3m")
+    game_path = os.path.join(out, "interior.game")
+    f3m.write_f3m(f3m_path, meshes, flip_v=args.flip_v,
+                  transparent_last=True)
+    with open(os.path.join(out, "camera.txt"), "w", encoding="utf-8") as f:
+        f.write(convert_cell.camera_text(eye, yaw, pitch))
+
+    spawn_pos, spawn_yaw = find_spawn(esm, [item], args.spawn)
+    game_files = None
+    if args.game_data and not args.no_collision:
+        game_files = GameFiles(game_root, quiet=True)
+        for warning in game_files.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+    game_report = {"enabled": False}
+    if args.game_data:
+        gscene = build_game_scene(
+            esm, [item], None, spawn_pos, spawn_yaw, [],
+            no_doors=args.no_doors, game=game_files,
+            no_collision=args.no_collision)
+        game_data.write_g5m(game_path, [gscene])
+        game_report = {
+            "enabled": True,
+            "file": "interior.game",
+            "bytes": os.path.getsize(game_path),
+            "cells": len(gscene.cells),
+            "doors": sum(len(c.doors) for c in gscene.cells),
+            "shapes": sum(len(c.shapes) for c in gscene.cells),
+            "triangles": sum(len(s.indices) // 3
+                             for c in gscene.cells for s in c.shapes),
+            "spawn": [round(v, 3) for v in gscene.spawn],
+            "spawn_yaw": round(gscene.spawn_yaw, 6),
+        }
+        print(f"wrote {game_path}: {game_report['bytes']} bytes, "
+              f"{game_report['cells']} cells, {game_report['doors']} doors, "
+              f"{game_report['shapes']} shapes, "
+              f"{game_report['triangles']} collision triangles")
+    else:
+        print("game data: skipped (use --game-data)")
+
+    stats = convert_cell.scene_stats(meshes)
+    manifest = {
+        "cell": cell.edid,
+        "form_id": f"0x{cell.form_id:08X}",
+        "interior": True,
+        "scene": stats,
+        "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
+        "spawn": {"pos": list(spawn_pos), "yaw": spawn_yaw},
+        "game": game_report,
+        "errors": report.get("errors", []),
+        "missing_textures": report.get("missing_textures", []),
+        "missing_normals": report.get("missing_normals", []),
+        "files": {"scene": "interior.f3m", "camera": "camera.txt",
+                  **({"game": "interior.game"} if args.game_data else {})},
+    }
+    with open(os.path.join(out, "interior.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(manifest, f, indent=1, sort_keys=True)
+    if not args.keep_temp:
+        shutil.rmtree(build, ignore_errors=True)
+    print(f"wrote {f3m_path}: {os.path.getsize(f3m_path)} bytes, "
+          f"{stats['batches']} batches, {stats['vertices']} vertices, "
+          f"{stats['triangles']} triangles")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Convert an exterior Fallout NV area into one F3M1 scene.")
@@ -525,6 +687,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="master file (default: <game>/Data/FalloutNV.esm)")
     ap.add_argument("--cell", default=None,
                     help="centre exterior cell EDID/FormID (defines the world)")
+    ap.add_argument("--interior", default=None,
+                    help="build one interior cell into interior.f3m + "
+                         "interior.game (stage 5 M4)")
     ap.add_argument("--center", default=None,
                     help="centre x,y in world units (overrides the cell centre)")
     ap.add_argument("--world", default=None,
@@ -540,6 +705,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-ref", action="append", default=[],
                     help="force-include a REFR form ID in every cell "
                          "(repeatable), e.g. a persistent building/door")
+    ap.add_argument("--signatures", default=None,
+                    help="comma-separated base-form signatures for "
+                         "convert_cell (e.g. STAT,FURN,DOOR,ACTI,CONT,TERM)")
     ap.add_argument("--skip-transparent", action="store_true")
     ap.add_argument("--skip-unlit", action="store_true")
     ap.add_argument("--no-normal-maps", action="store_true")
@@ -578,7 +746,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lod-z-offset", type=float, default=16.0,
                     help="push LOD this far below high-res terrain (default 16)")
     ap.add_argument("--no-textures", action="store_true")
-    ap.add_argument("--no-flip-v", action="store_true")
+    ap.add_argument("--flip-v", action="store_true",
+                    help="flip texture V coordinates (legacy; default: no flip)")
+    ap.add_argument("--no-flip-v", action="store_true",
+                    help="deprecated no-op; V is no longer flipped by default")
     ap.add_argument("--camera", default="auto",
                     help="'auto' or x,y,z,yaw,pitch for the merged scene")
     ap.add_argument("--keep-temp", action="store_true",
@@ -594,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"ESM not found: {esm_path}")
 
     esm = esm_mod.EsmFile(esm_path)
+    if args.interior:
+        return convert_interior(args, esm, game)
     if args.cell:
         cell = esm.find_cell(args.cell)
         if cell is None:
@@ -658,6 +831,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd += ["--max-refs", str(args.max_refs)]
         for value in args.include_ref:
             cmd += ["--include-ref", value]
+        if args.signatures:
+            cmd += ["--signatures", args.signatures]
         if args.skip_transparent:
             cmd.append("--skip-transparent")
         if args.skip_unlit:
@@ -672,8 +847,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd += ["--water-alpha", str(args.water_alpha)]
         if args.no_textures:
             cmd.append("--no-textures")
-        if args.no_flip_v:
-            cmd.append("--no-flip-v")
+        if args.flip_v:
+            cmd.append("--flip-v")
         print(f"[{index + 1}/{len(cells)}] {cell.edid or hex(cell.form_id)}")
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
@@ -785,14 +960,14 @@ def main(argv: list[str] | None = None) -> int:
                 "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
                 "meshes": lod_meshes,
             })
-        f3m.write_f3m2(area_path, stream_cells, flip_v=not args.no_flip_v,
+        f3m.write_f3m2(area_path, stream_cells, flip_v=args.flip_v,
                        transparent_last=True)
     else:
         # Merge batches by material across cell boundaries: terrain cells
         # share a texture, props repeat, so this cuts draw calls without
         # changing geometry.
         meshes = convert_cell.group_meshes(meshes)
-        f3m.write_f3m(area_path, meshes, flip_v=not args.no_flip_v,
+        f3m.write_f3m(area_path, meshes, flip_v=args.flip_v,
                       transparent_last=True)
     with open(os.path.join(out, "camera.txt"), "w", encoding="utf-8") as f:
         f.write(convert_cell.camera_text(eye, yaw, pitch))

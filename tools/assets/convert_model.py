@@ -86,8 +86,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-normal-maps", action="store_true")
     ap.add_argument("--no-textures", action="store_true",
                     help="write the mesh only (untextured)")
+    ap.add_argument("--flip-v", action="store_true",
+                    help="flip texture V coordinates (legacy; default: no flip)")
     ap.add_argument("--no-flip-v", action="store_true",
-                    help="keep NIF V coordinates (debugging texture orientation)")
+                    help="deprecated no-op; V is no longer flipped by default")
     args = ap.parse_args(argv)
     args.game = host_path(args.game)
     args.out = host_path(args.out)
@@ -152,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(args.out, exist_ok=True)
     out_path = os.path.join(args.out, "scene.f3m")
     lo, hi = f3m.write_f3m(out_path, scene.meshes,
-                           flip_v=not args.no_flip_v)
+                           flip_v=args.flip_v)
     manifest = {
         "source": args.nif,
         "archive": os.path.basename(archive) if archive else None,

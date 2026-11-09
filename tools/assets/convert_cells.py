@@ -57,7 +57,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="deprecated no-op; unlit geometry is included by default")
     ap.add_argument("--no-normal-maps", action="store_true")
     ap.add_argument("--no-textures", action="store_true")
-    ap.add_argument("--no-flip-v", action="store_true")
+    ap.add_argument("--flip-v", action="store_true",
+                    help="flip texture V coordinates (legacy; default: no flip)")
+    ap.add_argument("--no-flip-v", action="store_true",
+                    help="deprecated no-op; V is no longer flipped by default")
     ap.add_argument("--keep-temp", action="store_true",
                     help="keep per-cell cell.f3m/cell.json in <out>/_build")
     args = ap.parse_args(argv)
@@ -99,8 +102,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.append("--no-normal-maps")
         if args.no_textures:
             cmd.append("--no-textures")
-        if args.no_flip_v:
-            cmd.append("--no-flip-v")
+        if args.flip_v:
+            cmd.append("--flip-v")
         print(f"[{index + 1}/{len(cells)}] {cell}")
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
@@ -147,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     cells_path = os.path.join(out, "cells.f3m")
-    f3m.write_f3m2(cells_path, packed, flip_v=not args.no_flip_v)
+    f3m.write_f3m2(cells_path, packed, flip_v=args.flip_v)
     manifest = {
         "cell_count": len(packed),
         "cells": manifest_cells,

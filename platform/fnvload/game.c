@@ -1,8 +1,8 @@
 /* Stage 5 fixed-step game loop.
  *
- * This is deliberately a vertical slice: stream the converted exterior area,
- * keep the player on the G5M terrain, draw first person and print the debug
- * HUD.  Doors, static collision and prompts arrive in M3/M4.
+ * M4 adds door interaction and a two-world slice: exterior area.f3m and
+ * interior.f3m.  The player activates a door with A; a short black fade hides
+ * the streaming/scene reload, then the player is placed at the XTEL dest.
  */
 
 #include <3ds.h>
@@ -19,8 +19,16 @@
 #include "collision.h"
 #include "player.h"
 #include "hud.h"
+#include "interact.h"
 
 #define FIXED_DT (1.0f / 60.0f)
+#define FADE_FRAMES 12
+#define DOOR_COOLDOWN 30
+
+#define EXTERIOR_SCENE "sdmc:/3ds/fnvviewer/area.f3m"
+#define EXTERIOR_GAME  "sdmc:/3ds/fnvviewer/area.game"
+#define INTERIOR_SCENE "sdmc:/3ds/fnvviewer/interior.f3m"
+#define INTERIOR_GAME  "sdmc:/3ds/fnvviewer/interior.game"
 
 static bool autoplay(void)
 {
@@ -47,6 +55,24 @@ static bool autoplay_turn(void)
         {
             char buf[32] = {0};
             if (fgets(buf, sizeof buf, f) && strstr(buf, "turn"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
+static bool autoplay_look(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "look"))
                 v = 1;
             fclose(f);
         }
@@ -91,6 +117,72 @@ static void setup_screens(void)
              old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
 }
 
+static bool load_world(const char* scene_path, const char* game_path,
+                       const char* asset_root, bool interior,
+                       bool use_spawn_file, const float* override_pos,
+                       float override_yaw, Player* player,
+                       const G5mScene** out_scene)
+{
+    (void)interior;
+    stream_free();
+    f3m_free_scene();
+    game_data_free();
+    if (!game_data_load(game_path))
+        return false;
+    if (game_data_scene_count() == 0)
+    {
+        plat_log("game: no scenes in %s\n", game_path);
+        game_data_free();
+        return false;
+    }
+    if (!f3m_load_scene(scene_path, asset_root))
+    {
+        f3m_free_scene();
+        game_data_free();
+        return false;
+    }
+    stream_init();
+    const G5mScene* scene = game_data_scene(0);
+    float spawn[3] = { scene->spawn[0], scene->spawn[1], scene->spawn[2] };
+    float yaw = scene->spawn_yaw;
+    if (override_pos)
+    {
+        spawn[0] = override_pos[0];
+        spawn[1] = override_pos[1];
+        spawn[2] = override_pos[2];
+        yaw = override_yaw;
+    }
+    else if (use_spawn_file)
+        read_spawn_override(spawn, &yaw);
+    if (spawn[2] <= 0.0f)
+        snap_to_ground(spawn);
+    player_init(player, spawn, yaw);
+    float eye[3];
+    player_eye(player, eye);
+    stream_update(eye);
+    if (stream_resident_count() == 0)
+    {
+        plat_log("game: no resident cells in %s\n", scene_path);
+        stream_free();
+        f3m_free_scene();
+        game_data_free();
+        return false;
+    }
+    plat_log("game: world %s: spawn %.1f %.1f %.1f yaw %.3f, resident %d, "
+             "linear free %u\n", scene_path, spawn[0], spawn[1], spawn[2],
+             yaw, stream_resident_count(), (unsigned)linearSpaceFree());
+    *out_scene = scene;
+    return true;
+}
+
+static void draw_black(C3D_RenderTarget* target)
+{
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(target);
+    C3D_FrameEnd(0);
+}
+
 int game_run(const char* scene_path, const char* game_path,
              const char* asset_root, int max_frames)
 {
@@ -98,74 +190,36 @@ int game_run(const char* scene_path, const char* game_path,
     plat_log("game: stage 5 scene %s, data %s\n", scene_path, game_path);
     setup_screens();
 
-    if (!game_data_load(game_path))
-        return -1;
-    if (game_data_scene_count() == 0)
-    {
-        plat_log("game: no scenes in %s\n", game_path);
-        game_data_free();
-        return -1;
-    }
-    const G5mScene* scene = game_data_scene(0);
-
     C3D_RenderTarget* target = NULL;
     if (!f3m_gpu_init(&target))
-    {
-        game_data_free();
         return -1;
-    }
-    if (!f3m_load_scene(scene_path, asset_root))
-    {
-        f3m_free_scene();
-        f3m_gpu_shutdown(target);
-        game_data_free();
-        return -1;
-    }
-    if (!f3m_streaming())
-    {
-        plat_log("game: %s is not an F3M2 streaming scene\n", scene_path);
-        f3m_free_scene();
-        f3m_gpu_shutdown(target);
-        game_data_free();
-        return -1;
-    }
 
-    float spawn[3] = { scene->spawn[0], scene->spawn[1], scene->spawn[2] };
-    float spawn_yaw = scene->spawn_yaw;
-    read_spawn_override(spawn, &spawn_yaw);
-    if (spawn[2] <= 0.0f)
-        snap_to_ground(spawn);
     Player player;
-    player_init(&player, spawn, spawn_yaw);
-    stream_init();
-    float eye[3];
-    player_eye(&player, eye);
-    stream_update(eye);
-    if (stream_resident_count() == 0)
+    const G5mScene* scene = NULL;
+    bool interior = false;
+    if (!load_world(scene_path, game_path, asset_root, false, true, NULL, 0.0f,
+                    &player, &scene))
     {
-        plat_log("game: no resident cells around spawn\n");
-        stream_free();
-        f3m_free_scene();
         f3m_gpu_shutdown(target);
-        game_data_free();
         return -1;
     }
-
-    plat_log("game: spawn %.1f %.1f %.1f yaw %.3f, resident %d, "
-             "linear free %u\n", spawn[0], spawn[1], spawn[2],
-             spawn_yaw, stream_resident_count(),
-             (unsigned)linearSpaceFree());
 
     int frames = 0;
-    int hud_frames = 0;
     bool auto_play = autoplay();
     bool auto_turn = autoplay_turn();
+    bool auto_look = autoplay_look();
     if (auto_play && max_frames <= 0) max_frames = 1800;
     if (auto_play) plat_log("game: autoplay.txt found: walking forward (max %d frames)\n", max_frames);
     unsigned long long freq = os_tick_freq();
     unsigned long long last = os_ticks();
     float accum = 0.0f;
     float fps = 0.0f;
+    int transition = 0;
+    int transition_frames = 0;
+    int door_cooldown = DOOR_COOLDOWN;
+    int settle_frames = 0;
+    float pending_pos[3] = { 0.0f, 0.0f, 0.0f };
+    float pending_yaw = 0.0f;
 
     while (aptMainLoop())
     {
@@ -177,21 +231,88 @@ int game_run(const char* scene_path, const char* game_path,
 
         if (auto_play)
         {
-            held |= KEY_CPAD_UP;
-            if (auto_turn && (frames % 240) < 120)
+            if (auto_look)
                 held |= KEY_CSTICK_RIGHT;
+            else
+            {
+                held |= KEY_CPAD_UP;
+                if (auto_turn && (frames % 240) < 120)
+                    held |= KEY_CSTICK_RIGHT;
+            }
+            if ((frames % 120) == 0)
+                down |= KEY_A;
         }
-
-        circlePosition pad;
-        hidCircleRead(&pad);
-        float pad_x = (float)pad.dx / 156.0f;
-        float pad_y = (float)pad.dy / 156.0f;
 
         unsigned long long now = os_ticks();
         float dt = freq ? (float)((double)(now - last) / (double)freq) : 0.0f;
         last = now;
         if (dt > 0.25f) dt = 0.25f;
+
+        if (transition == 1)
+        {
+            draw_black(target);
+            ++frames;
+            ++transition_frames;
+            if (transition_frames >= FADE_FRAMES)
+            {
+                bool to_interior = !interior;
+                const char* next_scene = to_interior ? INTERIOR_SCENE
+                                                     : EXTERIOR_SCENE;
+                const char* next_game = to_interior ? INTERIOR_GAME
+                                                    : EXTERIOR_GAME;
+                plat_log("game: door -> %s (%.1f %.1f %.1f yaw %.3f)\n",
+                         next_scene, pending_pos[0], pending_pos[1],
+                         pending_pos[2], pending_yaw);
+                char prev_scene[512], prev_game[512];
+                snprintf(prev_scene, sizeof prev_scene, "%s", interior
+                         ? INTERIOR_SCENE : EXTERIOR_SCENE);
+                snprintf(prev_game, sizeof prev_game, "%s", interior
+                         ? INTERIOR_GAME : EXTERIOR_GAME);
+                float prev_pos[3] = { player.pos[0], player.pos[1],
+                                      player.pos[2] };
+                float prev_yaw = player.yaw;
+                const G5mScene* next_scene_data = NULL;
+                if (load_world(next_scene, next_game, asset_root, to_interior,
+                               false, pending_pos, pending_yaw, &player,
+                               &next_scene_data))
+                {
+                    scene = next_scene_data;
+                    interior = to_interior;
+                    door_cooldown = DOOR_COOLDOWN;
+                    settle_frames = 30;
+                    plat_log("game: transition complete, resident %d\n",
+                             stream_resident_count());
+                }
+                else
+                {
+                    plat_log("game: transition failed, reloading previous world\n");
+                    const G5mScene* prev_data = NULL;
+                    if (!load_world(prev_scene, prev_game, asset_root, interior,
+                                    false, prev_pos, prev_yaw, &player,
+                                    &prev_data))
+                    {
+                        plat_log("game: could not reload previous world\n");
+                        break;
+                    }
+                    scene = prev_data;
+                }
+                transition = 0;
+                transition_frames = 0;
+            }
+            continue;
+        }
+
         accum += dt;
+        if (settle_frames > 0)
+        {
+            held = 0;
+            down = 0;
+            --settle_frames;
+        }
+        circlePosition pad;
+        hidCircleRead(&pad);
+        float pad_x = (float)pad.dx / 156.0f;
+        float pad_y = (float)pad.dy / 156.0f;
         int steps = 0;
         while (accum >= FIXED_DT && steps < 4)
         {
@@ -200,14 +321,39 @@ int game_run(const char* scene_path, const char* game_path,
             ++steps;
         }
         if (steps == 4 && accum >= FIXED_DT)
-            accum = 0.0f;   /* do not accumulate a slow-motion backlog */
+            accum = 0.0f;
         if (player.pos[2] < -100000.0f)
         {
-            plat_log("game: fell out of the world, respawning\n");
-            player_init(&player, spawn, spawn_yaw);
+            plat_log("game: fell out of the world\n");
+            break;
+        }
+        if (door_cooldown > 0) --door_cooldown;
+
+        float eye[3];
+        player_eye(&player, eye);
+        float door_dist = 0.0f;
+        const G5mDoor* door = NULL;
+        if (door_cooldown == 0)
+            door = interact_find_door(scene, eye, player.yaw, player.pitch,
+                                      128.0f, &door_dist);
+        char prompt[64] = {0};
+        if (door)
+            snprintf(prompt, sizeof prompt, "%s",
+                     door->locked ? "Locked" : "A: open");
+        if (door && !door->locked && (down & KEY_A))
+        {
+            pending_pos[0] = door->dest_pos[0];
+            pending_pos[1] = door->dest_pos[1];
+            pending_pos[2] = door->dest_pos[2];
+            pending_yaw = door->dest_yaw + 3.14159265f;
+            transition = 1;
+            transition_frames = 0;
+            plat_log("game: activate door 0x%08X -> %.1f %.1f %.1f yaw %.3f\n",
+                     (unsigned)door->form_id, pending_pos[0], pending_pos[1],
+                     pending_pos[2], pending_yaw);
+            continue;
         }
 
-        player_eye(&player, eye);
         stream_update(eye);
 
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -221,25 +367,22 @@ int game_run(const char* scene_path, const char* game_path,
         if (dt > 0.0f)
             fps = fps * 0.9f + (1.0f / dt) * 0.1f;
         if ((frames % 15) == 0)
-        {
             hud_update(player.pos, player.yaw * (180.0f / 3.14159265f),
                        player.grounded, player.crouched, player.running,
                        stream_resident_count(), frames, fps,
-                       (unsigned)linearSpaceFree());
-            ++hud_frames;
-        }
+                       (unsigned)linearSpaceFree(),
+                       prompt[0] ? prompt : NULL);
         if ((frames % 300) == 0)
             plat_log("game: frame %d pos %.1f %.1f %.1f, grounded %d, "
-                     "resident %d, linear free %u\n",
+                     "resident %d, interior %d, linear free %u\n",
                      frames, player.pos[0], player.pos[1], player.pos[2],
                      player.grounded ? 1 : 0, stream_resident_count(),
-                     (unsigned)linearSpaceFree());
+                     interior ? 1 : 0, (unsigned)linearSpaceFree());
     }
 
     plat_log("game: %d frames, pos %.1f %.1f %.1f, linear free %u -> %u\n",
              frames, player.pos[0], player.pos[1], player.pos[2],
              (unsigned)linear_before, (unsigned)linearSpaceFree());
-    (void)hud_frames;
     stream_free();
     f3m_free_scene();
     f3m_gpu_shutdown(target);

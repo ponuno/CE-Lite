@@ -363,6 +363,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-ref", action="append", default=[],
                     help="force-include a REFR form ID (repeatable) even if "
                          "it is outside --radius/--max-refs or persistent")
+    ap.add_argument("--signatures", default=None,
+                    help="comma-separated base-form signatures to keep, "
+                         "e.g. STAT,FURN,DOOR,ACTI,CONT,TERM")
     ap.add_argument("--radius", type=float, default=0.0,
                     help="keep references within this distance of the centre")
     ap.add_argument("--center", default=None,
@@ -389,8 +392,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not convert or reference normal maps")
     ap.add_argument("--no-textures", action="store_true",
                     help="write the mesh without converting textures")
+    ap.add_argument("--flip-v", action="store_true",
+                    help="flip texture V coordinates (legacy; default: no flip)")
     ap.add_argument("--no-flip-v", action="store_true",
-                    help="keep NIF texture V coordinates (debugging)")
+                    help="deprecated no-op; V is no longer flipped by default")
     ap.add_argument("--dry-run", action="store_true",
                     help="parse and report, but write nothing")
     args = ap.parse_args(argv)
@@ -401,6 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = host_path(args.out)
     if not os.path.isfile(esm_path):
         ap.error(f"ESM not found: {esm_path}")
+    signatures = None
+    if args.signatures:
+        signatures = {s.strip().upper() for s in args.signatures.split(",")
+                      if s.strip()}
 
     print(f"ESM: {esm_path}")
     esm = esm_mod.EsmFile(esm_path)
@@ -416,12 +425,15 @@ def main(argv: list[str] | None = None) -> int:
 
     refs = esm.refs(cell)
     skipped = {"missing form": 0, "actor": 0, "marker": 0, "no model": 0,
-               "outside radius": 0, "limit": 0}
+               "outside radius": 0, "limit": 0, "signature": 0}
     candidates = []
     for ref in refs:
         form = esm.form(ref.base_id)
         if form is None:
             skipped["missing form"] += 1
+            continue
+        if signatures is not None and form.signature not in signatures:
+            skipped["signature"] += 1
             continue
         if form.is_actor:
             skipped["actor"] += 1
@@ -699,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
     f3m_path = os.path.join(out_dir, "cell.f3m")
     if not args.dry_run:
         os.makedirs(out_dir, exist_ok=True)
-        f3m.write_f3m(f3m_path, batches, flip_v=not args.no_flip_v,
+        f3m.write_f3m(f3m_path, batches, flip_v=args.flip_v,
                       transparent_last=True)
         f3m_size = os.path.getsize(f3m_path)
         with open(os.path.join(out_dir, "camera.txt"), "w", encoding="utf-8") as f:

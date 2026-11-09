@@ -65,13 +65,19 @@ make
 - Управление: circle pad — ходьба, C-stick/D-pad — обзор, B — прыжок,
   X — присед, Y — бег/шаг, START — выход. Нижний экран — отладочный HUD
   (FPS, позиция, resident cells, linear free).
-- В этой итерации коллизия — terrain heightfield + bhk static shapes
-  (`G5M`): OBB против AABB игрока и triangle mesh (sphere samples), двери
-  (`XTEL`) уже пишутся в `area.game`. Интерактивные двери и interior —
-  следующая веха M4.
+- В этой итерации работают terrain heightfield + bhk static shapes
+  (`G5M`), двери (`XTEL`) и переход exterior ↔ interior: луч 128 units,
+  prompt «A: open» на нижнем экране, короткий чёрный fade, загрузка
+  `interior.f3m`/`interior.game` и возврат через дверь. Дверные bhk-боксы
+  в коллизию не пишутся, чтобы не блокировать проём.
+- `sdmc:/3ds/fnvviewer/interior.f3m` + `interior.game` собираются
+  `convert_area.py --interior <cell> --game-data`.
 - `sdmc:/3ds/fnv/spawn.txt` — отладочный override spawn: `x y z yaw_deg`.
-- `autoplay.txt` с пустым содержимым идёт прямо; слово `turn` включает
-  старое движение по кругу.
+- `autoplay.txt`: пустой — идёт прямо, `turn` — по кругу, `look` — стоит
+  и вращается (удобно для дверного цикла), A нажимается каждые 120 кадров.
+- V-координаты текстур больше **не** инвертируются по умолчанию
+  (PICA200/tex3ds используют top-left origin). `--flip-v` оставлен для
+  старых ассетов; `--no-flip-v` — deprecated no-op.
 
 ## Отладчик (Luma3DS 13.x, вместо фото экрана)
 Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).

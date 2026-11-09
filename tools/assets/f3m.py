@@ -259,7 +259,7 @@ def compute_tangents(vertices, normals, uvs, indices,
 
 # ---- writing ----------------------------------------------------------------
 
-def write_f3m(path: str, meshes, flip_v: bool = True,
+def write_f3m(path: str, meshes, flip_v: bool = False,
               transparent_last: bool = False) -> tuple[list[float], list[float]]:
     """Write ``meshes`` and return (bounds_min, bounds_max)."""
     batches = [m for m in meshes if m.vertices and m.indices]
@@ -312,7 +312,7 @@ def _write_mesh(f, mesh, flip_v: bool) -> None:
     f.write(struct.pack(f"<{len(mesh.indices)}H", *mesh.indices))
 
 
-def write_f3m2(path: str, cells, flip_v: bool = True,
+def write_f3m2(path: str, cells, flip_v: bool = False,
                transparent_last: bool = True) -> None:
     """Write several cells into one F3M2 container.
 
