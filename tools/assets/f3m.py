@@ -62,6 +62,7 @@ FLAG_UNLIT = 0x01
 FLAG_ALPHA_TEST = 0x02
 FLAG_TWO_SIDED = 0x04
 FLAG_TERRAIN = 0x08
+FLAG_WATER = 0x10
 ALPHA_SHIFT = 8          # bits 8..15: threshold
 ALPHA_FUNC_SHIFT = 16    # bits 16..19: Gamebryo test func + 1 (0 = legacy)
 ALPHA_FUNC_MASK = 0xF
@@ -117,6 +118,10 @@ class F3MMesh:
         return bool(self.flags & FLAG_TERRAIN)
 
     @property
+    def water(self):
+        return bool(self.flags & FLAG_WATER)
+
+    @property
     def alpha_threshold(self):
         return (self.flags >> ALPHA_SHIFT) & 0xFF
 
@@ -153,6 +158,8 @@ def _flags(mesh) -> int:
         flags |= FLAG_TWO_SIDED
     if getattr(mesh, "terrain", False):
         flags |= FLAG_TERRAIN
+    if getattr(mesh, "water", False):
+        flags |= FLAG_WATER
     return flags
 
 

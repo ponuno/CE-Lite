@@ -90,15 +90,24 @@ def build_esm() -> bytes:
 def build_exterior_esm() -> bytes:
     world_id = 0x000DA726
     cell_id = 0x000DAEBB
+    dry_cell_id = 0x000DAEBC
     stat_id = 0x000F2F64
     ltex_id = 0x00038A28
     txst_id = 0x00038A27
+    water_id = 0x00038A29
     tes4 = rec(b"TES4", 0, sub(b"HEDR", b"\x00" * 12))
     world = rec(b"WRLD", world_id, sub(b"EDID", b"WastelandNV\0"))
     cell = rec(b"CELL", cell_id,
                sub(b"EDID", b"Goodsprings\0") +
                sub(b"DATA", b"\x02") +
-               sub(b"XCLC", struct.pack("<iiI", -18, 0, 0)))
+               sub(b"XCLC", struct.pack("<iiI", -18, 0, 0)) +
+               sub(b"XCLW", struct.pack("<f", 3000.0)) +
+               sub(b"XCWT", struct.pack("<I", water_id)))
+    dry_cell = rec(b"CELL", dry_cell_id,
+                   sub(b"EDID", b"DryCell\0") +
+                   sub(b"DATA", b"\x02") +
+                   sub(b"XCLC", struct.pack("<iiI", -17, 0, 0)) +
+                   sub(b"XCLW", struct.pack("<f", esm.WATER_NONE)))
     stat = rec(b"STAT", stat_id,
                sub(b"EDID", b"TestRock\0") +
                sub(b"MODL", b"landscape\\rocks\\rock.nif\0"))
@@ -112,6 +121,11 @@ def build_exterior_esm() -> bytes:
     txst = rec(b"TXST", txst_id,
                sub(b"EDID", b"TestTextureSet\0") +
                sub(b"TX00", b"Landscape\\TestGround.dds\0"))
+    water = rec(b"WATR", water_id,
+                sub(b"EDID", b"NVCleanWater\0") +
+                sub(b"NNAM",
+                    b"Data\\Textures\\Water\\WastelandWaterPotomac.dds\0") +
+                sub(b"ANAM", b"\x32"))
     vhgt = (struct.pack("<f", 1000.0) + bytes([1]) * (33 * 33) + b"\0\0\0")
     land = rec(b"LAND", 0x000DB00E,
                sub(b"DATA", struct.pack("<I", 0)) +
@@ -119,8 +133,9 @@ def build_exterior_esm() -> bytes:
                sub(b"BTXT", struct.pack("<I", ltex_id) + b"\0\0\0\0"))
     world_children = grp(
         world_id, esm.GROUP_WORLD_CHILDREN,
-        stat + cell + grp(cell_id, esm.GROUP_CELL_TEMPORARY, ref + land))
-    return tes4 + world + ltex + txst + world_children
+        stat + cell + dry_cell +
+        grp(cell_id, esm.GROUP_CELL_TEMPORARY, ref + land))
+    return tes4 + world + ltex + txst + water + world_children
 
 
 class ExteriorTests(unittest.TestCase):
@@ -150,19 +165,62 @@ class ExteriorTests(unittest.TestCase):
         land = self.esm.land(cell)
         self.assertIsNotNone(land)
         self.assertEqual(len(land.heights), 33 * 33)
-        # offset * 8 + cumulative delta
+        # Row deltas are relative to the first vertex of the previous row:
+        # row 0 is 8001..8033, row 1 starts at 8002, ..., last row ends at 8065.
         self.assertAlmostEqual(land.heights[0], 8001.0)
-        self.assertAlmostEqual(land.heights[-1], 8000.0 + 33 * 33)
+        self.assertAlmostEqual(land.heights[32], 8033.0)
+        self.assertAlmostEqual(land.heights[33], 8002.0)
+        self.assertAlmostEqual(land.heights[-1], 8065.0)
         self.assertEqual(land.base_texture_id, 0x00038A28)
         self.assertEqual(land.texture_set_id, 0x00038A27)
         self.assertEqual(land.texture, "Landscape\\TestGround.dds")
+
+    def test_decode_vhgt_anchors_each_row_at_previous_first(self):
+        # First row: 1,2,3; second row: 10,20,30; the rest zeros.
+        deltas = [0] * (33 * 33)
+        deltas[0:3] = [1, 2, 3]
+        deltas[33:36] = [10, 20, 30]
+        payload = struct.pack("<f", 0.0) + bytes(
+            (d + 256) % 256 for d in deltas)
+        heights = esm.decode_vhgt(payload)
+        self.assertEqual(heights[0:4], [1.0, 3.0, 6.0, 6.0])
+        # Row 1 starts from row 0's first height (1), not its last (6).
+        self.assertEqual(heights[33:36], [11.0, 31.0, 61.0])
+
+    def test_water_type_and_height(self):
+        cell = self.esm.cell_by_edid("Goodsprings")
+        self.assertAlmostEqual(cell.water_height, 3000.0)
+        self.assertEqual(cell.water_type, 0x00038A29)
+        water = self.esm.water_type(cell)
+        self.assertIsNotNone(water)
+        self.assertEqual(water.edid, "NVCleanWater")
+        self.assertEqual(water.opacity, 0x32)
+        self.assertEqual(
+            water.texture,
+            "Data\\Textures\\Water\\WastelandWaterPotomac.dds")
+        self.assertEqual(self.esm.default_water_id, 0x00038A29)
+
+    def test_cell_without_water(self):
+        cell = self.esm.cell_by_edid("DryCell")
+        self.assertIsNone(cell.water_height)
+        self.assertIsNone(self.esm.water_type(cell))
+
+    def test_water_type_falls_back_to_default(self):
+        cell = esm.CellInfo(0x1234)
+        cell.water_height = 3000.0          # XCWT absent
+        water = self.esm.water_type(cell)
+        self.assertIsNotNone(water)
+        self.assertEqual(water.edid, "NVCleanWater")
 
     def test_cells_near_and_radius(self):
         cx, cy = -71680.0, 2048.0
         near = self.esm.cells_near(cx, cy, 2048.0, 0x000DA726)
         self.assertEqual([c.form_id for c in near], [0x000DAEBB])
+        self.assertEqual([c.form_id for c in
+                          self.esm.cells_near(cx, cy, 4096.0, 0x000DA726)],
+                         [0x000DAEBB, 0x000DAEBC])
         self.assertEqual(self.esm.cells_near(0.0, 0.0, 100.0, 0x000DA726), [])
-        self.assertEqual(self.esm.exterior_cells(0x000DA726), near)
+        self.assertEqual(len(self.esm.exterior_cells(0x000DA726)), 2)
 
 
 class EsmTests(unittest.TestCase):

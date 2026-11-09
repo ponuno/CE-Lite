@@ -25,6 +25,9 @@ make
   Удалите файл, чтобы вернуться к обычному запуску.
 - `sdmc:/3ds/fnvviewer/area.f3m` — exterior-кусок мира (F3M1), собирается
   `tools/assets/convert_area.py`; stage 4 предпочитает его остальным сценам.
+  В area уже входят terrain (исправленный VHGT), вода (`XCLW`/`XCWT`) и
+  level4 terrain LOD вокруг выбранных ячеек. Runtime рисует воду в
+  transparent-проходе и включает `GPU_REPEAT` для тайлящихся текстур.
 - `sdmc:/3ds/fnvviewer/cells.f3m` — несколько ячеек (F3M2). L/R переключают
   ячейки; в памяти держится только текущая. `sdmc:/3ds/fnv/autocycle.txt`
   переключает их каждые 240 кадров для unattended-прогонов.

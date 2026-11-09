@@ -98,6 +98,8 @@ def transform_mesh(mesh, matrix):
     out.two_sided = mesh.two_sided
     out.unlit = mesh.unlit
     out.terrain = getattr(mesh, "terrain", False)
+    out.water = getattr(mesh, "water", False)
+    out.lod = getattr(mesh, "lod", False)
     for v in mesh.vertices:
         out.vertices.append(nif_mod.transform_point(matrix, v))
     for n in mesh.normals:
@@ -126,7 +128,51 @@ def mesh_key(mesh) -> tuple:
     alpha = round(out_alpha(mesh), 3)
     blend = (int(mesh.blend_src), int(mesh.blend_dst))
     return (texture, alpha_mode, test, normal, bool(mesh.unlit),
-            bool(getattr(mesh, "terrain", False)), alpha, blend, color)
+            bool(getattr(mesh, "terrain", False)),
+            bool(getattr(mesh, "water", False)), alpha, blend, color)
+
+
+WATER_FALLBACK_TEXTURE = "Data\\Textures\\Water\\WastelandWaterPotomac.dds"
+
+
+def water_alpha(water, override: float | None = None) -> float:
+    """WATR.ANAM is the surface opacity in percent (50 = half transparent)."""
+    if override is not None:
+        return max(0.05, min(1.0, float(override)))
+    if water is not None and 0 < water.opacity <= 100:
+        return max(0.05, min(1.0, water.opacity / 100.0))
+    if water is not None and water.opacity > 100:
+        return max(0.05, min(1.0, water.opacity / 255.0))
+    return 0.55
+
+
+def water_mesh(cell, water, uv_scale: float = 8.0,
+               alpha: float | None = None):
+    """A flat water plane for one exterior cell (XCLW height).
+
+    The plane covers the whole cell; terrain above the water line occludes
+    it through the depth buffer, exactly like the game's water plane.
+    """
+    if cell.water_height is None or not cell.has_grid:
+        return None
+    x0, y0, x1, y1 = cell.bounds()
+    z = float(cell.water_height)
+    mesh = nif_mod.Mesh()
+    mesh.name = f"water_{cell.grid_x}_{cell.grid_y}"
+    mesh.texture = (water.texture if water and water.texture
+                    else WATER_FALLBACK_TEXTURE)
+    mesh.material_color = (0.55, 0.75, 0.85) if not (water and water.texture) \
+        else (1.0, 1.0, 1.0)
+    mesh.material_alpha = water_alpha(water, alpha)
+    mesh.alpha_blend = mesh.material_alpha < 0.999
+    mesh.two_sided = True
+    mesh.water = True
+    mesh.vertices = [(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)]
+    mesh.uvs = [(0.0, 0.0), (uv_scale, 0.0),
+                (uv_scale, uv_scale), (0.0, uv_scale)]
+    mesh.normals = [(0.0, 0.0, 1.0)] * 4
+    mesh.indices = [0, 1, 2, 0, 2, 3]
+    return mesh
 
 
 def land_mesh(land, cell, uv_scale: float = 16.0):
@@ -222,6 +268,8 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
             chunk.two_sided = mesh.two_sided
             chunk.unlit = mesh.unlit
             chunk.terrain = getattr(mesh, "terrain", False)
+            chunk.water = getattr(mesh, "water", False)
+            chunk.lod = getattr(mesh, "lod", False)
             chunks.append(chunk)
         chunk = chunks[-1]
         base = len(chunk.vertices)
@@ -246,6 +294,8 @@ def scene_stats(meshes) -> dict:
         "transparent": sum(1 for m in meshes if m.material_alpha < 0.999),
         "alpha_test": sum(1 for m in meshes if m.alpha_test),
         "unlit": sum(1 for m in meshes if m.unlit),
+        "water": sum(1 for m in meshes if getattr(m, "water", False)),
+        "lod": sum(1 for m in meshes if getattr(m, "lod", False)),
     }
 
 
@@ -309,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="add the exterior LAND heightmap as a terrain mesh")
     ap.add_argument("--land-uv", type=float, default=16.0,
                     help="terrain texture repeats per cell (default 16)")
+    ap.add_argument("--include-water", action="store_true",
+                    help="add the exterior XCLW water plane")
+    ap.add_argument("--water-uv", type=float, default=8.0,
+                    help="water texture repeats per cell (default 8)")
+    ap.add_argument("--water-alpha", type=float, default=None,
+                    help="override water opacity (0..1; default: WATR.ANAM)")
     ap.add_argument("--skip-unlit", action="store_true",
                     help="leave out BSShaderNoLighting geometry")
     ap.add_argument("--include-unlit", action="store_true",
@@ -399,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
         skipped["limit"] = len(candidates) - args.max_refs
         candidates = candidates[:args.max_refs]
 
-    if not candidates:
+    if not candidates and not (args.include_land or args.include_water):
         print("error: no renderable references after filtering", file=sys.stderr)
         return 1
 
@@ -488,6 +544,24 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 print(f"  land: {land.min_height():.0f}..{land.max_height():.0f}, "
                       f"texture={land.texture!r}")
+
+    water_report = None
+    if args.include_water and not cell.is_interior and cell.water_height is not None:
+        water = esm.water_type(cell)
+        mesh = water_mesh(cell, water, args.water_uv, args.water_alpha)
+        if mesh:
+            transformed.append(mesh)
+            water_report = {
+                "height": round(cell.water_height, 2),
+                "type": (f"0x{water.form_id:08X}" if water else None),
+                "type_edid": water.edid if water else None,
+                "texture": mesh.texture,
+                "alpha": round(mesh.material_alpha, 3),
+                "vertices": len(mesh.vertices),
+                "triangles": len(mesh.indices) // 3,
+            }
+            print(f"  water: {cell.water_height:.0f}, "
+                  f"texture={mesh.texture!r}, alpha={mesh.material_alpha:.2f}")
 
     if not transformed:
         print("error: no geometry after filtering", file=sys.stderr)
@@ -638,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
         ],
         "scene": stats,
         "land": land_report,
+        "water": water_report,
         "bounds_min": bounds_min,
         "bounds_max": bounds_max,
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},

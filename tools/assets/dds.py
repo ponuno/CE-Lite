@@ -161,12 +161,14 @@ def _decode_bc5(payload: bytes, w: int, h: int) -> Image:
 
 
 def _uncompressed(data: bytes, header: bytes, w: int, h: int) -> Image:
-    flags = struct.unpack_from("<I", header, 80)[0]
-    fourcc = header[84:88]
+    # ``header`` is the 124-byte DDS_HEADER, i.e. offsets are the DDS
+    # structure offsets minus the 4-byte magic.
+    flags = struct.unpack_from("<I", header, 76)[0]
+    fourcc = header[80:84]
     if flags & DDPF_FOURCC:
         raise DdsError(f"unsupported compressed format {fourcc!r}")
-    bits = struct.unpack_from("<I", header, 88)[0]
-    rmask, gmask, bmask, amask = struct.unpack_from("<IIII", header, 92)
+    bits = struct.unpack_from("<I", header, 84)[0]
+    rmask, gmask, bmask, amask = struct.unpack_from("<IIII", header, 88)
     if bits not in (24, 32):
         raise DdsError(f"unsupported uncompressed bit count {bits}")
     bpp = bits // 8

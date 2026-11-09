@@ -143,8 +143,9 @@ per cell:
 ```bash
 python tools/assets/convert_area.py \
     --game "D:/.../Fallout New Vegas enplczru" \
-    --cell Goodsprings --radius 1500 --max-refs 60 \
-    --out D:/fnv-area --max-texture 128 --max-normal 32
+    --cell Goodsprings --radius 3000 --max-refs 10 \
+    --out D:/fnv-area --max-texture 128 --max-normal 32 \
+    --lod-max-texture 64
 ```
 
 - центр задаётся exterior-ячейкой (`--cell`) или точкой `--center x,y`
@@ -155,23 +156,35 @@ python tools/assets/convert_area.py \
 - per-cell F3M1 сливаются в `area.f3m`, текстуры — в общий `textures/`;
 - камера по умолчанию смотрит на площадь сверху/со стороны, не eye-level.
 
-Земля: `LAND`/`VHGT` → сетка 33×33 на ячейку (128 юнитов), высота
-`offset*8 + сумма signed byte deltas`, нормали из высот, базовая текстура
-через `LTEX.TNAM → TXST.TX00`. `convert_area.py` включает terrain по
-умолчанию (`--no-land` отключает), `--land-uv` задаёт число повторов
-текстуры на ячейку (по умолчанию 16).
+Земля: `LAND`/`VHGT` → сетка 33×33 на ячейку (128 юнитов), нормали из высот,
+базовая текстура через `LTEX.TNAM → TXST.TX00`. Дельты VHGT накапливаются
+внутри строки, а первый vertex строки отсчитывается от первого vertex
+предыдущей строки (плоский `cumsum` искривлял рельеф). `--land-uv` задаёт
+число повторов текстуры на ячейку (по умолчанию 16).
 
-Соседние VHGT-сетки не всегда сходятся на границе, поэтому общие рёбра
-соседних terrain-мешей усредняются, а нормали пересчитываются. Полностью
-шов это не убирает (разные базовые текстуры/наклон), но вертикальных щелей
-нет.
+Соседние VHGT-сетки совпадают по форме общих рёбер, но имеют постоянный
+перепад высот (до ~1.9 тыс. юнитов), который сглаживается усреднением общих
+вершин (рёбер и углов) и пересчётом нормалей; после этого шов — 0 юнитов.
+Разные базовые текстуры на границе пока видны: `ATXT`/`VTXT`
+(дополнительные слои) не конвертируются.
 
-Stage 4 ищет `area.f3m` раньше `cells.f3m`. LOD и water пока не
-конвертируются; площадка ограничена выбранными ячейками.
-Ориентир по бюджету: Goodsprings `--radius 1500 --max-refs 60` с землёй
-даёт ~48 тыс. вершин / 90 тыс. треугольников и `area.f3m` ~2,7 МиБ;
-`--radius 3000 --max-refs 10` — ~62 тыс. вершин / 114 тыс. треугольников
-и ~3,4 МиБ (6 ячеек).
+Вода: `CELL.XCLW` (высота; `+FLT_MAX` = воды нет), `CELL.XCWT` → `WATR`
+(`NNAM` — текстура, `ANAM` — opacity); без `XCWT` используется
+`NVCleanWater`. Плоскость на высоте XCLW рисуется с alpha-blend, terrain выше
+неё перекрывает воду depth-тестом. `--no-water`, `--water-uv 8`,
+`--water-alpha` (override).
+
+LOD: level4-блоки `landscape\lod\<world>\<world>.level4.xN.yN.nif` (4×4
+ячейки) вокруг выбранной площади. Треугольники, целиком накрытые high-res
+ячейками, отбрасываются; LOD опускается на `--lod-z-offset 16`, чтобы не
+z-fighting'овать с terrain. Текстуры — ETC1, `--lod-max-texture 128`.
+`--no-lod`, `--lod-rings 1`, `--lod-max-blocks 24`.
+
+Stage 4 ищет `area.f3m` раньше `cells.f3m`. Бюджет площади — 5 МиБ файла и
+7 МиБ оценки GPU (линейная куча 8 МиБ). Goodsprings `--radius 1500
+--max-refs 60` с землёй даёт ~48 тыс. вершин / 90 тыс. треугольников и
+`area.f3m` ~2,7 МиБ; `--radius 3000 --max-refs 10` — 9 ячеек, 57 батчей,
+76 тыс. вершин / 163 тыс. треугольников, 4,3 МиБ (из них 12 LOD-блоков).
 
 ## NIF
 
@@ -247,6 +260,7 @@ per mesh:
     u32 vertex_count, u32 index_count
     f32 color[4]                  # RGB + alpha (alpha < 1 = transparent)
     u32 flags                     # bit0 unlit, bit1 alpha test, bit2 two-sided,
+                                  # bit3 terrain, bit4 water,
                                   # bits 8..15 alpha-test threshold,
                                   # bits 16..19 Gamebryo test func + 1,
                                   # bits 20..23 blend src + 1,
@@ -260,7 +274,9 @@ per mesh:
 ```
 
 `color[3] < 1.0` — alpha-blended batch: runtime рисует opaque первыми, затем
-transparent без записи depth. Blend source/dest берутся из `NiAlphaProperty`
+transparent без записи depth. В transparent-проходе water-батчи (bit4) идут
+первыми, остальное стекло/эффекты — поверх них. Blend source/dest берутся из
+`NiAlphaProperty`
 (включая аддитивные `SRC_ALPHA, ONE`). Alpha-test-биты применяются через
 `C3D_AlphaTest` с исходной Gamebryo test function и могут сочетаться с blend.
 Unlit-батчи рисуются без fixed-function lighting. Normal map подключается к
@@ -345,7 +361,9 @@ python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
 - NIF: только Bethesda 20.2.0.7 (BSVER 34, Fallout 3/NV); Havok, скины,
   анимации и частицы пропускаются по размеру блока.
 - MVP работает с одним `FalloutNV.esm`; DLC/моды и exterior-мир — следующие
-  этапы. Water, portals и LOD пока не реализованы.
+  этапы. Water/LOD level4 реализованы; portals, object LOD и streaming по
+  позиции камеры пока нет. Многослойная земля (`ATXT`/`VTXT`) не
+  конвертируется, поэтому швы по текстурам на границе ячеек видны.
 - Прозрачность без сортировки треугольников: transparent-батчи рисуются
   после opaque, поэтому возможны артефакты у пересекающегося стекла.
 - Normal maps — RGB8 ради точности. При `--max-normal 64` одна карта с
@@ -356,7 +374,8 @@ python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
 
 ## Следующий шаг
 
-1. Проверить новые материалы (`alpha test`, `unlit`, `normal maps`) на
-   New 3DS и сверить освещение с игрой.
-2. Exterior-ячейка и загрузка по радиусу.
+1. Прогнать Goodsprings 3×3 и Lake Mead на Azahar/New 3DS: швы terrain,
+   вода, стык high-res/LOD, расход линейной памяти.
+2. Streaming exterior по позиции камеры (F3M2-ячейки вместо одного
+   `area.f3m`) и free-fly камера для проверки.
 3. Instancing, если число draw calls начнёт мешать.

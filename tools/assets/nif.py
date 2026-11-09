@@ -151,6 +151,8 @@ class Mesh:
         self.two_sided = False
         self.unlit = False
         self.terrain = False
+        self.water = False
+        self.lod = False
         self.transform = identity()
 
 

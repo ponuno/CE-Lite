@@ -15,7 +15,7 @@
 #include "render_test.h"
 #include "meshview_shbin.h"
 
-#define MAX_MESHES 64
+#define MAX_MESHES 160
 #define MAX_CELLS 8
 #define CELL_NAME 64
 
@@ -31,6 +31,7 @@ typedef struct
 #define F3M_FLAG_UNLIT       0x01
 #define F3M_FLAG_ALPHA_TEST  0x02
 #define F3M_FLAG_TWO_SIDED   0x04
+#define F3M_FLAG_WATER       0x10
 #define F3M_ALPHA_SHIFT      8
 #define F3M_ALPHA_FUNC_SHIFT 16
 #define F3M_ALPHA_FUNC_MASK  0xF
@@ -52,6 +53,7 @@ typedef struct
     bool unlit;
     bool alpha_test;
     bool two_sided;
+    bool water;
     u8 alpha_threshold;
     u8 alpha_func;             /* Gamebryo test function */
     u8 blend_src, blend_dst;   /* Gamebryo AlphaFunction */
@@ -156,6 +158,8 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
     *has = true;
     C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
+    /* Terrain/water UVs tile across cells; Gamebryo textures wrap by default. */
+    C3D_TexSetWrap(tex, GPU_REPEAT, GPU_REPEAT);
     return t3x;
 }
 
@@ -224,6 +228,7 @@ static bool load_mesh(FILE* f, Mesh* m, const char* asset_root,
     m->unlit = (flags & F3M_FLAG_UNLIT) != 0;
     m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
     m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
+    m->water = (flags & F3M_FLAG_WATER) != 0;
     m->alpha_threshold = (u8)((flags >> F3M_ALPHA_SHIFT) & 0xFF);
     {
         u8 raw = (u8)((flags >> F3M_ALPHA_FUNC_SHIFT) & F3M_ALPHA_FUNC_MASK);
@@ -484,7 +489,9 @@ static bool load_scene(const char* path, const char* asset_root)
 }
 
 /* Load one cell's geometry into s_active.  The metadata stays in s_cells so
- * F3M2 can switch cells without keeping all vertex buffers alive at once. */
+ * F3M2 can switch cells without keeping all vertex buffers alive at once.
+ * The metadata (including the 160-entry mesh array) is copied field by field:
+ * copying a whole Cell onto the stack is too large for the 3DS main thread. */
 static bool activate_cell(int index)
 {
     if (index < 0 || index >= s_cell_count)
@@ -493,31 +500,42 @@ static bool activate_cell(int index)
      * large interiors at once, and a switch does not need parallel residency. */
     free_meshes(&s_active);
     memset(&s_active, 0, sizeof s_active);
-    Cell tmp = s_cells[index];
+
+    Cell* src = &s_cells[index];
+    snprintf(s_active.name, sizeof s_active.name, "%s", src->name);
+    memcpy(s_active.min, src->min, sizeof s_active.min);
+    memcpy(s_active.max, src->max, sizeof s_active.max);
+    memcpy(s_active.eye, src->eye, sizeof s_active.eye);
+    s_active.yaw = src->yaw;
+    s_active.pitch = src->pitch;
+    s_active.has_camera = src->has_camera;
+    s_active.offset = src->offset;
+    s_active.size = src->size;
+    s_active.mesh_count = src->mesh_count;
+
     FILE* f = fopen(s_scene_path, "rb");
     if (!f)
     {
         plat_log("render: cannot reopen %s\n", s_scene_path);
         return false;
     }
-    if (fseek(f, tmp.offset, SEEK_SET) != 0)
+    if (fseek(f, s_active.offset, SEEK_SET) != 0)
     {
         fclose(f);
         return false;
     }
-    for (int i = 0; i < tmp.mesh_count; ++i)
+    for (int i = 0; i < s_active.mesh_count; ++i)
     {
-        if (!load_mesh(f, &tmp.meshes[i], s_asset_root, tmp.name, i))
+        if (!load_mesh(f, &s_active.meshes[i], s_asset_root, s_active.name, i))
         {
             plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
-                     tmp.name, i, (unsigned)linearSpaceFree());
+                     s_active.name, i, (unsigned)linearSpaceFree());
             fclose(f);
-            free_meshes(&tmp);
+            free_meshes(&s_active);
             return false;
         }
     }
     fclose(f);
-    s_active = tmp;
     s_cell = index;
     setup_cell(&s_active);
     return true;
@@ -589,12 +607,16 @@ static void draw_meshes(Cell* c, bool transparent)
     C3D_TexEnvInit(env);
     /* Textured meshes must come first.  If an untextured mesh is the first
      * draw of a TEV pass, PICA200 leaves the following lit meshes sampling
-     * white instead of their diffuse map (seen with the window-glow batch). */
+     * white instead of their diffuse map (seen with the window-glow batch).
+     * In the transparent pass water goes before glass/props: it is the
+     * background layer, everything else should blend over it. */
     for (int textured = 1; textured >= 0; --textured)
+    for (int water = transparent ? 1 : 0; water >= 0; --water)
     for (int i = 0; i < c->mesh_count; ++i)
     {
         Mesh* m = &c->meshes[i];
         if (m->transparent != transparent) continue;
+        if (transparent && (int)m->water != water) continue;
         if ((int)m->has_texture != textured) continue;
 
         /* Keep the light environment bound even for unlit materials: the TEV
@@ -774,7 +796,7 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
         C3D_Fini();
         return -1;
     }
-    int textured = 0, transparent = 0, normals = 0, unlit = 0, tested = 0;
+    int textured = 0, transparent = 0, normals = 0, unlit = 0, tested = 0, water = 0;
     for (int i = 0; i < s_active.mesh_count; ++i)
     {
         if (s_active.meshes[i].has_texture) ++textured;
@@ -782,13 +804,14 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
         if (s_active.meshes[i].has_normal) ++normals;
         if (s_active.meshes[i].unlit) ++unlit;
         if (s_active.meshes[i].alpha_test) ++tested;
+        if (s_active.meshes[i].water) ++water;
     }
     plat_log("render: scene %s: %d cells, %d meshes total; active '%s' has "
              "%d meshes (%d textured, %d normal-mapped, %d unlit, %d alpha-test, "
-             "%d transparent), linear free %u -> %u bytes\n",
+             "%d transparent, %d water), linear free %u -> %u bytes\n",
              scene_path, s_cell_count, total_meshes, s_active.name,
              s_active.mesh_count, textured, normals, unlit, tested,
-             transparent, (unsigned)linear_before,
+             transparent, water, (unsigned)linear_before,
              (unsigned)linearSpaceFree());
 
     int frames = 0;

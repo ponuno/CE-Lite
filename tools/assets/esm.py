@@ -70,6 +70,7 @@ LAND_TEXTURE_TYPES = {b"LTEX"}
 TEXTURE_SET_TYPES = {b"TXST"}
 LAND_GRID = 33
 LAND_DELTA_SCALE = 8.0
+WATER_NONE = 3.0e38         # XCLW: +FLT_MAX means "no water in this cell"
 
 CELL_FLAG_INTERIOR = 0x0001
 CELL_SIZE = 4096.0          # Fallout 3/NV exterior cell size in game units
@@ -172,7 +173,8 @@ class RefInfo:
 
 class CellInfo:
     __slots__ = ("form_id", "edid", "flags", "data", "refs", "achr_count",
-                 "grid_x", "grid_y", "xclc_flags", "world_id")
+                 "grid_x", "grid_y", "xclc_flags", "world_id",
+                 "water_height", "water_type")
 
     def __init__(self, form_id: int):
         self.form_id = form_id
@@ -185,6 +187,8 @@ class CellInfo:
         self.grid_y: int | None = None
         self.xclc_flags = 0
         self.world_id: int | None = None
+        self.water_height: float | None = None   # XCLW, None = no water
+        self.water_type: int | None = None       # XCWT form ID
 
     @property
     def is_interior(self) -> bool:
@@ -241,6 +245,55 @@ class LandInfo:
                 f"heights={len(self.heights)}, texture={self.texture!r})")
 
 
+class WaterInfo:
+    """A WATR base form (water type).
+
+    Only the fields needed by the offline converter are kept: the surface
+    texture (``NNAM``) and the opacity byte (``ANAM``).  A cell selects a
+    water type with ``XCWT``; cells without one use the default type
+    (``NVCleanWater`` in vanilla FalloutNV.esm).
+    """
+
+    __slots__ = ("form_id", "edid", "texture", "opacity")
+
+    def __init__(self, form_id: int):
+        self.form_id = form_id
+        self.edid = ""
+        self.texture: str | None = None
+        self.opacity = 0
+
+    def __repr__(self) -> str:
+        return (f"WaterInfo(0x{self.form_id:08X}, {self.edid!r}, "
+                f"texture={self.texture!r}, opacity={self.opacity})")
+
+
+def decode_vhgt(payload: bytes) -> list[float]:
+    """Decode the 33x33 VHGT deltas into world-space heights.
+
+    The byte deltas are relative to the previous vertex in the same row, but
+    the first vertex of every row is relative to the **first** vertex of the
+    previous row (not its last one).  Accumulating the bytes as one flat
+    array warps every row and makes neighbouring cells disagree wildly.
+    Verified against placed REFR Z coordinates and the shared edges of
+    adjacent cells in WastelandNV.
+    """
+    if len(payload) < 4 + LAND_GRID * LAND_GRID:
+        raise EsmError("VHGT is shorter than 33x33 deltas")
+    offset = struct.unpack_from("<f", payload, 0)[0]
+    deltas = struct.unpack_from(f"<{LAND_GRID * LAND_GRID}b", payload, 4)
+    heights = [0.0] * (LAND_GRID * LAND_GRID)
+    previous_row_first = offset * LAND_DELTA_SCALE
+    p = 0
+    for iy in range(LAND_GRID):
+        value = previous_row_first
+        for _ix in range(LAND_GRID):
+            value += deltas[p]
+            heights[p] = value
+            p += 1
+        previous_row_first = heights[iy * LAND_GRID]
+    return heights
+
+
 class EsmFile:
     def __init__(self, path: str):
         self.path = path
@@ -253,6 +306,8 @@ class EsmFile:
         self.lands: dict[int, LandInfo] = {}
         self.land_textures: dict[int, int] = {}     # LTEX -> TXST
         self.texture_sets: dict[int, str] = {}      # TXST -> TX00 path
+        self.waters: dict[int, WaterInfo] = {}      # WATR
+        self.default_water_id: int | None = None
         self.bad_records: list[str] = []
         self._refs_by_cell: dict[int, list[RefInfo]] = {}
         self._unknown_ref_cells = 0
@@ -268,6 +323,7 @@ class EsmFile:
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 self._scan_range(mm, 0, size, None, top=True)
         self._resolve_land_textures()
+        self._resolve_default_water()
 
     def _scan_range(self, buf, start: int, end: int, cell_id: int | None,
                     top: bool = False, world_id: int | None = None) -> None:
@@ -329,6 +385,8 @@ class EsmFile:
                     self._handle_land_texture(form_id, data)
                 elif sig == b"TXST":
                     self._handle_texture_set(form_id, data)
+                elif sig == b"WATR":
+                    self._handle_water(form_id, data)
                 else:
                     self._handle_form(sig, form_id, data)
             p = body + rsize
@@ -339,6 +397,20 @@ class EsmFile:
             land.texture_set_id = txst
             if txst is not None:
                 land.texture = self.texture_sets.get(txst)
+
+    def _resolve_default_water(self) -> None:
+        # Vanilla cells without XCWT use this record; fall back to any WATR
+        # that has a surface texture so trimmed/edited masters still work.
+        for form_id, water in self.waters.items():
+            if water.edid.lower() == "nvcleanwater":
+                self.default_water_id = form_id
+                return
+        for form_id, water in self.waters.items():
+            if water.texture:
+                self.default_water_id = form_id
+                return
+        if self.waters:
+            self.default_water_id = next(iter(self.waters))
 
     @staticmethod
     def _record_data(buf, body: int, rsize: int, flags: int) -> bytes:
@@ -379,6 +451,12 @@ class EsmFile:
                 cell.grid_x, cell.grid_y = struct.unpack_from("<ii", payload, 0)
                 if len(payload) >= 12:
                     cell.xclc_flags = struct.unpack_from("<I", payload, 8)[0]
+            elif stype == b"XCLW" and len(payload) >= 4:
+                value = struct.unpack_from("<f", payload, 0)[0]
+                # Fallout stores +FLT_MAX in cells that have no water plane.
+                cell.water_height = value if value < WATER_NONE else None
+            elif stype == b"XCWT" and len(payload) >= 4:
+                cell.water_type = _u32(payload, 0)
         if cell.edid:
             self.cells_by_edid[cell.edid.lower()] = cell
 
@@ -436,6 +514,23 @@ class EsmFile:
                     self.texture_sets[form_id] = path
                     break
 
+    def _handle_water(self, form_id: int, data: bytes) -> None:
+        if form_id == 0:
+            return
+        water = WaterInfo(form_id)
+        for stype, payload in parse_subrecords(data):
+            if stype == b"EDID":
+                water.edid = _cstring(payload)
+            elif stype == b"NNAM":
+                # Water surface/noise texture, e.g.
+                # "Data\\Textures\\Water\\WastelandWaterPotomac.dds".
+                path = _cstring(payload)
+                if path:
+                    water.texture = path
+            elif stype == b"ANAM" and payload:
+                water.opacity = payload[0]
+        self.waters[form_id] = water
+
     def _handle_land(self, form_id: int, data: bytes,
                      cell_id: int | None) -> None:
         if cell_id is None:
@@ -446,18 +541,7 @@ class EsmFile:
                 land.flags = _u32(payload, 0)
             elif stype == b"VHGT":
                 if len(payload) >= 4 + LAND_GRID * LAND_GRID:
-                    offset = struct.unpack_from("<f", payload, 0)[0]
-                    heights = []
-                    cumulative = 0
-                    p = 4
-                    for _ in range(LAND_GRID * LAND_GRID):
-                        cumulative += struct.unpack_from("<b", payload, p)[0]
-                        # The offset is stored in 8-unit steps; the signed byte
-                        # deltas accumulate in world units.  Verified against
-                        # Goodsprings/Primm/Novac REFR heights.
-                        heights.append(offset * LAND_DELTA_SCALE + cumulative)
-                        p += 1
-                    land.heights = heights
+                    land.heights = decode_vhgt(payload)
             elif stype == b"VNML":
                 count = LAND_GRID * LAND_GRID
                 if len(payload) >= count * 3:
@@ -543,6 +627,18 @@ class EsmFile:
     def land(self, cell: CellInfo | int) -> LandInfo | None:
         cell_id = cell.form_id if isinstance(cell, CellInfo) else cell
         return self.lands.get(cell_id)
+
+    def water_type(self, cell: CellInfo) -> WaterInfo | None:
+        """Resolve CELL.XCWT, falling back to the cells' default water type."""
+        if cell.water_height is None:
+            return None
+        if cell.water_type is not None:
+            water = self.waters.get(cell.water_type)
+            if water is not None:
+                return water
+        if self.default_water_id is not None:
+            return self.waters.get(self.default_water_id)
+        return None
 
     def refs(self, cell: CellInfo | int) -> list[RefInfo]:
         cell_id = cell.form_id if isinstance(cell, CellInfo) else cell

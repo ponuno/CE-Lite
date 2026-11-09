@@ -63,6 +63,10 @@ class GameFiles:
     @staticmethod
     def texture_candidates(inner: str) -> list[str]:
         p = inner.replace("\\", "/").lstrip("/")
+        # WATR.NNAM and some NIFs store paths as "Data\\Textures\\...";
+        # BSA entries and loose files never include the leading Data folder.
+        if p.lower().startswith("data/"):
+            p = p[5:]
         out = [p]
         if not p.lower().startswith("textures/"):
             out.insert(0, "textures/" + p)

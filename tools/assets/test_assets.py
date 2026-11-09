@@ -38,6 +38,25 @@ def make_dds(width: int, height: int, fourcc: bytes, payload: bytes) -> bytes:
     return b"DDS " + bytes(header) + payload
 
 
+def make_rgba_dds(width: int, height: int, pixels: bytes) -> bytes:
+    """Uncompressed A8R8G8B8 with the usual BGRA byte order in memory."""
+    header = bytearray(124)
+    struct.pack_into("<I", header, 0, 124)
+    struct.pack_into("<I", header, 4, 0x1007)
+    struct.pack_into("<I", header, 8, height)
+    struct.pack_into("<I", header, 12, width)
+    struct.pack_into("<I", header, 16, width * 4)
+    struct.pack_into("<I", header, 20, 1)
+    struct.pack_into("<I", header, 24, 1)
+    struct.pack_into("<I", header, 72, 32)
+    struct.pack_into("<I", header, 76, dds.DDPF_RGB | dds.DDPF_ALPHAPIXELS)
+    struct.pack_into("<I", header, 84, 32)
+    struct.pack_into("<IIII", header, 88,
+                     0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+    struct.pack_into("<I", header, 104, 0x1000)
+    return b"DDS " + bytes(header) + pixels
+
+
 class DdsTests(unittest.TestCase):
     def test_dxt1_opaque(self):
         block = struct.pack("<HHI", 0xF800, 0x001F, 0)  # c0 > c1: red
@@ -80,6 +99,14 @@ class DdsTests(unittest.TestCase):
         struct.pack_into("<I", data, 4 + 108, 0x200)
         with self.assertRaises(dds.DdsError):
             dds.decode_bytes(bytes(data))
+
+    def test_uncompressed_bgra(self):
+        # Two pixels: (B=30,G=20,R=10,A=40) and (B=3,G=2,R=1,A=4).
+        img = dds.decode_bytes(make_rgba_dds(
+            2, 1, bytes((30, 20, 10, 40, 3, 2, 1, 4))))
+        self.assertEqual(img.src_format, "RGB32")
+        self.assertEqual(tuple(img.rgba[0:4]), (10, 20, 30, 40))
+        self.assertEqual(tuple(img.rgba[4:8]), (1, 2, 3, 4))
 
 
 class ResizeTests(unittest.TestCase):
@@ -167,6 +194,19 @@ class F3mTests(unittest.TestCase):
         self.assertEqual((out.blend_src, out.blend_dst), (6, 0))
         self.assertTrue(out.two_sided)
         self.assertFalse(out.unlit)
+
+    def test_water_flag_roundtrip(self):
+        mesh = self._mesh(alpha=0.5)
+        mesh.water = True
+        mesh.two_sided = True
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [mesh])
+            data = f3m.read_f3m(path)
+        out = data["meshes"][0]
+        self.assertTrue(out.water)
+        self.assertTrue(out.two_sided)
+        self.assertAlmostEqual(out.color[3], 0.5)
 
     def test_tangent_follows_u_direction(self):
         mesh = self._mesh()

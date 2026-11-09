@@ -29,14 +29,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
     __file__.replace("\\", "/"))))
 
 import convert_cell
+import convert_textures
 import esm as esm_mod
 import f3m
+import nif as nif_mod
+from gamefs import GameFiles
 
 
 def host_path(value: str) -> str:
     if value and os.sep == "/":
         return value.replace("\\", "/")
     return value
+
+
+# An area is bigger than one cell: the file itself may grow to ~5 MiB
+# (geometry + terrain + LOD) while the 8 MiB linear heap still fits it.
+MAX_AREA_F3M_BYTES = 5 * 1024 * 1024
+MAX_AREA_TOTAL_BYTES = 7 * 1024 * 1024
 
 
 def safe_name(value: str) -> str:
@@ -102,55 +111,213 @@ def _terrain_normals(mesh):
 
 
 def blend_terrain_edges(converted):
-    """Average shared terrain edge heights so adjacent cells meet.
+    """Average every shared terrain vertex across all incident cells.
 
-    The per-cell VHGT grids are not guaranteed to match exactly at their
-    boundary; without this the multi-cell area has visible vertical gaps.
-    Only the 33x33 grid vertices are changed, then normals are recomputed.
+    VHGT grids match in shape at the boundary but each cell has its own
+    vertical offset.  Averaging vertex-by-vertex (not edge-by-edge) keeps
+    cell corners consistent too: a corner belongs to up to four cells and a
+    pairwise pass would average it twice and break the fourth cell.
     """
-    terrain = {}
+    terrains = []
     for item in converted:
         cell = item["cell"]
         if not cell.has_grid:
             continue
         for mesh in item["scene"]["meshes"]:
             if mesh.terrain:
-                terrain[(cell.grid_x, cell.grid_y)] = mesh
-    if len(terrain) < 2:
+                terrains.append((cell, mesh))
+    if len(terrains) < 2:
         return
 
-    updates = {}
-
-    def add(mesh, index, z):
-        key = (id(mesh), index)
-        acc = updates.setdefault(key, [0.0, 0])
-        acc[0] += z
-        acc[1] += 1
-
-    for (gx, gy), a in terrain.items():
-        east = terrain.get((gx + 1, gy))
-        if east is not None:
-            for iy in range(GRID):
-                ia = iy * GRID + (GRID - 1)
-                ib = iy * GRID
-                z = (a.vertices[ia][2] + east.vertices[ib][2]) * 0.5
-                add(a, ia, z)
-                add(east, ib, z)
-        north = terrain.get((gx, gy + 1))
-        if north is not None:
+    span = GRID - 1
+    shared: dict[tuple[int, int], list[tuple[object, int]]] = {}
+    for cell, mesh in terrains:
+        for iy in range(GRID):
             for ix in range(GRID):
-                ia = (GRID - 1) * GRID + ix
-                ib = ix
-                z = (a.vertices[ia][2] + north.vertices[ib][2]) * 0.5
-                add(a, ia, z)
-                add(north, ib, z)
+                if ix not in (0, span) and iy not in (0, span):
+                    continue
+                key = (cell.grid_x * span + ix, cell.grid_y * span + iy)
+                shared.setdefault(key, []).append((mesh, iy * GRID + ix))
 
-    for (mesh_id, index), (total, count) in updates.items():
-        mesh = next(m for m in terrain.values() if id(m) == mesh_id)
-        x, y, _z = mesh.vertices[index]
-        mesh.vertices[index] = (x, y, total / count)
-    for mesh in terrain.values():
+    for items in shared.values():
+        if len(items) < 2:
+            continue
+        z = sum(mesh.vertices[index][2] for mesh, index in items) / len(items)
+        for mesh, index in items:
+            x, y, _old = mesh.vertices[index]
+            mesh.vertices[index] = (x, y, z)
+    for _cell, mesh in terrains:
         _terrain_normals(mesh)
+
+
+# ---- pre-baked terrain LOD ---------------------------------------------------
+
+LOD_BLOCK_CELLS = 4          # landscape\lod\<world>\<world>.level4.* covers 4x4 cells
+
+
+def lod_block_keys(near_cells, rings: int = 1) -> list[tuple[int, int]]:
+    """Level-4 LOD blocks covering the near cells plus ``rings`` around them."""
+    base = {((gx // LOD_BLOCK_CELLS) * LOD_BLOCK_CELLS,
+             (gy // LOD_BLOCK_CELLS) * LOD_BLOCK_CELLS)
+            for gx, gy in near_cells}
+    blocks = set()
+    for bx, by in base:
+        for ox in range(-rings, rings + 1):
+            for oy in range(-rings, rings + 1):
+                blocks.add((bx + ox * LOD_BLOCK_CELLS,
+                            by + oy * LOD_BLOCK_CELLS))
+    return sorted(blocks)
+
+
+def normalize_texture_path(path: str) -> str:
+    value = path.replace("\\", "/").lstrip("/")
+    if value.lower().startswith("data/"):
+        value = value[5:]
+    return value
+
+
+def _point_in_cells(x: float, y: float, rects) -> bool:
+    for x0, y0, x1, y1 in rects:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
+    return False
+
+
+def clip_lod_mesh(mesh, rects) -> int:
+    """Drop LOD triangles fully covered by high-resolution cells.
+
+    Triangles that straddle the boundary are kept: the high-res terrain is
+    drawn on top of them, so overlap is invisible while gaps cannot appear.
+    Returns the number of kept triangles.
+    """
+    keep = []
+    for i in range(0, len(mesh.indices) - 2, 3):
+        i0, i1, i2 = mesh.indices[i], mesh.indices[i + 1], mesh.indices[i + 2]
+        if max(i0, i1, i2) >= len(mesh.vertices):
+            continue
+        inside = 0
+        for index in (i0, i1, i2):
+            x, y, _z = mesh.vertices[index]
+            if _point_in_cells(x, y, rects):
+                inside += 1
+        if inside != 3:
+            keep.extend((i0, i1, i2))
+    mesh.indices = keep
+    return len(keep) // 3
+
+
+def build_lod(esm: esm_mod.EsmFile, game: GameFiles, world_id: int | None,
+              cells, out_dir: str, rings: int = 1, max_blocks: int = 24,
+              max_texture: int = 128, z_offset: float = 16.0,
+              convert_texture: bool = True) -> tuple[list, dict]:
+    """Load the baked level-4 terrain LOD around the selected cells."""
+    report = {
+        "enabled": False,
+        "world": None,
+        "blocks": [],
+        "missing_blocks": [],
+        "meshes": 0,
+        "vertices": 0,
+        "triangles": 0,
+        "textures": {},
+        "missing_textures": [],
+        "errors": [],
+    }
+    if world_id is None or world_id not in esm.worlds:
+        report["errors"].append("worldspace has no EDID; LOD path unknown")
+        return [], report
+    world_edid = esm.worlds[world_id]
+    world_key = world_edid.lower()
+    report["world"] = world_edid
+
+    near = {(cell.grid_x, cell.grid_y) for cell in cells if cell.has_grid}
+    rects = [cell.bounds() for cell in cells if cell.has_grid]
+    blocks = lod_block_keys(near, rings)
+    if max_blocks and len(blocks) > max_blocks:
+        cx = sum(gx for gx, _gy in near) / max(1, len(near))
+        cy = sum(gy for _gx, gy in near) / max(1, len(near))
+        blocks.sort(key=lambda b: (b[0] + LOD_BLOCK_CELLS * 0.5 - cx) ** 2 +
+                                  (b[1] + LOD_BLOCK_CELLS * 0.5 - cy) ** 2)
+        report["errors"].append(
+            f"{len(blocks)} LOD blocks, keeping the {max_blocks} nearest")
+        blocks = blocks[:max_blocks]
+
+    meshes = []
+    for bx, by in blocks:
+        inner = (f"landscape/lod/{world_key}/{world_key}"
+                 f".level4.x{bx}.y{by}.nif")
+        try:
+            data, _archive, resolved = game.read_model(inner)
+        except FileNotFoundError:
+            report["missing_blocks"].append(inner)
+            continue
+        try:
+            scene = nif_mod.NifFile(data).scene()
+        except Exception as exc:
+            report["errors"].append(f"{inner}: {type(exc).__name__}: {exc}")
+            continue
+        kept = 0
+        for mesh in scene.meshes:
+            if not mesh.vertices or not mesh.indices:
+                continue
+            mesh.lod = True
+            if mesh.texture:
+                mesh.texture = normalize_texture_path(mesh.texture)
+            triangles = clip_lod_mesh(mesh, rects)
+            if not triangles:
+                continue
+            if z_offset:
+                mesh.vertices = [(x, y, z - z_offset)
+                                 for x, y, z in mesh.vertices]
+            meshes.append(mesh)
+            kept += 1
+        report["blocks"].append({
+            "block": [bx, by],
+            "asset": resolved,
+            "meshes": kept,
+            "vertices": sum(len(m.vertices) for m in scene.meshes),
+            "triangles": sum(len(m.indices) // 3 for m in scene.meshes),
+        })
+
+    if meshes and convert_texture:
+        tex3ds = convert_textures.find_tex3ds()
+        sources = game.all_texture_sources()
+        for mesh in meshes:
+            if not mesh.texture:
+                continue
+            key = normalize_texture_path(mesh.texture).lower()
+            if key in report["textures"]:
+                mesh.texture = report["textures"][key]["output"]
+                continue
+            if key in report["missing_textures"]:
+                mesh.texture = None
+                continue
+            source = sources.get(key) or game.read_texture_source(key)
+            if source is None:
+                report["missing_textures"].append(key)
+                mesh.texture = None
+                continue
+            try:
+                info = convert_textures.convert_one(
+                    source, out_dir, max_texture, "auto-etc1", True, False,
+                    tex3ds, [])
+            except Exception as exc:
+                report["missing_textures"].append(key)
+                report["errors"].append(
+                    f"LOD texture {key}: {type(exc).__name__}: {exc}")
+                mesh.texture = None
+                continue
+            report["textures"][key] = info
+            mesh.texture = info["output"]
+    elif meshes:
+        for mesh in meshes:
+            mesh.texture = None
+
+    report["enabled"] = True
+    report["meshes"] = len(meshes)
+    report["vertices"] = sum(len(m.vertices) for m in meshes)
+    report["triangles"] = sum(len(m.indices) // 3 for m in meshes)
+    return meshes, report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,6 +349,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not add the LAND terrain heightmap")
     ap.add_argument("--land-uv", type=float, default=16.0,
                     help="terrain texture repeats per cell (default 16)")
+    ap.add_argument("--no-water", action="store_true",
+                    help="do not add XCLW water planes")
+    ap.add_argument("--water-uv", type=float, default=8.0,
+                    help="water texture repeats per cell (default 8)")
+    ap.add_argument("--water-alpha", type=float, default=None,
+                    help="override water opacity (0..1; default: WATR.ANAM)")
+    ap.add_argument("--no-lod", action="store_true",
+                    help="do not add the baked level-4 terrain LOD")
+    ap.add_argument("--lod-rings", type=int, default=1,
+                    help="LOD block rings around the selected cells (default 1)")
+    ap.add_argument("--lod-max-blocks", type=int, default=24,
+                    help="at most this many LOD blocks (default 24)")
+    ap.add_argument("--lod-max-texture", type=int, default=128,
+                    help="largest LOD diffuse texture side (default 128)")
+    ap.add_argument("--lod-z-offset", type=float, default=16.0,
+                    help="push LOD this far below high-res terrain (default 16)")
     ap.add_argument("--no-textures", action="store_true")
     ap.add_argument("--no-flip-v", action="store_true")
     ap.add_argument("--camera", default="auto",
@@ -220,7 +403,8 @@ def main(argv: list[str] | None = None) -> int:
         world_id = infer_world(esm, cx, cy)
 
     cells = [c for c in esm.cells_near(cx, cy, args.radius, world_id)
-             if esm.refs(c) or (not args.no_land and esm.land(c))]
+             if esm.refs(c) or (not args.no_land and esm.land(c))
+             or (not args.no_water and c.water_height is not None)]
     if args.max_cells and len(cells) > args.max_cells:
         cells = cells[:args.max_cells]
     if not cells:
@@ -239,7 +423,8 @@ def main(argv: list[str] | None = None) -> int:
         print("dry run: nothing written")
         return 0
 
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(os.path.abspath(
+        __file__.replace("\\", "/")))
     convert_cell_py = os.path.join(here, "convert_cell.py")
     build = os.path.join(out, "_build")
     os.makedirs(build, exist_ok=True)
@@ -267,6 +452,10 @@ def main(argv: list[str] | None = None) -> int:
             cmd.append("--no-normal-maps")
         if not args.no_land:
             cmd += ["--include-land", "--land-uv", str(args.land_uv)]
+        if not args.no_water:
+            cmd += ["--include-water", "--water-uv", str(args.water_uv)]
+            if args.water_alpha is not None:
+                cmd += ["--water-alpha", str(args.water_alpha)]
         if args.no_textures:
             cmd.append("--no-textures")
         if args.no_flip_v:
@@ -304,7 +493,32 @@ def main(argv: list[str] | None = None) -> int:
 
     meshes = [mesh for item in converted for mesh in item["scene"]["meshes"]]
     blend_terrain_edges(converted)
+    # The camera should frame the playable cells, not the distant LOD ring.
     bounds_min, bounds_max = f3m.compute_bounds(meshes)
+
+    lod_meshes: list = []
+    lod_report = {"enabled": False}
+    if not args.no_lod:
+        print("lod: indexing game files and reading terrain LOD blocks")
+        game = GameFiles(game, quiet=True)
+        for warning in game.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        lod_meshes, lod_report = build_lod(
+            esm, game, world_id, cells, out,
+            rings=args.lod_rings, max_blocks=args.lod_max_blocks,
+            max_texture=args.lod_max_texture, z_offset=args.lod_z_offset,
+            convert_texture=not args.no_textures)
+        meshes.extend(lod_meshes)
+        if lod_report["enabled"]:
+            print(f"lod: {lod_report['world']}: "
+                  f"{len(lod_report['blocks'])} blocks, "
+                  f"{lod_report['meshes']} meshes, "
+                  f"{lod_report['vertices']} vertices, "
+                  f"{lod_report['triangles']} triangles, "
+                  f"{len(lod_report['textures'])} textures")
+        for error in lod_report.get("errors", []):
+            print(f"warning: lod: {error}", file=sys.stderr)
+
     try:
         if args.camera == "auto":
             eye, yaw, pitch = area_camera(bounds_min, bounds_max, args.radius)
@@ -334,6 +548,11 @@ def main(argv: list[str] | None = None) -> int:
             if out_rel:
                 tex_gpu[out_rel] = max(tex_gpu.get(out_rel, 0),
                                        info.get("gpu_bytes", 0))
+    for key, info in lod_report.get("textures", {}).items():
+        out_rel = info.get("output")
+        if out_rel:
+            tex_gpu[out_rel] = max(tex_gpu.get(out_rel, 0),
+                                   info.get("gpu_bytes", 0))
     for rel in tex_gpu:
         host = os.path.join(out, *rel.split("/"))
         if os.path.isfile(host):
@@ -347,15 +566,15 @@ def main(argv: list[str] | None = None) -> int:
     estimate = vertices * 44 + sum(len(m.indices) * 2 for m in meshes) + texture_gpu
     budget = {
         "f3m_bytes": f3m_size,
-        "f3m_limit": convert_cell.MAX_F3M_BYTES,
+        "f3m_limit": MAX_AREA_F3M_BYTES,
         "texture_bytes": texture_bytes,
         "texture_limit": convert_cell.MAX_TEXTURE_BYTES,
         "texture_gpu_bytes": texture_gpu,
         "estimated_gpu_bytes": estimate,
-        "total_limit": convert_cell.MAX_TOTAL_BYTES,
-        "ok": (f3m_size <= convert_cell.MAX_F3M_BYTES and
+        "total_limit": MAX_AREA_TOTAL_BYTES,
+        "ok": (f3m_size <= MAX_AREA_F3M_BYTES and
                texture_bytes <= convert_cell.MAX_TEXTURE_BYTES and
-               estimate <= convert_cell.MAX_TOTAL_BYTES),
+               estimate <= MAX_AREA_TOTAL_BYTES),
     }
 
     manifest = {
@@ -372,6 +591,7 @@ def main(argv: list[str] | None = None) -> int:
                 "refs": item["report"].get("refs_used"),
                 "scene": item["report"].get("scene"),
                 "land": item["report"].get("land"),
+                "water": item["report"].get("water"),
                 "errors": item["report"].get("errors", []),
                 "missing_textures": item["report"].get("missing_textures", []),
                 "missing_normals": item["report"].get("missing_normals", []),
@@ -384,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
             "triangles": triangles,
             "textures": len(tex_files),
         },
+        "lod": lod_report,
         "bounds_min": bounds_min,
         "bounds_max": bounds_max,
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},

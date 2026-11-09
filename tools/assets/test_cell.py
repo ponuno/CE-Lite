@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
 
 import convert_area
 import convert_cell
+import esm as esm_mod
 import f3m
 import nif
 
@@ -195,6 +196,102 @@ class AreaTests(unittest.TestCase):
 
     def test_parse_point(self):
         self.assertEqual(convert_area.parse_point("-1.5, 2"), (-1.5, 2.0))
+
+    def test_blend_terrain_edges_includes_corners(self):
+        converted = []
+        for gy in range(2):
+            for gx in range(2):
+                cell = esm_mod.CellInfo(0x100 + gx + gy * 2)
+                cell.grid_x, cell.grid_y = gx, gy
+                mesh = nif.Mesh()
+                mesh.terrain = True
+                base = 100.0 * (gx + gy * 2)
+                for iy in range(33):
+                    for ix in range(33):
+                        mesh.vertices.append(
+                            (gx * 4096.0 + ix * 128.0,
+                             gy * 4096.0 + iy * 128.0, base))
+                        mesh.uvs.append((0.0, 0.0))
+                        mesh.normals.append((0.0, 0.0, 1.0))
+                for iy in range(32):
+                    for ix in range(32):
+                        i0 = iy * 33 + ix
+                        mesh.indices.extend(
+                            (i0, i0 + 1, i0 + 33, i0 + 1, i0 + 34, i0 + 33))
+                converted.append({"cell": cell,
+                                  "scene": {"meshes": [mesh]}})
+        convert_area.blend_terrain_edges(converted)
+        meshes = [item["scene"]["meshes"][0] for item in converted]
+        # Shared edge: east of (0,0) == west of (1,0) == 50.
+        self.assertAlmostEqual(meshes[0].vertices[32][2], 50.0)
+        self.assertAlmostEqual(meshes[1].vertices[0][2], 50.0)
+        # Shared corner of four cells: mean(0, 100, 200, 300) == 150.
+        self.assertAlmostEqual(meshes[0].vertices[32 * 33 + 32][2], 150.0)
+        self.assertAlmostEqual(meshes[3].vertices[0][2], 150.0)
+        # Interior vertices keep their original height.
+        self.assertAlmostEqual(meshes[0].vertices[16 * 33 + 16][2], 0.0)
+
+    def test_lod_block_keys(self):
+        self.assertEqual(convert_area.lod_block_keys({(-18, 0)}, 0), [(-20, 0)])
+        blocks = convert_area.lod_block_keys({(-18, 0)}, 1)
+        self.assertEqual(len(blocks), 9)
+        self.assertIn((-24, -4), blocks)
+        self.assertIn((-16, 4), blocks)
+
+    def test_clip_lod_mesh_drops_covered_triangles(self):
+        mesh = nif.Mesh()
+        mesh.vertices = [
+            (10.0, 10.0, 0.0), (20.0, 10.0, 0.0), (10.0, 20.0, 0.0),
+            (100.0, 100.0, 0.0), (110.0, 100.0, 0.0), (100.0, 110.0, 0.0),
+        ]
+        mesh.indices = [0, 1, 2, 3, 4, 5]
+        kept = convert_area.clip_lod_mesh(mesh, [(0.0, 0.0, 50.0, 50.0)])
+        self.assertEqual(kept, 1)
+        self.assertEqual(mesh.indices, [3, 4, 5])
+
+    def test_normalize_texture_path(self):
+        self.assertEqual(
+            convert_area.normalize_texture_path(
+                "Data\\Textures\\Landscape\\LOD\\x.dds"),
+            "Textures/Landscape/LOD/x.dds")
+
+
+class WaterTests(unittest.TestCase):
+    def test_water_plane_covers_cell(self):
+        cell = esm_mod.CellInfo(0x1234)
+        cell.grid_x, cell.grid_y = 2, -3
+        cell.water_height = 2600.0
+        water = esm_mod.WaterInfo(0x5678)
+        water.texture = "Data\\Textures\\Water\\test.dds"
+        water.opacity = 50
+        mesh = convert_cell.water_mesh(cell, water, uv_scale=4.0)
+        self.assertIsNotNone(mesh)
+        self.assertTrue(mesh.water)
+        self.assertTrue(mesh.alpha_blend)
+        self.assertTrue(mesh.two_sided)
+        self.assertAlmostEqual(mesh.material_alpha, 0.5)
+        self.assertEqual(mesh.texture, "Data\\Textures\\Water\\test.dds")
+        self.assertEqual(len(mesh.vertices), 4)
+        self.assertEqual(mesh.indices, [0, 1, 2, 0, 2, 3])
+        x0, y0, x1, y1 = cell.bounds()
+        self.assertEqual(mesh.vertices[0], (x0, y0, 2600.0))
+        self.assertEqual(mesh.vertices[2], (x1, y1, 2600.0))
+        self.assertEqual(mesh.uvs[2], (4.0, 4.0))
+
+    def test_water_without_type_uses_fallback_texture(self):
+        cell = esm_mod.CellInfo(0x1234)
+        cell.grid_x, cell.grid_y = 0, 0
+        cell.water_height = 100.0
+        mesh = convert_cell.water_mesh(cell, None)
+        self.assertEqual(mesh.texture, convert_cell.WATER_FALLBACK_TEXTURE)
+        self.assertAlmostEqual(mesh.material_alpha, 0.55)
+
+    def test_water_alpha_override(self):
+        water = esm_mod.WaterInfo(1)
+        water.opacity = 20
+        self.assertAlmostEqual(convert_cell.water_alpha(water), 0.2)
+        self.assertAlmostEqual(convert_cell.water_alpha(water, 0.8), 0.8)
+        self.assertAlmostEqual(convert_cell.water_alpha(None), 0.55)
 
 
 class CameraTests(unittest.TestCase):
