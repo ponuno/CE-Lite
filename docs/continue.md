@@ -254,6 +254,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 
 - **Стадия 3 пройдена: `TESDataHandler::LoadDataFiles` вернул 1**, прогон завершился нормально
   (`exited normally`, ~349 с, FalloutNV.esm). Стадии 0, 1a, 1b, 2 и 3 проходят.
+- **Stage 4 рисует реальную ячейку.** `tools/assets/convert_cell.py` собирает
+  `RanchHouseInterior03` в `cell.f3m`; `fnvload` выбирает его вместо тестовой
+  `scene.f3m`. В Azahar (сборка `5664f83dc605`): `LoadDataFiles returned 1`,
+  `Stage 3 finished (258.3 s)`, 5 мешей (1 transparent), 600 кадров,
+  `linear free 6775808 -> 5899008`. На железе ещё не проверено.
 - **3DS-сборка с этими шимами также проходит**: `make` в `fnvload/` (devkitARM, libctru) собрал
   `fnvload.3dsx` без ошибок. Адресные проверки вынесены в макросы `FNV_VTABLE_*`/`FNV_HEAP_*`/
   `FNV_CODE_*` (`#ifdef __3DS__`: text 0x00100000, rodata/data 0x00996000..0x00CE9000,
@@ -367,14 +372,25 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
      `a440d72`: перед lazy-init проверяются типы `0x2C/0x2D`, плюс добавлен
      null-safe `--wrap __fnv_F_00401170`. Сборка `a440d72e6f4c` проходит
      native, Azahar и железо (`LoadDataFiles returned 1`).
-2. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
+2. **Первый рендер реальной ячейки (MVP, 2026-11-09).** Офлайн-пайплайн
+   `esm.py` → `cell_probe.py` → `convert_cell.py` собирает `RanchHouseInterior03`
+   (26 REFR, 25 с геометрией, 5 текстур, ~9,0 тыс. треугольников) в
+   `cell.f3m` + `.t3x` + `camera.txt`. `fnvload` stage 4 выбирает `cell.f3m`
+   (fallback — `scene.f3m`), рисует opaque и transparent, читает камеру.
+   Проверено в Azahar: `LoadDataFiles returned 1`, `Stage 3 finished (258.3 s)`,
+   `stage 4: scene .../cell.f3m`, 600 кадров, `linear free 6775808 -> 5899008`.
+   На железе ждёт проверки. Ограничения: только `FalloutNV.esm`, нет exterior/
+   water/portals/LOD, normal maps, alpha test и unlit-шейдеров; unlit-меши по
+   умолчанию пропускаются (`--include-unlit` для эксперимента). Тесты:
+   `test_assets.py`, `test_esm.py`, `test_cell.py`.
+3. Закрывать MISSING по приоритету из `docs/missing-triage.md`:
    `SetEditorID_AtRuntime`, `~TESFile`, `TESConditionItem`, `_Deallocate`, vtable-слоты
    (`slotN`, `vfn_NN`), SpeedTree random, Havok-заглушки.
-3. CTDA (условия), затем рендер на citro3d и Havok → Jolt за слоем `bhk*`.
-4. Массово исправить остальные vtable-адреса, записанные строковыми литералами (класс ошибок №4);
+4. CTDA (условия), затем рендер на citro3d и Havok → Jolt за слоем `bhk*`.
+5. Массово исправить остальные vtable-адреса, записанные строковыми литералами (класс ошибок №4);
    список кандидатов: `python3 tools/emu/find_literal_vtables.py /tmp/fnv_decomp/src`. Сейчас такие
    места защищены шимами `GetAt`/`SetAt` и двумя ctors.
-5. Долгосрочно: пересшивка устаревших объектов (полный пайплайн decompcc → stitch → fnvload),
+6. Долгосрочно: пересшивка устаревших объектов (полный пайплайн decompcc → stitch → fnvload),
    а не только шимы.
 
 ## 6. Правила

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Unit tests for the minimal ESM reader (no game files required).
+
+Run with:
+    python tools/assets/test_esm.py
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(
+    __file__.replace("\\", "/"))))
+
+import esm
+
+
+def sub(stype: bytes, payload: bytes) -> bytes:
+    return stype + struct.pack("<H", len(payload)) + payload
+
+
+def rec(signature: bytes, form_id: int, payload: bytes,
+        flags: int = 0, compressed: bool = False) -> bytes:
+    if compressed:
+        payload = struct.pack("<I", len(payload)) + zlib.compress(payload)
+        flags |= esm.FLAG_COMPRESSED
+    return (signature + struct.pack("<IIIIHH", len(payload), flags, form_id,
+                                    0, 0, 0) + payload)
+
+
+def grp(label: int, gtype: int, payload: bytes) -> bytes:
+    size = 24 + len(payload)
+    return (b"GRUP" + struct.pack("<IIiHHHH", size, label, gtype, 0, 0, 0, 0)
+            + payload)
+
+
+def build_esm() -> bytes:
+    cell_id = 0x0010561A
+    stat_id = 0x000F2F64
+    stat_id2 = 0x000F2F65
+    actor_id = 0x00012345
+
+    tes4 = rec(b"TES4", 0, sub(b"HEDR", b"\x00" * 12) +
+               sub(b"CNAM", b"author\\0"))
+    cell = rec(b"CELL", cell_id,
+               sub(b"EDID", b"TestCell\0") + sub(b"DATA", b"\x01\x00\x00\x00"))
+    stat = rec(b"STAT", stat_id,
+               sub(b"EDID", b"TestWall\0") +
+               sub(b"MODL", b"dungeons\\test\\wall.nif\0"))
+    # compressed record + XXXX before a large-ish subrecord
+    edid_sub = sub(b"EDID", b"CompressedStat\0")
+    stat2_payload = (b"XXXX" + struct.pack("<H", 4) +
+                     struct.pack("<I", len(edid_sub) - 6) + edid_sub +
+                     sub(b"MODL", b"dungeons\\test\\door.nif\0"))
+    stat2 = rec(b"STAT", stat_id2, stat2_payload, compressed=True)
+    actor = rec(b"NPC_", actor_id,
+                sub(b"EDID", b"TestActor\0") + sub(b"MODL", b"actor.nif\0"))
+    ref1 = rec(b"REFR", 0x01000001,
+               sub(b"NAME", struct.pack("<I", stat_id)) +
+               sub(b"DATA", struct.pack("<6f", 1.0, 2.0, 3.0, 0.1, 0.2, 0.3)) +
+               sub(b"XSCL", struct.pack("<f", 1.5)))
+    ref2 = rec(b"REFR", 0x01000002,
+               sub(b"NAME", struct.pack("<I", stat_id2)) +
+               sub(b"DATA", struct.pack("<6f", -4.0, 5.0, 6.0, 0.0, 0.0, 1.0)))
+    ref3 = rec(b"REFR", 0x01000003,
+               sub(b"NAME", struct.pack("<I", 0x00BADBAD)) +
+               sub(b"DATA", struct.pack("<6f", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)))
+    achr = rec(b"ACHR", 0x01000004,
+               sub(b"NAME", struct.pack("<I", actor_id)) +
+               sub(b"DATA", struct.pack("<6f", 7.0, 8.0, 9.0, 0.0, 0.0, 0.0)))
+    # An unknown group must be skipped by its size.
+    unknown = grp(0xDEADBEEF, 99, rec(b"XXXX", 0, b"junk"))
+
+    children = grp(
+        cell_id, esm.GROUP_CELL_CHILDREN,
+        cell + stat + stat2 + actor +
+        grp(cell_id, esm.GROUP_CELL_PERSISTENT, ref1 + ref2) +
+        grp(cell_id, esm.GROUP_CELL_TEMPORARY, ref3) +
+        grp(cell_id, esm.GROUP_CELL_PERSISTENT, achr) + unknown)
+    block = grp(0x00000100, esm.GROUP_INTERIOR_BLOCK,
+                grp(0x00000200, esm.GROUP_INTERIOR_SUBBLOCK, children))
+    return tes4 + block
+
+
+class EsmTests(unittest.TestCase):
+    def setUp(self):
+        self.data = build_esm()
+        self.td = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.td.name, "test.esm")
+        with open(self.path, "wb") as f:
+            f.write(self.data)
+        self.esm = esm.EsmFile(self.path)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_cell_lookup(self):
+        cell = self.esm.cell_by_edid("testcell")
+        self.assertIsNotNone(cell)
+        self.assertEqual(cell.form_id, 0x0010561A)
+        self.assertTrue(cell.is_interior)
+        self.assertEqual(cell.edid, "TestCell")
+        self.assertIs(self.esm.cell_by_formid(0x0010561A), cell)
+        self.assertIs(self.esm.find_cell("0x0010561A"), cell)
+        self.assertIs(self.esm.find_cell("TestCell"), cell)
+
+    def test_refs_and_placement(self):
+        cell = self.esm.find_cell("TestCell")
+        refs = self.esm.refs(cell)
+        self.assertEqual(len(refs), 3)
+        self.assertEqual(cell.achr_count, 1)
+        by_form = {r.form_id: r for r in refs}
+        self.assertEqual(by_form[0x01000001].base_id, 0x000F2F64)
+        self.assertAlmostEqual(by_form[0x01000001].x, 1.0)
+        self.assertAlmostEqual(by_form[0x01000001].ry, 0.2)
+        self.assertAlmostEqual(by_form[0x01000001].scale, 1.5)
+        self.assertEqual(by_form[0x01000003].base_id, 0x00BADBAD)
+
+    def test_forms_and_models(self):
+        self.assertEqual(self.esm.model_path(0x000F2F64),
+                         "dungeons\\test\\wall.nif")
+        # compressed record
+        self.assertEqual(self.esm.model_path(0x000F2F65),
+                         "dungeons\\test\\door.nif")
+        self.assertEqual(self.esm.model_path(0x0012345), "actor.nif")
+        self.assertTrue(self.esm.form(0x0012345).is_actor)
+        self.assertIsNone(self.esm.form(0x00BADBAD))
+        self.assertIsNone(self.esm.model_path(0x00BADBAD))
+
+    def test_stats(self):
+        stats = self.esm.stats()
+        self.assertEqual(stats["cells"], 1)
+        self.assertEqual(stats["refs"], 3)
+        self.assertEqual(stats["refs_without_cell"], 0)
+
+    def test_xxxx_subrecord(self):
+        cell = self.esm.find_cell("TestCell")
+        self.assertEqual(self.esm.model_path(self.esm.refs(cell)[1].base_id),
+                         "dungeons\\test\\door.nif")
+
+
+class SubrecordTests(unittest.TestCase):
+    def test_plain(self):
+        data = sub(b"EDID", b"x\0") + sub(b"DATA", b"\x01")
+        self.assertEqual(esm.parse_subrecords(data),
+                         [(b"EDID", b"x\0"), (b"DATA", b"\x01")])
+
+    def test_xxxx_marker_is_skipped(self):
+        data = (b"XXXX" + struct.pack("<H", 4) + struct.pack("<I", 6) +
+                sub(b"MODL", b"a.nif\0"))
+        self.assertEqual(esm.parse_subrecords(data), [(b"MODL", b"a.nif\0")])
+
+    def test_truncated_tail(self):
+        data = sub(b"EDID", b"x\0") + b"MODL\x10\x00ab"
+        out = esm.parse_subrecords(data)
+        self.assertEqual(out[0], (b"EDID", b"x\0"))
+        self.assertEqual(out[1], (b"MODL", b"ab"))
+
+
+if __name__ == "__main__":
+    unittest.main()

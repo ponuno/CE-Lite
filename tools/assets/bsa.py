@@ -267,6 +267,12 @@ def _iter_archives(game_dir: str):
             yield os.path.join(data_dir, name)
 
 
+def host_path(value: str) -> str:
+    if value and os.sep == "/":
+        return value.replace("\\", "/")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="List and extract Bethesda BSA files.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -288,6 +294,11 @@ def main(argv: list[str] | None = None) -> int:
     p_many.add_argument("--limit", type=int, default=0)
 
     args = ap.parse_args(argv)
+    args.archive = host_path(args.archive)
+    if getattr(args, "output", None):
+        args.output = host_path(args.output)
+    if getattr(args, "output_dir", None):
+        args.output_dir = host_path(args.output_dir)
 
     if args.cmd == "list":
         bsa = Bsa(args.archive)

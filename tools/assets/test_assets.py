@@ -17,6 +17,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
     __file__.replace("\\", "/"))))
 
 import dds
+import f3m
+import nif
 from convert_textures import resize_rgba, target_size, write_tga
 
 
@@ -92,6 +94,37 @@ class TgaTests(unittest.TestCase):
         self.assertEqual(len(data), 18 + 4)
         self.assertEqual(data[18:22], bytes((30, 20, 10, 40)))
         self.assertEqual(struct.unpack_from("<HH", data, 12), (1, 1))
+
+
+class F3mTests(unittest.TestCase):
+    def _mesh(self, alpha=1.0):
+        mesh = nif.Mesh()
+        mesh.name = "test"
+        mesh.texture = "textures/test/x.t3x"
+        mesh.material_alpha = alpha
+        mesh.vertices = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+        mesh.normals = [(0.0, 0.0, 1.0)] * 3
+        mesh.uvs = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+        mesh.indices = [0, 1, 2]
+        return mesh
+
+    def test_writer_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            lo, hi = f3m.write_f3m(path, [self._mesh()])
+            data = f3m.read_f3m(path)
+        self.assertEqual(data["bounds_min"], lo)
+        self.assertEqual(data["bounds_max"], hi)
+        self.assertEqual(len(data["meshes"]), 1)
+        self.assertEqual(data["meshes"][0].texture, "textures/test/x.t3x")
+        self.assertEqual(data["meshes"][0].color[3], 1.0)
+
+    def test_alpha_is_stored_in_color_alpha(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [self._mesh(alpha=0.5)])
+            data = f3m.read_f3m(path)
+        self.assertAlmostEqual(data["meshes"][0].color[3], 0.5)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,48 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
+## Cell pipeline (2026-11-09, stage 4 рисует настоящую ячейку)
+
+- Добавлен офлайн-путь «ESM → NIF → F3M1»:
+  - `tools/assets/esm.py` — минимальный TES4/ESM reader (GRUP, сжатие, XXXX,
+    CELL/REFR/MODL);
+  - `tools/assets/cell_probe.py` — инвентаризация ячеек;
+  - `tools/assets/convert_cell.py` — сборка одной интерьерной ячейки;
+  - `tools/assets/f3m.py` — общий writer/reader F3M1;
+  - `tools/assets/gamefs.py` — единый индекс loose/BSA;
+  - `nif.py` — подклассы NiNode, `NiAlphaProperty`, `NiStencilProperty`,
+    `BSShaderNoLightingProperty`, fallback UV/normal, флаги alpha/unlit.
+- Пилот `RanchHouseInterior03` (`0x0010561A`): 26 REFR, 25 с геометрией,
+  10 базовых форм (AudioMarker пропускается), 5 текстур, 5206 вершин /
+  9047 треугольников; `cell.f3m` 221 299 байт, текстуры 192 105 байт.
+- `platform/fnvload` stage 4 выбирает `sdmc:/3ds/fnvviewer/cell.f3m`
+  (fallback — `scene.f3m`), читает `camera.txt`, рисует opaque, затем
+  transparent (`C3D_AlphaBlend`, без записи depth), `MAX_MESHES=64`.
+- **Проверено в Azahar** (сборка `2026-11-09T12:54:28Z-5664f83dc605`):
+  `LoadDataFiles returned 1`, `Stage 3 finished (258.3 s)`,
+  `stage 4: scene sdmc:/3ds/fnvviewer/cell.f3m`,
+  5 мешей (1 transparent), 600 кадров, `linear free 6775808 -> 5899008`.
+  На железе ещё не проверено.
+- `fnvload.3dsx` SHA256:
+  `9648828620F15CADA6C720D1AC58A9DC6ADA3194E9146B91E750590491D59AC7`.
+
+Команды:
+
+```bash
+python tools/assets/cell_probe.py --game "D:/.../Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 --details
+python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 --out D:/fnv-cell --max-texture 256
+python tools/assets/test_assets.py
+python tools/assets/test_esm.py
+python tools/assets/test_cell.py
+```
+
+Ограничения MVP: только `FalloutNV.esm`; exterior/water/portals/LOD нет;
+нормали и alpha test не подключены; unlit-геометрия по умолчанию
+пропускается; transparent-батчи не сортируются по треугольникам.
+
+
 ## Обновление upstream (2026-11-09, stage 3 восстановлен)
 
 - Актуальный `fnv_decomp` `91e1b6e8d8bb` собран заново: **2887 из 2989** unit'ов
@@ -216,14 +258,13 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
 
 ## Следующие шаги
 
-1. **Stage 4 подтвердить на железе.** Запустить `H:\3ds\fnvload.3dsx`; после
-   длинной загрузки должна появиться вращающаяся модель (`snowglobedisplay`),
-   в логе — `stage 4: rendered ...`. Проверить, что модель и текстура
-   ориентированы правильно, и что память после `LoadDataFiles` выдерживает
-   citro3d (в Azahar свободно ~5.5 МиБ heap).
-2. **Дальше — расширять рендер:** alpha (`NiAlphaProperty`), normal maps,
-   больше типов NIF-узлов, затем настоящий рендер игровых ячеек вместо
-   тестовой модели.
+1. **Проверить `cell.f3m` на железе.** Скопировать `fnvload.3dsx` в
+   `H:\3ds\fnvload.3dsx`, а `D:\fnv-cell\cell.f3m`, `camera.txt` и
+   `textures\*` — в `H:\3ds\fnvviewer\`. После `LoadDataFiles` в логе должны
+   быть `stage 4: scene cell.f3m` и `rendered N frames`; на верхнем экране —
+   комната (`RanchHouseInterior03`). Сверить положение стен/пола с игрой.
+2. **Дальше — расширять рендер ячейки:** alpha test, normal maps, unlit
+   материалы, instancing/F3M2, несколько ячеек и exterior по радиусу.
 3. Логирование ручного режима **исправлено** в `2797b3a0c8d5`.
 4. Если железо снова упадёт: прислать `fnvplat.log` + дамп Luma, разобрать
    `tools/emu/luma_dump.py ... fnvload.elf`. Воспроизвести в Azahar

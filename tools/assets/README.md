@@ -1,17 +1,176 @@
 # Asset converter for the 3DS port
 
-Первый шаг подготовки ассетов Fallout: New Vegas для New 3DS. Инструмент
-работает **только на ПК**, читает оригинальные BSA/DDS и пишет производный
-набор в отдельный каталог. Игровые файлы не изменяются.
+Инструменты подготовки ассетов Fallout: New Vegas для New 3DS. Работают
+**только на ПК**, читают оригинальные ESM/BSA/DDS/NIF и пишут производный
+набор в отдельный каталог. Игровые файлы не изменяются и в репозиторий не
+попадают.
 
-Пока поддерживаются только **текстуры**. NIF-меши, анимации, звук и упаковка
-обратно в BSA — следующие этапы.
+Поддерживаются:
 
-## Модели (первый рендер)
+- BSA v104/v105 (`bsa.py`);
+- DDS DXT1/3/5 и несжатые RGB/RGBA (`dds.py`);
+- статические NIF `20.2.0.7` / BSVER 34 (`nif.py`);
+- ESM/TES4: ячейки, REFR и MODL базовых форм (`esm.py`);
+- сборка одной интерьерной ячейки в статическую сцену `F3M1`
+  (`convert_cell.py`).
 
-`convert_model.py` читает статический NIF из `Data`/BSA и пишет простой
-бинарный меш `scene.f3m` (позиции, UV, нормали, индексы) плюс `.t3x` для
-диффузной текстуры:
+## Быстрый старт: ячейка
+
+```bash
+python tools/assets/cell_probe.py \
+    --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 --details
+
+python tools/assets/convert_cell.py \
+    --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 --out D:/fnv-cell --max-texture 256
+```
+
+`cell_probe.py --list --min-refs 10 --max-refs 60` показывает кандидатов;
+`--json` сохраняет отчёт. `convert_cell.py` пишет:
+
+```
+<out>/cell.f3m                 статическая сцена F3M1
+<out>/textures/.../*.t3x       уникальные диффузные текстуры
+<out>/camera.txt               eye x y z + yaw/pitch в градусах
+<out>/cell.json                отчёт: REFR, меши, текстуры, бюджет, ошибки
+```
+
+На SD (или в `%APPDATA%\Azahar\sdmc`):
+
+```
+sdmc:/3ds/fnvviewer/cell.f3m
+sdmc:/3ds/fnvviewer/camera.txt
+sdmc:/3ds/fnvviewer/textures/...
+```
+
+`fnvload` stage 4 сам выбирает `cell.f3m`; если его нет — рисует старую
+`scene.f3m` и пишет `stage 4: scene ... (fallback: cell.f3m missing)`.
+
+## ESM reader (`esm.py`)
+
+Минимальный TES4-парсер, достаточный для извлечения ячейки:
+
+- 24-байтовые record/group headers, вложенные `GRUP` (типы 0, 2, 3, 6, 8, 9,
+  10);
+- сжатые записи (`0x00040000`, zlib + 4-байтовый исходный размер);
+- `XXXX` перед subrecord;
+- `CELL` (`EDID`, `DATA`), `REFR`/`ACHR` (`NAME`, `DATA`, `XSCL`);
+- `MODL` (и `MOD2`/`MOD3`/`MOD4` как fallback) базовых форм.
+
+Неизвестные группы и записи пропускаются по объявленному размеру. API:
+
+```python
+esm = EsmFile("Data/FalloutNV.esm")
+cell = esm.cell_by_edid("RanchHouseInterior03")
+for ref in esm.refs(cell):
+    form = esm.form(ref.base_id)
+    print(ref.base_id, form.signature, esm.model_path(form))
+```
+
+Ограничения: только один master-файл; локализованные строки не
+разворачиваются (EDID/MODL всегда обычные строки); отсутствующие формы и
+формы из неподключённых мастеров попадают в отчёт, но не останавливают
+конвертер.
+
+## NIF
+
+`nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы
+(`BSMultiBoundNode`, `BSMultiBoundRoom`, `BSOrderedNode`, `NiLODNode`,
+`NiSwitchNode`, `NiBillboardNode`, `NiBSPNode`): у них сначала идёт
+унаследованная часть `NiNode` с массивом children, поэтому обход безопасен,
+даже если хвостовые поля подкласса не разобраны.
+
+Геометрия: `NiTriShape`/`NiTriStrips` + `NiTriShapeData`/`NiTriStripsData`.
+Материалы:
+
+- `BSShaderPPLightingProperty` + `BSShaderTextureSet` — диффузная текстура;
+- `BSShaderNoLightingProperty` — FileName glow-карты, флаг `unlit`;
+- `NiMaterialProperty` — alpha и цвет;
+- `NiAlphaProperty` — blend/test;
+- `NiStencilProperty` — two-sided.
+
+Если нормалей или UV нет, подставляются `(0,0,1)` и `(0,0)`. Неизвестные
+shader-свойства попадают в `cell.json` (`unsupported_properties`).
+
+## Сборка ячейки (`convert_cell.py`)
+
+1. Находит CELL по EDID/FormID, собирает REFR.
+2. Пропускает ACHR/NPC, маркеры (`Marker*`, `AudioMarker`), формы без MODL и
+   формы из отсутствующих мастеров.
+3. Загружает каждый уникальный NIF один раз (loose `Data` → BSA,
+   регистронезависимо; к MODL добавляется `meshes/`).
+4. Применяет к вершинам и нормалям матрицу REFR:
+
+   ```
+   M = T(position) * Rz * Ry * Rx * S(XSCL)
+   ```
+
+   Порядок поворотов зафиксирован в `ref_matrix()` и покрыт тестом; если
+   стены/пол окажутся повёрнуты, менять его нужно в одном месте.
+5. Группирует треугольники по `(texture, alpha mode, color)`, режет батч при
+   65535 вершинах (16-битные индексы F3M1).
+6. Конвертирует только уникальные текстуры (по умолчанию 256 px,
+   `auto-etc1`, mipmaps).
+7. Считает бюджет: `cell.f3m` ≤ 1,5 МиБ, текстуры ≤ 2 МиБ, оценка GPU ≤ 4 МиБ.
+   Превышение — предупреждение в `cell.json`, не падение.
+8. Пишет `cell.f3m`, `textures/`, `camera.txt`, `cell.json`.
+
+Полезные флаги: `--dry-run`, `--max-refs`, `--radius`,
+`--skip-transparent`, `--include-unlit`, `--no-textures`, `--no-flip-v`,
+`--camera auto|x,y,z,yaw,pitch`.
+
+По умолчанию unlit-геометрия (`BSShaderNoLightingProperty`, например
+светящиеся плоскости окон) пропускается: корректного unlit-шейдера в MVP нет,
+и белая заливка портила бы картинку. Для эксперимента — `--include-unlit`.
+
+## Формат F3M1 (`f3m.py`)
+
+Little-endian:
+
+```
+char magic[4] = "F3M1"
+u32 version = 1
+u32 mesh_count
+f32 bounds_min[3], bounds_max[3]
+per mesh:
+    u32 vertex_count, u32 index_count
+    f32 color[4]                  # RGB + alpha (alpha < 1 = transparent)
+    u32 texture_length
+    char texture[texture_length]  # путь .t3x от asset root; пусто = без текстуры
+    f32 vertex[vertex_count][8]   # x y z | u v | nx ny nz
+    u16 index[index_count]
+```
+
+`color[3]` — единственный признак прозрачности в MVP: `1.0` — opaque,
+`< 1.0` — transparent batch. `convert_cell.py` ставит `0.99` для
+alpha-blended материалов; runtime рисует opaque первыми, затем transparent с
+`C3D_AlphaBlend`, без записи depth. Alpha test пока не эмулируется.
+
+`camera.txt`: `eye_x eye_y eye_z yaw_deg pitch_deg`, `0/90` по yaw — +X/+Y.
+Если файла нет, stage 4 использует старое авто-вращение `scene.f3m`.
+
+## Текстуры (`convert_textures.py`)
+
+```
+BSA (или loose-файл) -> DDS -> уменьшение с сохранением пропорций
+                     -> TGA -> tex3ds -> .t3x
+```
+
+- Декодирует DXT1/2/3/4/5 и несжатые RGB/RGBA.
+- `--max-size` ограничивает длинную сторону, `tex3ds` дополняет до степени
+  двойки и делает ETC1/ETC1A4 + mipmaps.
+- Нормали (`*_n.dds`) по умолчанию пропускаются: ETC портит векторные данные.
+  Флаг `--include-normals` конвертирует их как обычные текстуры.
+
+`tex3ds` ищется в `PATH`, `C:/devkitPro/tools/bin/tex3ds.exe` и
+`/opt/devkitpro/tools/bin`; переопределение — `TEX3DS`.
+
+## Модель (`convert_model.py`)
+
+Старая точка входа для одной модели; пишет `scene.f3m`, текстуры и
+`model.json`. Использует тот же `nif.py`/`f3m.py`, поэтому alpha/unlit-поля
+попадают и в одиночную сцену.
 
 ```bash
 python tools/assets/convert_model.py \
@@ -20,73 +179,7 @@ python tools/assets/convert_model.py \
     --out D:/fnv-viewer --max-texture 512
 ```
 
-Поддерживаются `BSFadeNode`/`NiNode`, `NiTriShape`/`NiTriStrips`,
-`NiTriShapeData`/`NiTriStripsData`, `BSShaderPPLightingProperty`,
-`BSShaderTextureSet`, `NiMaterialProperty`. Коллизии, скины, анимации и
-частицы пропускаются по размеру блока. NIF-версия — только Bethesda
-20.2.0.7 (BSVER 34, Fallout 3/NV).
-
-Результат проверяется приложением `platform/3dsviewer`: оно грузит
-`sdmc:/3ds/fnvviewer/scene.f3m`, текстуры через `Tex3DS_TextureImportStdio`
-и рисует модель с освещением citro3d.
-
-
-## Что делает
-
-```
-BSA (или loose-файл) -> DDS -> уменьшение с сохранением пропорций
-                     -> TGA -> tex3ds -> .t3x (+ manifest.json)
-```
-
-- Читает архивы Bethesda BSA v104/v105 (Fallout 3 / New Vegas / Skyrim).
-- Декодирует DXT1, DXT2, DXT3, DXT4, DXT5 и несжатые RGB/RGBA.
-- Уменьшает текстуру до `--max-size` по длинной стороне, пропорции сохраняются.
-- Отдаёт TGA в `tex3ds`, который делает ETC1/ETC1A4, mipmaps, swizzling и
-  дополнение до power-of-two. Рантайм читает результат через
-  `Tex3DS_TextureImportFD` (`<tex3ds.h>` из libctru).
-- Пишет `manifest.json`: исходный путь, формат, размеры, размер `.t3x`,
-  ошибки и дубликаты между архивами.
-
-Нормали (`*_n.dds`) по умолчанию пропускаются: блочное сжатие ETC портит
-векторные данные. Для них позже нужен отдельный путь (BC5/распаковка в
-кастомный формат). Флаг `--include-normals` заставляет конвертировать их
-как обычные текстуры — для экспериментов.
-
-## Использование
-
-```bash
-# одна папка текстур, максимум 256 px
-python tools/assets/convert_textures.py \
-    --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
-    --out  D:/fnv-assets-test \
-    --filter "*clutter/snowglobes/*_d.dds" \
-    --max-size 256
-
-# все диффузные текстуры до 512 px (долго: архивы ~1.2 ГБ, tex3ds на каждую)
-python tools/assets/convert_textures.py --game ... --out ... --max-size 512
-
-# только посмотреть, что попадёт под фильтр
-python tools/assets/convert_textures.py --game ... --out ... --dry-run
-```
-
-Полезные параметры:
-
-| Параметр | Значение |
-|---|---|
-| `--filter` | fnmatch-шаблон по пути в нижнем регистре, по умолчанию `textures/*.dds` (`*` также покрывает `/`) |
-| `--max-size` | максимальная сторона результата, по умолчанию 512 |
-| `--format` | значение `tex3ds -f`, по умолчанию `auto-etc1` |
-| `--no-mipmaps` | не генерировать mipmaps |
-| `--keep-tga` | оставить промежуточный TGA рядом с `.t3x` |
-| `--tex3ds-args` | дополнительные аргументы `tex3ds` |
-| `--limit N` | обработать только N первых текстур |
-
-`tex3ds` ищется в `PATH`, в `C:/devkitPro/tools/bin/tex3ds.exe` и в
-`/opt/devkitpro/tools/bin`. Переопределить путь: переменная `TEX3DS`.
-
 ## BSA
-
-Отдельный просмотрщик/экстрактор:
 
 ```bash
 python tools/assets/bsa.py list "Data/Fallout - Textures.bsa" --filter "*snowglobe*"
@@ -94,30 +187,47 @@ python tools/assets/bsa.py extract "Data/Fallout - Textures.bsa" \
     "textures/clutter/snowglobes/snowglobe_glass_d.dds" out.dds
 ```
 
-Особенности формата, которые учтены в `bsa.py`:
+Особенности формата, которые учтены: offset папки хранится как
+`смещение_имени + суммарная_длина_имён`; таблица имён файлов — отдельный блок
+после папок; у Fallout 3/NV (флаг `0x100`) блок данных начинается с bzstring
+полного пути; пустые строки в конце таблицы имён отбрасываются.
 
-- offset папки в таблице хранится как `смещение_имени + суммарная_длина_имён`;
-- таблица имён файлов лежит отдельным блоком после блока папок;
-- у Fallout 3/NV (флаг `0x100`) каждый блок данных начинается с bzstring
-  полного пути, затем идёт `uint32` исходного размера и zlib-поток;
-- в некоторых архивах таблица имён заканчивается пустыми строками — они
-  отбрасываются.
+## Тесты
+
+```bash
+python tools/assets/test_assets.py   # DDS/TGA/F3M1
+python tools/assets/test_esm.py      # синтетический ESM: GRUP/сжатие/XXXX/REFR
+python tools/assets/test_cell.py     # матрицы REFR, группировка, камера, F3M1
+```
+
+Тесты не требуют игровых файлов. Реальные проверки:
+
+```bash
+python tools/assets/cell_probe.py --game "D:/.../Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 --details --json D:/fnv-cell/probe.json
+python tools/assets/convert_cell.py --game "D:/.../Fallout New Vegas enplczru" \
+    --cell RanchHouseInterior03 --out D:/fnv-cell
+```
+
+Пилотная ячейка `RanchHouseInterior03` (vanilla `FalloutNV.esm`): 26 REFR,
+25 с геометрией, 10 базовых форм (один `AudioMarker` пропускается), 5
+уникальных текстур, ~5,2 тыс. вершин / ~9,0 тыс. треугольников.
 
 ## Ограничения
 
-- Только base level DDS: mipmaps пересоздаются `tex3ds`.
-- Cube maps, volume textures, BC4/BC5 не поддерживаются (попадают в
-  `manifest.json` как ошибки).
-- DXT2/DXT4 трактуются как DXT3/DXT5 (это одно и то же сжатие, отличается
-  только трактовка alpha).
-- Пропорции сохраняются; power-of-two и UV-подрезание — на стороне tex3ds.
-- Loose-файлы в `Data/Textures` имеют приоритет над архивами; при дубликатах
-  между BSA побеждает архив, идущий раньше по алфавиту (для ванильных
-  архивов это ожидаемый порядок; при необходимости можно добавить учёт
-  load order).
+- Только base level DDS: mipmaps пересоздаются `tex3ds`; cube/volume/BC4/BC5
+  не поддерживаются.
+- DXT2/DXT4 трактуются как DXT3/DXT5.
+- NIF: только Bethesda 20.2.0.7 (BSVER 34, Fallout 3/NV); Havok, скины,
+  анимации и частицы пропускаются по размеру блока.
+- MVP работает с одним `FalloutNV.esm`; DLC/моды и exterior-мир — следующие
+  этапы. Water, portals, LOD, normal maps, alpha test и unlit-шейдеры пока не
+  реализованы.
+- Прозрачность без сортировки треугольников: transparent-батчи рисуются
+  после opaque, поэтому возможны артефакты у пересекающегося стекла.
 
 ## Следующий шаг
 
-Взять одну статическую модель (`NIF`), выгрузить её текстуры этим
-конвертером и загрузить `.t3x` в тестовом приложении citro3d. Так проверим
-весь путь «BSA -> экран консоли» до того, как расширять конвертер на меши.
+1. Проверить `cell.f3m` на New 3DS, сверить положение стен/пола с игрой.
+2. Добавить alpha test/normal maps и unlit-материалы.
+3. Instancing/F3M2 и несколько ячеек, затем exterior по радиусу.

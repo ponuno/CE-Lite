@@ -22,7 +22,8 @@ test/             host tests (make -C test run: ASan + UBSan)
 ## Decisions
 
 - **Memory.** The 3DS heap area is 96 MiB of address space (`0x08000000..0x0E000000`).
-  - libctru's own heap (newlib `malloc`) is set to 16 MiB with `__ctru_heap_size`; the linear (GPU) heap to 24 MiB.
+  - libctru's own heap (newlib `malloc`) is set to **72 MiB** with `__ctru_heap_size`; the linear (GPU) heap to **8 MiB** (`CTRU_HEAP_SIZE`/`CTRU_LINEAR_SIZE` in `src/os_3ds.c`).
+  - This is the budget `LoadDataFiles` has to fit in: the game's `operator new`/`FormHeap_Allocate` ends in newlib `malloc` because its `VirtualAlloc` arenas are not initialised by this start-up. After stage 3 it holds about 36 MiB; Azahar reported `heap+vm 19896 KiB` on the current build.
   - The rest of the area is address space for `VirtualAlloc`:
     - a reservation takes address space (64 KiB aligned, one bit per page);
     - a commit maps pages with `svcControlMemory(MEMOP_ALLOC)` and zeroes them;
@@ -61,6 +62,28 @@ test/             host tests (make -C test run: ASan + UBSan)
   - `fopen` takes game paths.
 - **Named traps.** `gen_named_traps.py` writes a weak function for every symbol that is still undefined. Calling one stops with its name (`missing: DirectInput8Create`).
   - Give it the libraries as well (libctru.a, libc.a, libm.a, libgcc.a). Otherwise a weak trap would keep the linker from taking the real function out of the archive.
+
+## Stage 4: cell renderer
+
+`platform/fnvload/render_test.c` loads an `F3M1` scene and draws it with
+citro3d after `LoadDataFiles` has finished:
+
+- picks `sdmc:/3ds/fnvviewer/cell.f3m` when present, otherwise falls back to
+  `scene.f3m`; `main.cpp` writes `stage 4: scene ...` to the log;
+- `sdmc:/3ds/fnvviewer/camera.txt` (`x y z yaw pitch`, degrees) fixes the
+  camera inside the cell; without it the old auto-fit/rotation path is used;
+- per-mesh `color[3]` selects an opaque or transparent batch. Opaque meshes are
+  drawn first with depth writes; transparent meshes follow with
+  `C3D_AlphaBlend` and `GPU_WRITE_COLOR` (no depth writes). The TEV constant
+  colour carries the batch alpha;
+- `MAX_MESHES` is 64; vertices/indices and `.t3x` textures live in the linear
+  heap. The log prints mesh/vertex/triangle counts and
+  `linearSpaceFree()` before and after loading (`linear free A -> B bytes`).
+
+The cell itself is produced offline by `tools/assets/convert_cell.py`; see
+`tools/assets/README.md`. The pilot `RanchHouseInterior03` needs ~221 KiB for
+`cell.f3m` and ~192 KiB of textures, leaving ~5.9 MiB of linear heap free in
+Azahar after loading.
 
 ## Not here yet
 

@@ -268,6 +268,12 @@ def convert_one(src: Source, out_root: str, max_size: int, fmt: str,
     }
 
 
+def host_path(value: str) -> str:
+    if value and os.sep == "/":
+        return value.replace("\\", "/")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Convert FNV DDS textures to 3DS .t3x")
@@ -291,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tex3ds-args", default="",
                     help="extra arguments passed to tex3ds")
     args = ap.parse_args(argv)
+    args.game = host_path(args.game)
+    args.out = host_path(args.out)
 
     if args.max_size < 8:
         ap.error("--max-size must be >= 8")

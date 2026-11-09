@@ -32,7 +32,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(
@@ -40,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
 
 import bsa as bsa_mod
 import convert_textures
+import f3m
 import nif as nif_mod
 
 
@@ -65,53 +65,10 @@ def load_nif(game: str, inner: str) -> tuple[bytes, str | None]:
     raise SystemExit(f"error: {inner!r} not found as a loose file or in Data/*.bsa")
 
 
-def write_f3m(path: str, scene: nif_mod.Scene, textures: dict[str, str | None],
-              flip_v: bool = True):
-    meshes = []
-    lo = [1e30, 1e30, 1e30]
-    hi = [-1e30, -1e30, -1e30]
-
-    for mesh in scene.meshes:
-        if not mesh.vertices or not mesh.indices:
-            continue
-        if max(mesh.indices) > 0xFFFF:
-            raise SystemExit(f"{mesh.name}: more than 65535 vertices")
-        tex = None
-        if mesh.texture:
-            key = mesh.texture.replace("\\", "/").lower()
-            tex = textures.get(key)
-        meshes.append((mesh, tex))
-        for v in mesh.vertices:
-            for i in range(3):
-                lo[i] = min(lo[i], v[i])
-                hi[i] = max(hi[i], v[i])
-
-    if not meshes:
-        raise SystemExit("error: the NIF has no renderable geometry")
-
-    with open(path, "wb") as f:
-        f.write(b"F3M1")
-        f.write(struct.pack("<II", 1, len(meshes)))
-        f.write(struct.pack("<6f", *lo, *hi))
-        for mesh, tex in meshes:
-            data = bytearray()
-            for i, p in enumerate(mesh.vertices):
-                u, v = mesh.uvs[i] if i < len(mesh.uvs) else (0.0, 0.0)
-                # NIF UVs use the OpenGL origin (V=0 at the bottom); the 3DS
-                # texture origin is top-left, so flip V here.
-                if flip_v:
-                    v = 1.0 - v
-                nx, ny, nz = mesh.normals[i] if i < len(mesh.normals) else (0.0, 0.0, 1.0)
-                data += struct.pack("<8f", p[0], p[1], p[2], u, v, nx, ny, nz)
-            for index in mesh.indices:
-                data += struct.pack("<H", index)
-            name = (tex or "").encode("utf-8")
-            r, g, b = mesh.material_color
-            f.write(struct.pack("<II4fI", len(mesh.vertices), len(mesh.indices),
-                                r, g, b, mesh.material_alpha, len(name)))
-            f.write(name)
-            f.write(data)
-    return lo, hi
+def host_path(value: str) -> str:
+    if value and os.sep == "/":
+        return value.replace("\\", "/")
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -129,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-flip-v", action="store_true",
                     help="keep NIF V coordinates (debugging texture orientation)")
     args = ap.parse_args(argv)
+    args.game = host_path(args.game)
+    args.out = host_path(args.out)
 
     nif_bytes, archive = load_nif(args.game, args.nif)
     nif = nif_mod.NifFile(nif_bytes)
@@ -168,8 +127,8 @@ def main(argv: list[str] | None = None) -> int:
 
     os.makedirs(args.out, exist_ok=True)
     out_path = os.path.join(args.out, "scene.f3m")
-    lo, hi = write_f3m(out_path, scene, {m.texture: m.texture for m in scene.meshes if m.texture},
-                       flip_v=not args.no_flip_v)
+    lo, hi = f3m.write_f3m(out_path, scene.meshes,
+                           flip_v=not args.no_flip_v)
     manifest = {
         "source": args.nif,
         "archive": os.path.basename(archive) if archive else None,

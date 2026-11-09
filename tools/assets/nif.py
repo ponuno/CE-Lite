@@ -34,6 +34,24 @@ import sys
 NIF_VERSION = 0x14020007          # 20.2.0.7
 SUPPORTED_BSVER = {34}            # Fallout 3 / New Vegas
 
+# Subclasses of NiNode: the inherited part (including the children array) is
+# serialised first, so walking it is safe even when the trailing fields of the
+# subclass are not decoded here.
+NODE_TYPES = {
+    "NiNode", "BSFadeNode", "BSMultiBoundNode", "BSMultiBoundRoom",
+    "BSOrderedNode", "NiLODNode", "NiSwitchNode", "NiBillboardNode",
+    "NiBSPNode", "NiSortAdjustNode",
+}
+
+# Shader property types that may appear in Fallout NV files but whose layout is
+# not decoded yet.  They are counted and reported by the converter instead of
+# being guessed.
+UNSUPPORTED_SHADER_PROPERTIES = {
+    "BSShaderProperty", "BSEffectShaderProperty", "BSLightingShaderProperty",
+    "BSSkyShaderProperty", "BSWaterShaderProperty",
+}
+
+
 
 class NifError(Exception):
     pass
@@ -120,6 +138,10 @@ class Mesh:
         self.texture: str | None = None
         self.material_alpha = 1.0
         self.material_color = (1.0, 1.0, 1.0)
+        self.alpha_blend = False
+        self.alpha_test = False
+        self.two_sided = False
+        self.unlit = False
         self.transform = identity()
 
 
@@ -127,6 +149,8 @@ class Scene:
     def __init__(self):
         self.meshes: list[Mesh] = []
         self.textures: list[str] = []
+        self.unsupported_properties: dict[str, int] = {}
+
 
 
 # ---- 4x4 row-major matrices -------------------------------------------------
@@ -183,6 +207,7 @@ class NifFile:
         self.data = data
         self.strings: list[str] = []
         self.blocks: list[Block] = []
+        self.unsupported_properties: dict[str, int] = {}
         self._parse_header()
 
     @classmethod
@@ -344,45 +369,92 @@ class NifFile:
 
     # ---- materials ----
 
+    def _shader_property(self, block: Block):
+        """Return (texture, unlit) for a known shader property block."""
+        r = block.reader(self.data)
+        if block.type == "BSShaderPPLightingProperty":
+            self._net(r)         # name / extra / controller
+            r.u16()              # shade flags
+            r.u32()              # shader type
+            r.u32()              # shader flags
+            r.u32()              # shader flags 2
+            r.f32()              # environment map scale
+            r.u32()              # texture clamp mode
+            tex_set = r.i32()
+            if 0 <= tex_set < len(self.blocks) and self.blocks[tex_set].type == "BSShaderTextureSet":
+                tr = self.blocks[tex_set].reader(self.data)
+                count = tr.u32()
+                textures = [tr.sized_string() for _ in range(count)]
+                if textures and textures[0]:
+                    return textures[0], False
+            return None, False
+        if block.type == "BSShaderNoLightingProperty":
+            # BSShaderLightingProperty = BSShaderProperty (16 bytes for
+            # BSVER <= 34) + clamp mode; the no-lighting variant then stores
+            # a SizedString glow-map name and four falloff floats.
+            self._net(r)         # name / extra / controller
+            r.u16()              # shade flags
+            r.u32()              # shader type
+            r.u32()              # shader flags
+            r.u32()              # shader flags 2
+            r.f32()              # environment map scale
+            r.u32()              # texture clamp mode
+            name = r.sized_string()
+            return (name or None), True
+        return None, False
+
     def _texture_for_shape(self, props):
         for prop in props:
             if not (0 <= prop < len(self.blocks)):
                 continue
             block = self.blocks[prop]
-            if block.type == "BSShaderPPLightingProperty":
-                r = block.reader(self.data)
-                self._net(r)         # name / extra / controller
-                r.u16()              # shade flags
-                r.u32()              # shader type
-                r.u32()              # shader flags
-                r.u32()              # shader flags 2
-                r.f32()              # environment map scale
-                r.u32()              # texture clamp mode
-                tex_set = r.i32()
-                if 0 <= tex_set < len(self.blocks) and self.blocks[tex_set].type == "BSShaderTextureSet":
-                    tr = self.blocks[tex_set].reader(self.data)
-                    count = tr.u32()
-                    textures = [tr.sized_string() for _ in range(count)]
-                    if textures and textures[0]:
-                        return textures[0]
+            if block.type in ("BSShaderPPLightingProperty",
+                              "BSShaderNoLightingProperty"):
+                tex, _unlit = self._shader_property(block)
+                if tex:
+                    return tex
+            elif block.type in UNSUPPORTED_SHADER_PROPERTIES:
+                self.unsupported_properties[block.type] = \
+                    self.unsupported_properties.get(block.type, 0) + 1
         return None
 
     def _material(self, props):
         alpha, color = 1.0, (1.0, 1.0, 1.0)
+        alpha_blend = False
+        alpha_test = False
+        two_sided = False
+        unlit = False
         for prop in props:
             if not (0 <= prop < len(self.blocks)):
                 continue
             block = self.blocks[prop]
-            if block.type != "NiMaterialProperty":
-                continue
-            r = block.reader(self.data)
-            self._net(r)
-            spec = r.vec3()
-            r.vec3()                 # emissive
-            r.f32()                  # glossiness
-            alpha = r.f32()
-            color = tuple(min(1.0, max(0.0, c)) for c in spec) if any(spec) else (1.0, 1.0, 1.0)
-        return alpha, color
+            if block.type == "NiMaterialProperty":
+                r = block.reader(self.data)
+                self._net(r)
+                spec = r.vec3()
+                r.vec3()             # emissive
+                r.f32()              # glossiness
+                alpha = r.f32()
+                color = (tuple(min(1.0, max(0.0, c)) for c in spec)
+                         if any(spec) else (1.0, 1.0, 1.0))
+            elif block.type == "NiAlphaProperty":
+                r = block.reader(self.data)
+                self._net(r)
+                flags = r.u16()
+                r.u8()               # threshold
+                alpha_blend = bool(flags & 0x0001)
+                alpha_test = bool(flags & 0x0200)
+            elif block.type == "NiStencilProperty":
+                r = block.reader(self.data)
+                self._net(r)
+                flags = r.u16()
+                two_sided = ((flags >> 10) & 0x3) == 0x3
+            elif block.type in ("BSShaderPPLightingProperty",
+                                "BSShaderNoLightingProperty"):
+                _tex, prop_unlit = self._shader_property(block)
+                unlit = unlit or prop_unlit
+        return alpha, color, alpha_blend, alpha_test, two_sided, unlit
+
 
     # ---- scene walk ----
 
@@ -397,7 +469,7 @@ class NifFile:
             block = self.blocks[index]
             r = block.reader(self.data)
 
-            if block.type in ("NiNode", "BSFadeNode"):
+            if block.type in NODE_TYPES:
                 name, _ = self._net(r)
                 translation, rotation, scale, props, _coll = self._av(r)
                 local = mat_mul(parent, local_transform(translation, rotation, scale))
@@ -424,7 +496,8 @@ class NifFile:
                 mesh.name = name or block.type
                 mesh.transform = mat_mul(parent, local)
                 mesh.texture = self._texture_for_shape(props)
-                mesh.material_alpha, mesh.material_color = self._material(props)
+                (mesh.material_alpha, mesh.material_color, mesh.alpha_blend,
+                 mesh.alpha_test, mesh.two_sided, mesh.unlit) = self._material(props)
                 for i, v in enumerate(vertices):
                     mesh.vertices.append(transform_point(mesh.transform, v))
                     n = normals[i] if i < len(normals) else (0.0, 0.0, 1.0)
@@ -441,6 +514,7 @@ class NifFile:
 
         if self.blocks:
             walk(0, identity())
+        scene.unsupported_properties = dict(self.unsupported_properties)
         return scene
 
 

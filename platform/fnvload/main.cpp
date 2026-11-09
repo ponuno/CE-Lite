@@ -241,11 +241,22 @@ int main()
         gspWaitForVBlank();
         SAY("stage 4: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
             old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
-        int frames = render_test_run("sdmc:/3ds/fnvviewer/scene.f3m",
-                                     "sdmc:/3ds/fnvviewer/",
+        const char* cell_scene = "sdmc:/3ds/fnvviewer/cell.f3m";
+        const char* fallback_scene = "sdmc:/3ds/fnvviewer/scene.f3m";
+        bool fallback = file_size(cell_scene) == 0;
+        const char* scene_path = fallback ? fallback_scene : cell_scene;
+        SAY("stage 4: scene %s%s\n", scene_path,
+            fallback ? " (fallback: cell.f3m missing)" : "");
+        int frames = render_test_run(scene_path, "sdmc:/3ds/fnvviewer/",
                                      auto_run() ? 600 : 0);
+        if (frames < 0 && !fallback)
+        {
+            SAY("stage 4: cell.f3m invalid, falling back to scene.f3m\n");
+            frames = render_test_run(fallback_scene, "sdmc:/3ds/fnvviewer/",
+                                     auto_run() ? 600 : 0);
+        }
         if (frames < 0)
-            SAY("stage 4: scene.f3m not found or invalid, skipped\n");
+            SAY("stage 4: no valid scene, skipped\n");
         else
             SAY("stage 4: rendered %d frames\n", frames);
         wait_start("All done. Log: sdmc:/3ds/fnv/fnvplat.log");

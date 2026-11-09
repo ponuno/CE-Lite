@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Build one Fallout: New Vegas interior cell into a static 3DS scene.
+
+Pipeline::
+
+    FalloutNV.esm -> CELL/REFR -> base form MODL -> NIF -> REFR transform
+                  -> batches grouped by texture/material -> cell.f3m
+                  -> textures/**/*.t3x -> camera.txt + cell.json
+
+The converter is offline and read-only with respect to the game: every NIF and
+DDS comes from ``Data`` or its BSA archives, and all output goes to ``--out``.
+The result is consumed by stage 4 of ``platform/fnvload`` (or 3dsviewer).
+
+Example::
+
+    python tools/assets/convert_cell.py \
+        --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
+        --cell RanchHouseInterior03 --out D:/fnv-cell --max-texture 256
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(
+    __file__.replace("\\", "/"))))
+
+import convert_textures
+import esm as esm_mod
+import f3m
+import nif as nif_mod
+from gamefs import GameFiles
+
+MAX_F3M_BYTES = int(1.5 * 1024 * 1024)
+MAX_TEXTURE_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_BYTES = 4 * 1024 * 1024
+
+
+def host_path(value: str | None) -> str | None:
+    if value and os.sep == "/":
+        return value.replace("\\", "/")
+    return value
+
+
+# ---- REFR transform ---------------------------------------------------------
+
+def _mat3_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
+            for i in range(3)]
+
+
+def _euler_matrix(rx: float, ry: float, rz: float):
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rot_x = [[1.0, 0.0, 0.0],
+             [0.0, cx, -sx],
+             [0.0, sx, cx]]
+    rot_y = [[cy, 0.0, sy],
+             [0.0, 1.0, 0.0],
+             [-sy, 0.0, cy]]
+    rot_z = [[cz, -sz, 0.0],
+             [sz, cz, 0.0],
+             [0.0, 0.0, 1.0]]
+    return _mat3_mul(rot_z, _mat3_mul(rot_y, rot_x))
+
+
+def ref_matrix(ref) -> list[list[float]]:
+    """Gamebryo REFR placement: T * Rz * Ry * Rx * S (Z is up)."""
+    m = nif_mod.identity()
+    rot = _euler_matrix(ref.rx, ref.ry, ref.rz)
+    scale = ref.scale if ref.scale else 1.0
+    for i in range(3):
+        for j in range(3):
+            m[i][j] = rot[i][j] * scale
+    m[0][3], m[1][3], m[2][3] = ref.x, ref.y, ref.z
+    return m
+
+
+def transform_mesh(mesh, matrix):
+    out = nif_mod.Mesh()
+    out.name = mesh.name
+    out.texture = mesh.texture
+    out.material_alpha = mesh.material_alpha
+    out.material_color = mesh.material_color
+    out.alpha_blend = mesh.alpha_blend
+    out.alpha_test = mesh.alpha_test
+    out.two_sided = mesh.two_sided
+    out.unlit = mesh.unlit
+    for v in mesh.vertices:
+        out.vertices.append(nif_mod.transform_point(matrix, v))
+    for n in mesh.normals:
+        out.normals.append(nif_mod.normalize(nif_mod.transform_normal(matrix, n)))
+    out.uvs.extend(mesh.uvs)
+    out.indices.extend(mesh.indices)
+    return out
+
+
+# ---- grouping ---------------------------------------------------------------
+
+def mesh_key(mesh) -> tuple:
+    texture = (mesh.texture or "").replace("\\", "/").lower()
+    if mesh.alpha_blend or mesh.material_alpha < 0.999:
+        alpha_mode = "blend"
+    elif mesh.alpha_test:
+        alpha_mode = "test"
+    else:
+        alpha_mode = "opaque"
+    color = tuple(round(c, 3) for c in mesh.material_color)
+    return (texture, alpha_mode, color)
+
+
+def out_alpha(mesh) -> float:
+    if mesh.alpha_blend or mesh.material_alpha < 0.999:
+        return min(mesh.material_alpha, 0.99)
+    return 1.0
+
+
+def group_meshes(meshes) -> list[nif_mod.Mesh]:
+    """Merge triangles by material key; split batches at 65535 vertices."""
+    groups: dict[tuple, list[nif_mod.Mesh]] = {}
+    for mesh in meshes:
+        if not mesh.vertices or not mesh.indices:
+            continue
+        key = mesh_key(mesh)
+        chunks = groups.setdefault(key, [])
+        if not chunks or len(chunks[-1].vertices) + len(mesh.vertices) > 0xFFFF:
+            chunk = nif_mod.Mesh()
+            chunk.name = mesh.name
+            chunk.texture = mesh.texture
+            chunk.material_alpha = out_alpha(mesh)
+            chunk.material_color = mesh.material_color
+            chunk.alpha_blend = mesh.alpha_blend
+            chunk.alpha_test = mesh.alpha_test
+            chunk.two_sided = mesh.two_sided
+            chunk.unlit = mesh.unlit
+            chunks.append(chunk)
+        chunk = chunks[-1]
+        base = len(chunk.vertices)
+        chunk.vertices.extend(mesh.vertices)
+        chunk.normals.extend(mesh.normals)
+        chunk.uvs.extend(mesh.uvs)
+        chunk.indices.extend(base + i for i in mesh.indices)
+    result = []
+    for key in sorted(groups, key=lambda k: (k[0], k[1], k[2])):
+        result.extend(groups[key])
+    return result
+
+
+def scene_stats(meshes) -> dict:
+    return {
+        "batches": len(meshes),
+        "vertices": sum(len(m.vertices) for m in meshes),
+        "triangles": sum(len(m.indices) // 3 for m in meshes),
+        "textures": len({(m.texture or "").lower() for m in meshes if m.texture}),
+        "transparent": sum(1 for m in meshes if m.material_alpha < 0.999),
+    }
+
+
+# ---- camera -----------------------------------------------------------------
+
+def auto_camera(bounds_min, bounds_max) -> tuple[list[float], float, float]:
+    center = [(bounds_min[i] + bounds_max[i]) * 0.5 for i in range(3)]
+    height = bounds_max[2] - bounds_min[2]
+    eye_z = center[2] + 128.0
+    if height > 1.0 and eye_z > bounds_max[2] - 8.0:
+        eye_z = center[2] + height * 0.25
+    eye = [center[0], center[1], eye_z]
+    dx = bounds_max[0] - bounds_min[0]
+    dy = bounds_max[1] - bounds_min[1]
+    yaw = 0.0 if dx >= dy else 90.0
+    pitch = 0.0
+    return eye, yaw, pitch
+
+
+def parse_camera(value: str, bounds_min, bounds_max):
+    if value == "auto":
+        return auto_camera(bounds_min, bounds_max)
+    parts = [p for p in value.replace(",", " ").split() if p]
+    if len(parts) != 5:
+        raise ValueError("--camera must be 'auto' or x,y,z,yaw,pitch")
+    x, y, z, yaw, pitch = (float(p) for p in parts)
+    return [x, y, z], yaw, pitch
+
+
+def camera_text(eye, yaw, pitch) -> str:
+    return (f"{eye[0]:.3f} {eye[1]:.3f} {eye[2]:.3f} "
+            f"{yaw:.3f} {pitch:.3f}\n")
+
+
+# ---- main -------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Convert one Fallout: NV interior cell for the 3DS viewer.")
+    ap.add_argument("--game", required=True,
+                    help="game root (contains Data/) or the Data folder")
+    ap.add_argument("--esm", default=None,
+                    help="master file (default: <game>/Data/FalloutNV.esm)")
+    ap.add_argument("--cell", required=True, help="cell EDID or form ID")
+    ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument("--max-texture", type=int, default=256,
+                    help="largest texture side (default 256)")
+    ap.add_argument("--max-refs", type=int, default=0,
+                    help="use at most N placed references")
+    ap.add_argument("--radius", type=float, default=0.0,
+                    help="keep references within this distance of the centre")
+    ap.add_argument("--camera", default="auto",
+                    help="'auto' or x,y,z,yaw,pitch (degrees)")
+    ap.add_argument("--skip-transparent", action="store_true",
+                    help="leave out alpha-blended materials (glass)")
+    ap.add_argument("--include-unlit", action="store_true",
+                    help="keep BSEffectShader/NoLighting geometry (drawn lit)")
+    ap.add_argument("--no-textures", action="store_true",
+                    help="write the mesh without converting textures")
+    ap.add_argument("--no-flip-v", action="store_true",
+                    help="keep NIF texture V coordinates (debugging)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="parse and report, but write nothing")
+    args = ap.parse_args(argv)
+
+    game_dir = host_path(args.game)
+    esm_path = host_path(args.esm) if args.esm else os.path.join(
+        game_dir, "Data", "FalloutNV.esm")
+    out_dir = host_path(args.out)
+    if not os.path.isfile(esm_path):
+        ap.error(f"ESM not found: {esm_path}")
+
+    print(f"ESM: {esm_path}")
+    esm = esm_mod.EsmFile(esm_path)
+    cell = esm.find_cell(args.cell)
+    if cell is None:
+        print(f"error: cell {args.cell!r} not found", file=sys.stderr)
+        return 1
+    print(f"cell: {cell.edid} (0x{cell.form_id:08X}), interior={cell.is_interior}")
+
+    game = GameFiles(game_dir)
+    for warning in game.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+
+    refs = esm.refs(cell)
+    skipped = {"missing form": 0, "actor": 0, "marker": 0, "no model": 0,
+               "outside radius": 0, "limit": 0}
+    candidates = []
+    for ref in refs:
+        form = esm.form(ref.base_id)
+        if form is None:
+            skipped["missing form"] += 1
+            continue
+        if form.is_actor:
+            skipped["actor"] += 1
+            continue
+        edid = (form.edid or "").lower()
+        if edid.startswith("marker") or "audiomarker" in edid:
+            skipped["marker"] += 1
+            continue
+        if not form.model:
+            skipped["no model"] += 1
+            continue
+        candidates.append((ref, form))
+
+    if args.radius > 0 and candidates:
+        cx = sum(r.x for r, _f in candidates) / len(candidates)
+        cy = sum(r.y for r, _f in candidates) / len(candidates)
+        cz = sum(r.z for r, _f in candidates) / len(candidates)
+        kept = []
+        for ref, form in candidates:
+            if math.dist((ref.x, ref.y, ref.z), (cx, cy, cz)) <= args.radius:
+                kept.append((ref, form))
+            else:
+                skipped["outside radius"] += 1
+        candidates = kept
+    if args.max_refs and len(candidates) > args.max_refs:
+        skipped["limit"] = len(candidates) - args.max_refs
+        candidates = candidates[:args.max_refs]
+
+    if not candidates:
+        print("error: no renderable references after filtering", file=sys.stderr)
+        return 1
+
+    # Load each NIF once.
+    model_cache: dict[str, dict] = {}
+    errors: list[str] = []
+    unsupported: dict[str, int] = {}
+    for _ref, form in candidates:
+        key = form.model.replace("\\", "/").lower()
+        if key in model_cache:
+            continue
+        try:
+            data, archive, resolved = game.read_model(form.model)
+            niche = nif_mod.NifFile(data).scene()
+            model_cache[key] = {"scene": niche, "archive": archive,
+                                "resolved": resolved}
+            for name, count in niche.unsupported_properties.items():
+                unsupported[name] = unsupported.get(name, 0) + count
+        except Exception as exc:
+            model_cache[key] = {"error": f"{type(exc).__name__}: {exc}"}
+            errors.append(f"{form.model}: {model_cache[key]['error']}")
+
+    transformed: list[nif_mod.Mesh] = []
+    used_refs = 0
+    model_counts: dict[str, dict] = {}
+    skipped_mesh = {"no geometry": 0, "transparent": 0, "unlit": 0}
+    for ref, form in candidates:
+        info = model_cache.get(form.model.replace("\\", "/").lower())
+        if not info or "scene" not in info:
+            continue
+        matrix = ref_matrix(ref)
+        used = 0
+        for mesh in info["scene"].meshes:
+            if not mesh.vertices or not mesh.indices:
+                skipped_mesh["no geometry"] += 1
+                continue
+            if args.skip_transparent and (mesh.alpha_blend or
+                                          mesh.material_alpha < 0.999):
+                skipped_mesh["transparent"] += 1
+                continue
+            if mesh.unlit and not args.include_unlit:
+                skipped_mesh["unlit"] += 1
+                continue
+            transformed.append(transform_mesh(mesh, matrix))
+            used += 1
+        if used:
+            used_refs += 1
+            item = model_counts.setdefault(
+                form.model, {"model": form.model, "refs": 0, "meshes": 0,
+                             "triangles": 0})
+            item["refs"] += 1
+            item["meshes"] += used
+            item["triangles"] += sum(len(m.indices) // 3
+                                     for m in info["scene"].meshes)
+
+    if not transformed:
+        print("error: no geometry after filtering", file=sys.stderr)
+        return 1
+
+    batches = group_meshes(transformed)
+    stats = scene_stats(batches)
+    print(f"refs: {len(refs)}, used: {used_refs}, batches: {stats['batches']}, "
+          f"vertices: {stats['vertices']}, triangles: {stats['triangles']}")
+    for name, count in sorted(skipped.items()):
+        if count:
+            print(f"  skipped {name}: {count}")
+    for name, count in sorted(skipped_mesh.items()):
+        if count:
+            print(f"  meshes {name}: {count}")
+    if errors:
+        for error in errors:
+            print(f"  model error: {error}", file=sys.stderr)
+
+    texture_report: dict[str, dict] = {}
+    missing_textures: list[str] = []
+    texture_bytes = 0
+    tex3ds = None
+    if not args.no_textures and not args.dry_run and stats["textures"]:
+        tex3ds = convert_textures.find_tex3ds()
+        sources = game.all_texture_sources()
+        for batch in batches:
+            raw = (batch.texture or "").replace("\\", "/").lower()
+            if not raw or raw in texture_report or raw in missing_textures:
+                continue
+            source = sources.get(raw)
+            if source is None:
+                source = game.read_texture_source(raw)
+            if source is None:
+                missing_textures.append(raw)
+                continue
+            try:
+                info = convert_textures.convert_one(
+                    source, out_dir, args.max_texture, "auto-etc1", True,
+                    False, tex3ds, [])
+                texture_report[raw] = info
+                texture_bytes += info["output_size"]
+                print(f"  texture {raw}: {info['width']}x{info['height']} -> "
+                      f"{info['output']} ({info['output_size']} bytes)")
+            except Exception as exc:
+                missing_textures.append(raw)
+                errors.append(f"texture {raw}: {type(exc).__name__}: {exc}")
+        for batch in batches:
+            raw = (batch.texture or "").replace("\\", "/").lower()
+            info = texture_report.get(raw)
+            batch.texture = info["output"] if info else None
+    elif args.no_textures:
+        for batch in batches:
+            batch.texture = None
+
+    bounds_min, bounds_max = f3m.compute_bounds(batches)
+    try:
+        eye, yaw, pitch = parse_camera(args.camera, bounds_min, bounds_max)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    f3m_size = 0
+    f3m_path = os.path.join(out_dir, "cell.f3m")
+    if not args.dry_run:
+        os.makedirs(out_dir, exist_ok=True)
+        f3m.write_f3m(f3m_path, batches, flip_v=not args.no_flip_v,
+                      transparent_last=True)
+        f3m_size = os.path.getsize(f3m_path)
+        with open(os.path.join(out_dir, "camera.txt"), "w", encoding="utf-8") as f:
+            f.write(camera_text(eye, yaw, pitch))
+
+    estimate = stats["vertices"] * 32 + sum(
+        len(m.indices) * 2 for m in batches) + texture_bytes
+    budget = {
+        "f3m_bytes": f3m_size,
+        "f3m_limit": MAX_F3M_BYTES,
+        "texture_bytes": texture_bytes,
+        "texture_limit": MAX_TEXTURE_BYTES,
+        "estimated_gpu_bytes": estimate,
+        "total_limit": MAX_TOTAL_BYTES,
+        "ok": (f3m_size <= MAX_F3M_BYTES and
+               texture_bytes <= MAX_TEXTURE_BYTES and
+               estimate <= MAX_TOTAL_BYTES),
+    }
+
+    report = {
+        "cell": cell.edid,
+        "form_id": f"0x{cell.form_id:08X}",
+        "interior": cell.is_interior,
+        "esm": esm_path,
+        "out": os.path.abspath(out_dir),
+        "refs_total": len(refs),
+        "refs_used": used_refs,
+        "skipped_refs": skipped,
+        "skipped_meshes": skipped_mesh,
+        "models": sorted(model_counts.values(), key=lambda m: m["model"].lower()),
+        "batches": [
+            {
+                "texture": (m.texture or ""),
+                "vertices": len(m.vertices),
+                "triangles": len(m.indices) // 3,
+                "alpha": m.material_alpha,
+                "alpha_test": m.alpha_test,
+                "two_sided": m.two_sided,
+                "unlit": m.unlit,
+            }
+            for m in batches
+        ],
+        "scene": stats,
+        "bounds_min": bounds_min,
+        "bounds_max": bounds_max,
+        "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
+        "textures": texture_report,
+        "missing_textures": missing_textures,
+        "unsupported_properties": unsupported,
+        "errors": errors,
+        "budget": budget,
+        "files": {
+            "scene": "cell.f3m",
+            "camera": "camera.txt",
+        },
+    }
+
+    if not args.dry_run:
+        with open(os.path.join(out_dir, "cell.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+        print(f"wrote {f3m_path}: {f3m_size} bytes, "
+              f"{texture_bytes} bytes of textures")
+        print(f"camera: eye {eye}, yaw {yaw}, pitch {pitch}")
+        if not budget["ok"]:
+            print(f"warning: budget exceeded: {budget}", file=sys.stderr)
+    else:
+        print(json.dumps({k: report[k] for k in
+                          ("cell", "form_id", "refs_total", "refs_used",
+                           "scene", "camera", "budget")}, indent=1))
+        print("dry run: nothing written")
+    if errors:
+        print(f"warning: {len(errors)} non-fatal errors; see cell.json",
+              file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
