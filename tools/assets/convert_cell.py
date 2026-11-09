@@ -97,6 +97,7 @@ def transform_mesh(mesh, matrix):
     out.blend_dst = mesh.blend_dst
     out.two_sided = mesh.two_sided
     out.unlit = mesh.unlit
+    out.terrain = getattr(mesh, "terrain", False)
     for v in mesh.vertices:
         out.vertices.append(nif_mod.transform_point(matrix, v))
     for n in mesh.normals:
@@ -124,8 +125,8 @@ def mesh_key(mesh) -> tuple:
     color = tuple(round(c, 3) for c in mesh.material_color)
     alpha = round(out_alpha(mesh), 3)
     blend = (int(mesh.blend_src), int(mesh.blend_dst))
-    return (texture, alpha_mode, test, normal, bool(mesh.unlit), alpha, blend,
-            color)
+    return (texture, alpha_mode, test, normal, bool(mesh.unlit),
+            bool(getattr(mesh, "terrain", False)), alpha, blend, color)
 
 
 def land_mesh(land, cell, uv_scale: float = 16.0):
@@ -146,6 +147,7 @@ def land_mesh(land, cell, uv_scale: float = 16.0):
     mesh.material_color = (1.0, 1.0, 1.0) if land.texture else (0.45, 0.38, 0.30)
     mesh.material_alpha = 1.0
     mesh.unlit = False
+    mesh.terrain = True
 
     def height(ix, iy):
         ix = max(0, min(grid - 1, ix))
@@ -219,6 +221,7 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
             chunk.blend_dst = mesh.blend_dst
             chunk.two_sided = mesh.two_sided
             chunk.unlit = mesh.unlit
+            chunk.terrain = getattr(mesh, "terrain", False)
             chunks.append(chunk)
         chunk = chunks[-1]
         base = len(chunk.vertices)

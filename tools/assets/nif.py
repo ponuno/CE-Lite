@@ -150,6 +150,7 @@ class Mesh:
         self.blend_dst = 7               # INV_SRC_ALPHA
         self.two_sided = False
         self.unlit = False
+        self.terrain = False
         self.transform = identity()
 
 

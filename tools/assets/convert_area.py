@@ -79,6 +79,80 @@ def infer_world(esm: esm_mod.EsmFile, x: float, y: float) -> int | None:
     return best[1] if best else None
 
 
+GRID = 33
+
+
+def _terrain_normals(mesh):
+    """Recompute terrain normals after an edge-height blend."""
+    verts = mesh.vertices
+    step = (verts[1][0] - verts[0][0]) if len(verts) > 1 else 128.0
+    normals = []
+    for iy in range(GRID):
+        for ix in range(GRID):
+            x0, x1 = max(ix - 1, 0), min(ix + 1, GRID - 1)
+            y0, y1 = max(iy - 1, 0), min(iy + 1, GRID - 1)
+            dx = (x1 - x0) * step
+            dy = (y1 - y0) * step
+            nx = -((verts[iy * GRID + x1][2] - verts[iy * GRID + x0][2]) / dx
+                   if dx else 0.0)
+            ny = -((verts[y1 * GRID + ix][2] - verts[y0 * GRID + ix][2]) / dy
+                   if dy else 0.0)
+            normals.append(f3m._normalize((nx, ny, 1.0)))
+    mesh.normals = normals
+
+
+def blend_terrain_edges(converted):
+    """Average shared terrain edge heights so adjacent cells meet.
+
+    The per-cell VHGT grids are not guaranteed to match exactly at their
+    boundary; without this the multi-cell area has visible vertical gaps.
+    Only the 33x33 grid vertices are changed, then normals are recomputed.
+    """
+    terrain = {}
+    for item in converted:
+        cell = item["cell"]
+        if not cell.has_grid:
+            continue
+        for mesh in item["scene"]["meshes"]:
+            if mesh.terrain:
+                terrain[(cell.grid_x, cell.grid_y)] = mesh
+    if len(terrain) < 2:
+        return
+
+    updates = {}
+
+    def add(mesh, index, z):
+        key = (id(mesh), index)
+        acc = updates.setdefault(key, [0.0, 0])
+        acc[0] += z
+        acc[1] += 1
+
+    for (gx, gy), a in terrain.items():
+        east = terrain.get((gx + 1, gy))
+        if east is not None:
+            for iy in range(GRID):
+                ia = iy * GRID + (GRID - 1)
+                ib = iy * GRID
+                z = (a.vertices[ia][2] + east.vertices[ib][2]) * 0.5
+                add(a, ia, z)
+                add(east, ib, z)
+        north = terrain.get((gx, gy + 1))
+        if north is not None:
+            for ix in range(GRID):
+                ia = (GRID - 1) * GRID + ix
+                ib = ix
+                z = (a.vertices[ia][2] + north.vertices[ib][2]) * 0.5
+                add(a, ia, z)
+                add(north, ib, z)
+
+    for (mesh_id, index), (total, count) in updates.items():
+        mesh = next(m for m in terrain.values() if id(m) == mesh_id)
+        x, y, _z = mesh.vertices[index]
+        mesh.vertices[index] = (x, y, total / count)
+    for mesh in terrain.values():
+        _terrain_normals(mesh)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Convert an exterior Fallout NV area into one F3M1 scene.")
@@ -146,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         world_id = infer_world(esm, cx, cy)
 
     cells = [c for c in esm.cells_near(cx, cy, args.radius, world_id)
-             if esm.refs(c)]
+             if esm.refs(c) or (not args.no_land and esm.land(c))]
     if args.max_cells and len(cells) > args.max_cells:
         cells = cells[:args.max_cells]
     if not cells:
@@ -229,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     meshes = [mesh for item in converted for mesh in item["scene"]["meshes"]]
+    blend_terrain_edges(converted)
     bounds_min, bounds_max = f3m.compute_bounds(meshes)
     try:
         if args.camera == "auto":

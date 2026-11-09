@@ -61,6 +61,7 @@ CELL_HEADER = struct.Struct("<I6f5fI")   # name_len, bounds_min/max, eye, yaw, p
 FLAG_UNLIT = 0x01
 FLAG_ALPHA_TEST = 0x02
 FLAG_TWO_SIDED = 0x04
+FLAG_TERRAIN = 0x08
 ALPHA_SHIFT = 8          # bits 8..15: threshold
 ALPHA_FUNC_SHIFT = 16    # bits 16..19: Gamebryo test func + 1 (0 = legacy)
 ALPHA_FUNC_MASK = 0xF
@@ -112,6 +113,10 @@ class F3MMesh:
         return bool(self.flags & FLAG_TWO_SIDED)
 
     @property
+    def terrain(self):
+        return bool(self.flags & FLAG_TERRAIN)
+
+    @property
     def alpha_threshold(self):
         return (self.flags >> ALPHA_SHIFT) & 0xFF
 
@@ -146,6 +151,8 @@ def _flags(mesh) -> int:
               << BLEND_DST_SHIFT)
     if getattr(mesh, "two_sided", False):
         flags |= FLAG_TWO_SIDED
+    if getattr(mesh, "terrain", False):
+        flags |= FLAG_TERRAIN
     return flags
 
 
