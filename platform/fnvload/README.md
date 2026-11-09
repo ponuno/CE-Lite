@@ -53,6 +53,22 @@ make
   ~6 с (полный — ~401 с). Это тестовый мастер: в нём только одна ячейка и
   минимальный набор глобальных групп, играть на нём нельзя.
 
+## Stage 5: playable slice
+
+- `sdmc:/3ds/fnv/play.txt` — после stage 3 запускает игру вместо debug-просмотра.
+- `sdmc:/3ds/fnv/gameonly.txt` — пропускает стадии 0–3 и сразу запускает
+  stage 5 (быстрая итерация на готовых `area.f3m` + `area.game`).
+- `sdmc:/3ds/fnv/autoplay.txt` — unattended-прогон: игрок идёт вперёд и
+  поворачивает, максимум 1800 кадров. Для ручной игры файл удалить.
+- Ассеты: `sdmc:/3ds/fnvviewer/area.f3m` (F3M2, `--stream`) и
+  `sdmc:/3ds/fnvviewer/area.game` (`G5M1`, `convert_area.py --game-data`).
+- Управление: circle pad — ходьба, C-stick/D-pad — обзор, B — прыжок,
+  X — присед, Y — бег/шаг, START — выход. Нижний экран — отладочный HUD
+  (FPS, позиция, resident cells, linear free).
+- В этой итерации коллизия — только terrain heightfield из `G5M`; стены,
+  bhk-примитивы и двери (`XTEL` уже пишутся в `area.game`) — следующие
+  вехи M3/M4.
+
 ## Отладчик (Luma3DS 13.x, вместо фото экрана)
 Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).
 1. На консоли: меню Rosalina (`L + Вниз + Select`) → `Debugger options...` → `Enable debugger`. Запомните IP.

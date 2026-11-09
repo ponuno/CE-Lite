@@ -19,7 +19,8 @@ PLATOBJ   := $(PLAT:%=build/%.o)
 # which would keep an archive member from being loaded (and the weak trap would win).
 IMPOBJ    := build/imports.o
 BUILDID   := build/build_id.o
-RENDEROBJ := build/render_test.o build/meshview_shbin.o
+GAMESRC   := render_f3m stream game_data collision player hud game render_test
+GAMEOBJ   := $(GAMESRC:%=build/%.o) build/meshview_shbin.o
 .DELETE_ON_ERROR:
 
 all: fnvload.3dsx
@@ -52,6 +53,13 @@ build/%.o: platform/src/%.c platform/src/plat.h platform/src/os.h
 	@mkdir -p build
 	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
 
+# Game modules live next to the Makefile, not in platform/src.
+build/%.o: %.c
+	@mkdir -p build
+	$(PREFIX)gcc $(CFLAGS) -Ibuild -Iplatform/src -c $< -o $@
+
+$(GAMEOBJ): $(wildcard *.h) build/meshview_shbin.h
+
 $(IMPOBJ): platform/src/imports.c
 	@mkdir -p build
 	$(PREFIX)gcc $(CFLAGS) -c $< -o $@
@@ -62,10 +70,6 @@ libfnvplat.a: $(PLATOBJ)
 
 main.o: main.cpp
 	$(PREFIX)g++ $(ARCH) -O2 -fno-rtti -fno-exceptions -D__3DS__ -I$(CTRU)/include -c $< -o $@
-
-build/render_test.o: render_test.c render_test.h build/meshview_shbin.h
-	@mkdir -p build
-	$(PREFIX)gcc $(CFLAGS) -Ibuild -Iplatform/src -c $< -o $@
 
 build/meshview.shbin: meshview.v.pica
 	@mkdir -p build
@@ -115,14 +119,14 @@ tls_own.o: inputs/tls_own.txt tools/gen_tls_stubs.py
 LIBS = $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libc.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libm.a) \
        $(shell $(PREFIX)gcc $(ARCH) -print-libgcc-file-name) $(CTRU)/lib/libcitro3d.a $(CTRU)/lib/libctru.a \
        $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libsysbase.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=3dsx_crt0.o)
-named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(RENDEROBJ) tools/gen_named_traps.py runtime.ld
+named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(GAMEOBJ) tools/gen_named_traps.py runtime.ld
 	$(PYTHON) tools/gen_named_traps.py --nm $(PREFIX)nm --tls inputs/tls_own.txt --provided inputs/aliases.ld fnv_data.ld data_alias.ld runtime.ld --out named_traps.s \
-	    @objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(RENDEROBJ) $(LIBS)
+	    @objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(GAMEOBJ) $(LIBS)
 	$(PREFIX)as -march=armv6k named_traps.s -o $@
 
-fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a $(BUILDID) $(RENDEROBJ) tools/verify_boot.py runtime.ld
+fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a $(BUILDID) $(GAMEOBJ) tools/verify_boot.py runtime.ld
 	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=__fnv_F_00401170 -Wl,--wrap=__fnv_F_008a1760 -Wl,--wrap=__fnv_F_00445a10 -Wl,--wrap=__fnv_F_00410020 -Wl,--wrap=__fnv_F_005f0b00 -Wl,-Map,fnvload.map \
-	    main.o $(BUILDID) $(RENDEROBJ) build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld runtime.ld \
+	    main.o $(BUILDID) $(GAMEOBJ) build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld runtime.ld \
 	    -L$(CTRU)/lib -lcitro3d -lctru -lm -o $@
 	$(PYTHON) tools/verify_boot.py --nm $(PREFIX)nm --elf $@ --traps named_traps.o
 

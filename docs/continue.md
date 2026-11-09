@@ -343,6 +343,22 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
     `PopulateContainerFromReference` (`0x488350`) с проверками и пустой записью контейнера,
     `TeleportData::FUN_0043a590` с null-guard, обрезка повреждённых extra-data ссылок в `0x5d43c0`.
 
+## 4a. Stage 5: M1/M2 (2026-11-10)
+
+- Данные: `esm.py` читает `XTEL` (`RefInfo.teleport`), `game_data.py`
+  пишет/читает `G5M1` (`area.game`): terrain 33×33, spawn, двери, static
+  shapes. `convert_area.py --game-data` кладёт файл рядом с `area.f3m`.
+- Runtime: `render_f3m`, `stream`, `game_data`, `collision`, `player`,
+  `hud`, `game`; `render_test.c` — только debug-просмотр.
+- Управление: circle pad, C-stick/D-pad, B — прыжок, X — присед, Y — бег,
+  START — выход. Нижний экран — FPS/позиция/cells/linear free.
+- Проверено в Azahar на Goodsprings 3×3 (`--stream --game-data`): 600
+  кадров, игрок стоит на terrain (`grounded 1`), 10 resident (9 ячеек +
+  lod), linear free 1,05 МиБ, FPS ~30 при `cpu_clock_percentage=100`.
+  Stage 4 после refactor — 600 кадров без ошибок.
+- Не сделано (следующие вехи): bhk static collision (M3), двери/interior
+  (M4), crosshair/полный HUD (M5), железо (M6).
+
 ## 5. Следующие шаги
 
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий

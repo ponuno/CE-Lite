@@ -32,6 +32,7 @@ import convert_cell
 import convert_textures
 import esm as esm_mod
 import f3m
+import game_data
 import nif as nif_mod
 from gamefs import GameFiles
 
@@ -331,6 +332,123 @@ def build_lod(esm: esm_mod.EsmFile, game: GameFiles, world_id: int | None,
     return meshes, report
 
 
+def parse_spawn(value: str):
+    parts = [p for p in value.replace(",", " ").split() if p]
+    if len(parts) not in (3, 4):
+        raise ValueError("--spawn must be x,y,z[,yaw_deg]")
+    pos = [float(parts[0]), float(parts[1]), float(parts[2])]
+    yaw = math.radians(float(parts[3])) if len(parts) == 4 else 0.0
+    return pos, yaw
+
+
+def find_spawn(esm: esm_mod.EsmFile, converted, override: str | None):
+    """Explicit --spawn, then a PlayerStart reference, then cell centre."""
+    if override:
+        return parse_spawn(override)
+    for item in converted:
+        for ref in esm.refs(item["cell"]):
+            form = esm.form(ref.base_id)
+            edid = (form.edid or "").lower() if form else ""
+            if "playerstart" in edid:
+                return [ref.x, ref.y, ref.z + 32.0], ref.rz
+    for item in converted:
+        cell = item["cell"]
+        mesh = None
+        for candidate in item["scene"]["meshes"]:
+            if candidate.terrain and len(candidate.vertices) == \
+                    game_data.TERRAIN_POINTS:
+                mesh = candidate
+                break
+        x = (cell.grid_x + 0.5) * esm_mod.CELL_SIZE
+        y = (cell.grid_y + 0.5) * esm_mod.CELL_SIZE
+        z = 0.0
+        if mesh is not None:
+            z = mesh.vertices[16 * game_data.TERRAIN_GRID + 16][2]
+        return [x, y, z + 32.0], 0.0
+    return [0.0, 0.0, 0.0], 0.0
+
+
+def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
+                     spawn_yaw: float, lod_meshes, no_doors: bool = False):
+    """Build the G5M scene that mirrors the converted F3M cells."""
+    cells = []
+    cell_index = {item["cell"].form_id: index
+                  for index, item in enumerate(converted)}
+    game_cells_by_grid = {}
+    for item in converted:
+        cell = item["cell"]
+        gx = cell.grid_x if cell.grid_x is not None else 0
+        gy = cell.grid_y if cell.grid_y is not None else 0
+        game_cell = game_data.GameCell(
+            form_id=cell.form_id, gx=gx, gy=gy)
+        game_cell.flags = 0
+        if cell.is_interior:
+            game_cell.flags |= game_data.CELL_INTERIOR
+        for mesh in item["scene"]["meshes"]:
+            terrain = game_data.terrain_from_mesh(mesh)
+            if terrain is not None:
+                game_cell.terrain = terrain
+                game_cell.flags |= game_data.CELL_HAS_TERRAIN
+                break
+        cells.append(game_cell)
+        game_cells_by_grid[(gx, gy)] = game_cell
+
+    if not no_doors:
+        # Doors are often persistent references: their REFR lives in a
+        # persistent cell group, not in the cell whose temporary group
+        # contains the visible props.  Match by world position instead of
+        # by ESM group membership.
+        for ref in esm.refs_by_id.values():
+            if ref.teleport is None:
+                continue
+            form = esm.form(ref.base_id)
+            if form is None or form.signature != "DOOR":
+                continue
+            gx = math.floor(ref.x / esm_mod.CELL_SIZE)
+            gy = math.floor(ref.y / esm_mod.CELL_SIZE)
+            game_cell = game_cells_by_grid.get((gx, gy))
+            if game_cell is None:
+                continue
+            dest_ref = esm.ref(ref.teleport.dest_id)
+            dest_cell = esm.cell_of_ref(dest_ref) if dest_ref else None
+            dest_scene = 0 if (dest_cell is not None and
+                               dest_cell.form_id in cell_index) else -1
+            dest_cell_index = (cell_index[dest_cell.form_id]
+                               if dest_scene == 0 else -1)
+            game_cell.doors.append(game_data.GameDoor(
+                form_id=ref.form_id,
+                pos=(ref.x, ref.y, ref.z),
+                yaw=ref.rz,
+                aabb=game_data.door_aabb((ref.x, ref.y, ref.z), ref.rz),
+                dest_scene=dest_scene,
+                dest_cell=dest_cell_index,
+                dest_pos=(ref.teleport.x, ref.teleport.y, ref.teleport.z),
+                dest_yaw=ref.teleport.rz,
+            ))
+
+    flags = (game_data.SCENE_INTERIOR
+             if converted and all(item["cell"].is_interior
+                                 for item in converted)
+             else game_data.SCENE_EXTERIOR)
+    water_heights = [item["cell"].water_height for item in converted
+                     if item["cell"].water_height is not None]
+    if water_heights:
+        flags |= game_data.SCENE_HAS_WATER
+    scene = game_data.GameScene(
+        form_id=world_id or (converted[0]["cell"].form_id if converted else 0),
+        grid_x=(converted[0]["cell"].grid_x or 0) if converted else 0,
+        grid_y=(converted[0]["cell"].grid_y or 0) if converted else 0,
+        flags=flags)
+    scene.water_height = water_heights[0] if water_heights else 0.0
+    scene.spawn = tuple(spawn)
+    scene.spawn_yaw = float(spawn_yaw)
+    scene.cells = cells
+    if lod_meshes:
+        lo, hi = f3m.compute_bounds(lod_meshes)
+        scene.lod_aabb = (*lo, *hi)
+    return scene
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Convert an exterior Fallout NV area into one F3M1 scene.")
@@ -371,6 +489,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stream", action="store_true",
                     help="write F3M2 with one entry per cell (+ a 'lod' entry) "
                          "for camera-based streaming")
+    ap.add_argument("--game-data", action="store_true",
+                    help="write area.game (G5M1): terrain heights, spawn, "
+                         "doors and static shapes for stage 5")
+    ap.add_argument("--spawn", default=None,
+                    help="player spawn x,y,z[,yaw_deg] (feet position; "
+                         "default: first PlayerStart-like reference or the "
+                         "centre of the first cell on the terrain)")
+    ap.add_argument("--no-doors", action="store_true",
+                    help="do not write REFR.XTEL door links into area.game")
     ap.add_argument("--lod-rings", type=int, default=1,
                     help="LOD block rings around the selected cells (default 1)")
     ap.add_argument("--lod-max-blocks", type=int, default=24,
@@ -549,6 +676,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(exc))
 
     area_path = os.path.join(out, "area.f3m")
+    game_path = os.path.join(out, "area.game")
+    spawn_pos, spawn_yaw = find_spawn(esm, converted, args.spawn)
     stream_cells: list[dict] = []
     if args.stream:
         # One F3M2 entry per exterior cell; the runtime keeps a ring of
@@ -587,6 +716,27 @@ def main(argv: list[str] | None = None) -> int:
                       transparent_last=True)
     with open(os.path.join(out, "camera.txt"), "w", encoding="utf-8") as f:
         f.write(convert_cell.camera_text(eye, yaw, pitch))
+
+    game_report = {"enabled": False}
+    if args.game_data:
+        scene = build_game_scene(esm, converted, world_id, spawn_pos,
+                                 spawn_yaw, lod_meshes,
+                                 no_doors=args.no_doors)
+        game_data.write_g5m(game_path, [scene])
+        game_report = {
+            "enabled": True,
+            "file": "area.game",
+            "bytes": os.path.getsize(game_path),
+            "cells": len(scene.cells),
+            "doors": sum(len(cell.doors) for cell in scene.cells),
+            "spawn": [round(v, 3) for v in scene.spawn],
+            "spawn_yaw": round(scene.spawn_yaw, 6),
+        }
+        print(f"wrote {game_path}: {game_report['bytes']} bytes, "
+              f"{game_report['cells']} cells, {game_report['doors']} doors, "
+              f"spawn {game_report['spawn']} yaw {game_report['spawn_yaw']:.3f}")
+    else:
+        print("game data: skipped (use --game-data for stage 5)")
 
     tex_gpu: dict[str, int] = {}
     tex_files: dict[str, int] = {}
@@ -663,9 +813,12 @@ def main(argv: list[str] | None = None) -> int:
         "bounds_min": bounds_min,
         "bounds_max": bounds_max,
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
+        "spawn": {"pos": list(spawn_pos), "yaw": spawn_yaw},
+        "game": game_report,
         "budget": budget,
         "errors": errors,
-        "files": {"scene": "area.f3m", "camera": "camera.txt"},
+        "files": {"scene": "area.f3m", "camera": "camera.txt",
+                  **({"game": "area.game"} if args.game_data else {})},
     }
     with open(os.path.join(out, "area.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1, sort_keys=True)

@@ -147,9 +147,30 @@ class FormInfo:
                 f"model={self.model!r})")
 
 
+class TeleportInfo:
+    """REFR.XTEL: the door destination (another REFR plus placement)."""
+
+    __slots__ = ("dest_id", "x", "y", "z", "rx", "ry", "rz", "flags")
+
+    def __init__(self, dest_id: int, x: float, y: float, z: float,
+                 rx: float, ry: float, rz: float, flags: int):
+        self.dest_id = dest_id
+        self.x = x
+        self.y = y
+        self.z = z
+        self.rx = rx
+        self.ry = ry
+        self.rz = rz
+        self.flags = flags
+
+    def __repr__(self) -> str:
+        return (f"TeleportInfo(-> 0x{self.dest_id:08X} at "
+                f"{self.x:.1f},{self.y:.1f},{self.z:.1f})")
+
+
 class RefInfo:
     __slots__ = ("signature", "form_id", "base_id", "cell_id", "flags", "data",
-                 "scale", "x", "y", "z", "rx", "ry", "rz")
+                 "scale", "x", "y", "z", "rx", "ry", "rz", "teleport")
 
     def __init__(self, signature: bytes, form_id: int, base_id: int,
                  cell_id: int, flags: int, data: bytes, scale: float):
@@ -162,6 +183,7 @@ class RefInfo:
         self.scale = scale
         self.x = self.y = self.z = 0.0
         self.rx = self.ry = self.rz = 0.0
+        self.teleport: TeleportInfo | None = None
         if len(data) >= 24:
             self.x, self.y, self.z, self.rx, self.ry, self.rz = struct.unpack_from(
                 "<6f", data, 0)
@@ -315,6 +337,7 @@ class EsmFile:
         self.default_water_id: int | None = None
         self.bad_records: list[str] = []
         self._refs_by_cell: dict[int, list[RefInfo]] = {}
+        self.refs_by_id: dict[int, RefInfo] = {}
         self._unknown_ref_cells = 0
         self._scan()
 
@@ -470,6 +493,7 @@ class EsmFile:
         base_id = 0
         data_rec = b""
         scale = 1.0
+        teleport = None
         for stype, payload in parse_subrecords(data):
             if stype == b"NAME" and len(payload) >= 4:
                 base_id = _u32(payload, 0)
@@ -477,7 +501,17 @@ class EsmFile:
                 data_rec = payload
             elif stype == b"XSCL" and len(payload) >= 4:
                 scale = struct.unpack_from("<f", payload, 0)[0]
+            elif stype == b"XTEL" and len(payload) >= 28:
+                # formID, position, rotation (Z-up, radians), flags.  Vanilla
+                # FalloutNV.esm writes 32 bytes; older tools sometimes omit
+                # the trailing flags word.
+                dest = _u32(payload, 0)
+                x, y, z, rx, ry, rz = struct.unpack_from("<6f", payload, 4)
+                tel_flags = _u32(payload, 28) if len(payload) >= 32 else 0
+                teleport = TeleportInfo(dest, x, y, z, rx, ry, rz, tel_flags)
         ref = RefInfo(sig, form_id, base_id, cell_id or 0, flags, data_rec, scale)
+        ref.teleport = teleport
+        self.refs_by_id[form_id] = ref
         if sig == b"ACHR":
             cell = self.cells_by_id.get(cell_id or 0)
             if cell is not None:
@@ -655,6 +689,12 @@ class EsmFile:
     def refs(self, cell: CellInfo | int) -> list[RefInfo]:
         cell_id = cell.form_id if isinstance(cell, CellInfo) else cell
         return list(self._refs_by_cell.get(cell_id, ()))
+
+    def ref(self, form_id: int) -> RefInfo | None:
+        return self.refs_by_id.get(form_id)
+
+    def cell_of_ref(self, ref: RefInfo) -> CellInfo | None:
+        return self.cells_by_id.get(ref.cell_id)
 
     def form(self, form_id: int) -> FormInfo | None:
         return self.forms.get(form_id)

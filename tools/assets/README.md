@@ -196,6 +196,36 @@ Stage 4 ищет `area.f3m` раньше `cells.f3m`. Бюджет площад�
 `area.f3m` ~2,7 МиБ; `--radius 3000 --max-refs 10` — 9 ячеек, 39 батчей,
 76 тыс. вершин / 163 тыс. треугольников, 4,3 МиБ (из них 12 LOD-блоков).
 
+## Game data (`area.game`, G5M1)
+
+`--game-data` пишет рядом с `area.f3m` бинарный сайдкар `area.game`:
+
+- `REFR.XTEL` теперь читается (`RefInfo.teleport`: form ID назначения,
+  позиция, поворот, flags). Двери — это `DOOR`-REFR с `XTEL`; они часто
+  лежат в persistent-группе, поэтому `convert_area` ищет их **по мировой
+  позиции** внутри выбранных ячеек, а не по группе CELL.
+- terrain 33×33 на ячейку — те же высоты, что попали в terrain-меш после
+  `blend_terrain_edges`; runtime интерполирует их тем же разбиением
+  треугольников.
+- spawn: `--spawn x,y,z[,yaw_deg]`, иначе первый REFR с `PlayerStart` в
+  EDID, иначе центр первой ячейки на высоте terrain + 32.
+- doors: позиция/yaw, AABB, `dest_scene`/`dest_cell` (0 = эта сцена, -1 =
+  сцена не входит в файл), `dest_pos`/`dest_yaw` из `XTEL`.
+- static shapes: зарезервированы под bhk-примитивы (M3); сейчас count = 0.
+
+Формат и writer/reader — `game_data.py`; runtime-читатель —
+`platform/fnvload/game_data.c`. Тесты: `test_game_data.py`,
+`test_esm.py` (XTEL roundtrip).
+
+Быстрый прогон stage 5:
+
+```bash
+python tools/assets/convert_area.py --game "D:/.../Fallout New Vegas enplczru" \
+    --cell Goodsprings --radius 3000 --max-refs 10 --out D:/fnv-area-game \
+    --max-texture 128 --max-normal 32 --lod-max-texture 64 \
+    --stream --game-data
+```
+
 ## NIF
 
 `nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы

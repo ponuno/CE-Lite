@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Unit tests for the G5M1 game-data sidecar (no game files required).
+
+Run with:
+    python tools/assets/test_game_data.py
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(
+    __file__.replace("\\", "/"))))
+
+import game_data
+
+
+def make_scene():
+    cell = game_data.GameCell(form_id=0x000DAEBB, gx=-18, gy=0,
+                              flags=game_data.CELL_HAS_TERRAIN)
+    # Flat terrain at 1000 plus a ramp along x: 1000 + ix.
+    cell.terrain = [1000.0 + (i % game_data.TERRAIN_GRID)
+                    for i in range(game_data.TERRAIN_POINTS)]
+    cell.doors.append(game_data.GameDoor(
+        form_id=0x00108546, pos=(1.0, 2.0, 3.0), yaw=1.5,
+        aabb=(-63.0, -62.0, 3.0, 65.0, 66.0, 131.0),
+        dest_scene=0, dest_cell=0, dest_pos=(4.0, 5.0, 6.0),
+        dest_yaw=-1.5, locked=True))
+    cell.shapes.append(game_data.GameShape(
+        type_=game_data.SHAPE_BOX,
+        dims=(32.0, 32.0, 64.0),
+        vertices=[0.0, 0.0, 0.0],
+        indices=[0, 0, 0]))
+    scene = game_data.GameScene(form_id=0x000DA726, grid_x=-18, grid_y=0,
+                                flags=game_data.SCENE_EXTERIOR |
+                                game_data.SCENE_HAS_WATER)
+    scene.water_height = 3000.0
+    scene.spawn = (10.0, 20.0, 1030.0)
+    scene.spawn_yaw = math.pi / 2
+    scene.cells = [cell]
+    scene.lod_aabb = (-1.0, -2.0, -3.0, 4.0, 5.0, 6.0)
+    return scene
+
+
+class G5mTests(unittest.TestCase):
+    def test_roundtrip(self):
+        scene = make_scene()
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "area.game")
+            game_data.write_g5m(path, [scene])
+            loaded = game_data.read_g5m(path)
+        self.assertEqual(len(loaded), 1)
+        out = loaded[0]
+        self.assertEqual(out.form_id, scene.form_id)
+        self.assertEqual((out.grid_x, out.grid_y), (-18, 0))
+        self.assertTrue(out.is_exterior)
+        self.assertAlmostEqual(out.water_height, 3000.0)
+        self.assertEqual(out.spawn, (10.0, 20.0, 1030.0))
+        self.assertAlmostEqual(out.spawn_yaw, math.pi / 2, places=6)
+        self.assertEqual(out.lod_aabb, scene.lod_aabb)
+        self.assertEqual(len(out.cells), 1)
+        cell = out.cells[0]
+        self.assertEqual(cell.form_id, 0x000DAEBB)
+        self.assertTrue(cell.has_terrain)
+        self.assertEqual(len(cell.terrain), game_data.TERRAIN_POINTS)
+        self.assertEqual(cell.terrain[5], 1005.0)
+        self.assertEqual(len(cell.doors), 1)
+        door = cell.doors[0]
+        self.assertEqual(door.form_id, 0x00108546)
+        self.assertEqual(door.pos, (1.0, 2.0, 3.0))
+        self.assertAlmostEqual(door.yaw, 1.5)
+        self.assertEqual(door.dest_scene, 0)
+        self.assertEqual(door.dest_cell, 0)
+        self.assertEqual(door.dest_pos, (4.0, 5.0, 6.0))
+        self.assertTrue(door.locked)
+        self.assertEqual(len(cell.shapes), 1)
+        shape = cell.shapes[0]
+        self.assertEqual(shape.type, game_data.SHAPE_BOX)
+        self.assertEqual(shape.dims, (32.0, 32.0, 64.0))
+        self.assertEqual(shape.vertices, [0.0, 0.0, 0.0])
+        self.assertEqual(shape.indices, [0, 0, 0])
+
+    def test_bad_magic(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.game")
+            with open(path, "wb") as f:
+                f.write(b"NOPE")
+            with self.assertRaises(game_data.G5mError):
+                game_data.read_g5m(path)
+
+    def test_terrain_height_matches_triangle_split(self):
+        scene = make_scene()
+        cell = scene.cells[0]
+        cell.gx = cell.gy = 0
+        # 0,0 has h00=1000, h10=1001, h01=1000; centre of triangle A.
+        self.assertAlmostEqual(game_data.terrain_height(cell, 0.0, 0.0), 1000.0)
+        self.assertAlmostEqual(game_data.terrain_height(cell, 64.0, 0.0), 1000.5)
+        self.assertAlmostEqual(game_data.terrain_height(cell, 0.0, 64.0), 1000.0)
+        # On the shared diagonal both triangles agree: 1000.5.
+        h = game_data.terrain_height(cell, 64.0, 64.0)
+        self.assertAlmostEqual(h, 1000.5)
+        # Inside triangle B, away from the diagonal.
+        h = game_data.terrain_height(cell, 96.0, 96.0)
+        self.assertAlmostEqual(h, 1001.0 * 0.75 + 1000.0 * 0.75 +
+                               1001.0 * (1.0 - 0.75 - 0.75))
+
+    def test_terrain_from_mesh(self):
+        class Mesh:
+            terrain = True
+            vertices = [(float(i), 0.0, float(i) + 0.5)
+                        for i in range(game_data.TERRAIN_POINTS)]
+
+        grid = game_data.terrain_from_mesh(Mesh())
+        self.assertEqual(len(grid), game_data.TERRAIN_POINTS)
+        self.assertAlmostEqual(grid[10], 10.5)
+        Mesh.terrain = False
+        self.assertIsNone(game_data.terrain_from_mesh(Mesh()))
+
+    def test_door_aabb(self):
+        lo_x, lo_y, lo_z, hi_x, hi_y, hi_z = game_data.door_aabb(
+            (10.0, 20.0, 30.0), 0.0)
+        self.assertEqual((lo_x, lo_y, lo_z), (-54.0, -44.0, 30.0))
+        self.assertEqual((hi_x, hi_y, hi_z), (74.0, 84.0, 158.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

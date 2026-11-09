@@ -252,3 +252,17 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
 - **OpenGL/PICA**: вода и LOD пока упрощены; не тратить этап 5 на
   water-шейдер, если он не мешает играбельности.
 - **Железо**: Azahar не доказывает железо; M6 обязателен.
+
+## 14. Статус (2026-11-10)
+
+- **M1 выполнен:** рендер и streaming вынесены в `render_f3m.c`/`stream.c`;
+  stage 4 проверен в Azahar (600 кадров, 10 entries, 4 resident).
+- **M2 выполнен (terrain):** `G5M1` + `area.game`, капсула, гравитация,
+  fixed step, спавн в Goodsprings; проверено в Azahar (600 кадров,
+  `grounded 1`, FPS ~30 при 100% CPU).
+- **Данные для M3/M4 готовы:** `XTEL` читается, двери пишутся в
+  `area.game` (14 дверей в Goodsprings 3×3, включая persistent-дверь
+  салуна `0x0010901D` → interior `0x00108BD6`).
+- **Дальше:** M3 bhk-примитивы + broadphase; M4 `interact.c`, fade,
+  `interior.f3m`/`interior.game` и дверной цикл; M5 crosshair/HUD; M6
+  сборка и прогон на New 3DS.

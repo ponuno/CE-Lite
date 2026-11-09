@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Writer/reader for ``G5M1`` game data (stage 5).
+
+``area.f3m``/``cells.f3m`` carry render geometry only.  Stage 5 needs a small
+sidecar with the data the renderer does not store:
+
+* terrain heights for the player capsule (the same 33x33 grid that was
+  converted into the terrain mesh, including the edge blend);
+* the spawn point (feet position + yaw, radians);
+* door links (REFR.XTEL) for the interaction code;
+* optional static collision primitives (bhk shapes, later milestone).
+
+The format is binary little-endian and versioned.  It is deliberately flat so
+the 3DS runtime can read it with ``fread`` and no JSON parser.
+
+Layout (version 1)::
+
+    char magic[4] = "G5M1"
+    u32 version = 1
+    u32 scene_count
+    per scene:
+        u32 form_id, i32 grid_x, i32 grid_y
+        u32 flags                      # SCENE_* bits
+        f32 water_height
+        f32 spawn[3], f32 spawn_yaw    # feet position, radians
+        u32 cell_count
+        per cell:
+            u32 form_id, i32 gx, i32 gy
+            u32 flags                  # CELL_* bits
+            f32 terrain[33*33]         # world-space Z, row-major (y*33+x)
+            u32 door_count
+            per door:
+                u32 form_id
+                f32 pos[3], f32 yaw
+                f32 aabb[6]
+                i32 dest_scene, i32 dest_cell
+                f32 dest_pos[3], f32 dest_yaw
+                u32 locked
+            u32 static_shape_count
+            per shape:
+                u32 type
+                f32 transform[16]      # row-major 4x4
+                f32 dims[3]            # box half-extents / radius / height
+                u32 vertex_count
+                f32 vertices[vertex_count*3]
+                u32 index_count
+                u16 indices[index_count]
+        f32 lod_aabb[6]
+
+Doors whose destination cell is not part of this file store
+``dest_scene = dest_cell = -1``; the runtime can then load another scene or
+fall back to ``dest_pos``.  A future ``--interior`` pass will link scenes.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+
+MAGIC = b"G5M1"
+VERSION = 1
+TERRAIN_GRID = 33
+TERRAIN_POINTS = TERRAIN_GRID * TERRAIN_GRID
+
+SCENE_EXTERIOR = 0x1
+SCENE_HAS_WATER = 0x2
+SCENE_INTERIOR = 0x4
+
+CELL_HAS_TERRAIN = 0x1
+CELL_INTERIOR = 0x2
+
+SHAPE_BOX = 1
+SHAPE_SPHERE = 2
+SHAPE_CAPSULE = 3
+SHAPE_CONVEX = 4
+SHAPE_TRIANGLE_MESH = 5
+
+DOOR_RECORD = struct.Struct("<I3f f 6f i i 3f f I")
+SCENE_HEADER = struct.Struct("<IiiI f 3f f I")
+CELL_HEADER = struct.Struct("<IiiI")
+SHAPE_HEADER = struct.Struct("<I 16f 3f I")
+
+
+class G5mError(Exception):
+    pass
+
+
+class GameDoor:
+    __slots__ = ("form_id", "pos", "yaw", "aabb", "dest_scene", "dest_cell",
+                 "dest_pos", "dest_yaw", "locked")
+
+    def __init__(self, form_id: int = 0, pos=(0.0, 0.0, 0.0), yaw: float = 0.0,
+                 aabb=None, dest_scene: int = -1, dest_cell: int = -1,
+                 dest_pos=(0.0, 0.0, 0.0), dest_yaw: float = 0.0,
+                 locked: bool = False):
+        self.form_id = form_id
+        self.pos = tuple(float(v) for v in pos)
+        self.yaw = float(yaw)
+        self.aabb = tuple(float(v) for v in (aabb or (0.0,) * 6))
+        self.dest_scene = int(dest_scene)
+        self.dest_cell = int(dest_cell)
+        self.dest_pos = tuple(float(v) for v in dest_pos)
+        self.dest_yaw = float(dest_yaw)
+        self.locked = bool(locked)
+
+    def __repr__(self) -> str:
+        return (f"GameDoor(0x{self.form_id:08X} at {self.pos!r} -> "
+                f"scene {self.dest_scene}, cell {self.dest_cell})")
+
+
+class GameShape:
+    __slots__ = ("type", "transform", "dims", "vertices", "indices")
+
+    def __init__(self, type_: int = SHAPE_BOX, transform=None, dims=(0.0,) * 3,
+                 vertices=None, indices=None):
+        self.type = int(type_)
+        self.transform = tuple(float(v) for v in (transform or identity()))
+        self.dims = tuple(float(v) for v in dims)
+        self.vertices = list(vertices or ())
+        self.indices = list(indices or ())
+
+    def __repr__(self) -> str:
+        return (f"GameShape(type {self.type}, {len(self.vertices)} verts, "
+                f"{len(self.indices)} indices)")
+
+
+class GameCell:
+    __slots__ = ("form_id", "gx", "gy", "flags", "terrain", "doors", "shapes")
+
+    def __init__(self, form_id: int = 0, gx: int = 0, gy: int = 0,
+                 flags: int = 0):
+        self.form_id = form_id
+        self.gx = gx
+        self.gy = gy
+        self.flags = flags
+        self.terrain = [0.0] * TERRAIN_POINTS
+        self.doors: list[GameDoor] = []
+        self.shapes: list[GameShape] = []
+
+    @property
+    def has_terrain(self) -> bool:
+        return bool(self.flags & CELL_HAS_TERRAIN)
+
+    def __repr__(self) -> str:
+        return (f"GameCell(0x{self.form_id:08X}, grid {self.gx},{self.gy}, "
+                f"{len(self.doors)} doors, {len(self.shapes)} shapes)")
+
+
+class GameScene:
+    __slots__ = ("form_id", "grid_x", "grid_y", "flags", "water_height",
+                 "spawn", "spawn_yaw", "cells", "lod_aabb")
+
+    def __init__(self, form_id: int = 0, grid_x: int = 0, grid_y: int = 0,
+                 flags: int = 0):
+        self.form_id = form_id
+        self.grid_x = grid_x
+        self.grid_y = grid_y
+        self.flags = flags
+        self.water_height = 0.0
+        self.spawn = (0.0, 0.0, 0.0)
+        self.spawn_yaw = 0.0
+        self.cells: list[GameCell] = []
+        self.lod_aabb = (0.0,) * 6
+
+    @property
+    def is_exterior(self) -> bool:
+        return bool(self.flags & SCENE_EXTERIOR)
+
+    def cell(self, gx: int, gy: int) -> GameCell | None:
+        for cell in self.cells:
+            if cell.gx == gx and cell.gy == gy:
+                return cell
+        return None
+
+    def __repr__(self) -> str:
+        return (f"GameScene(0x{self.form_id:08X}, grid {self.grid_x},"
+                f"{self.grid_y}, {len(self.cells)} cells)")
+
+
+# ---- helpers ----------------------------------------------------------------
+
+def identity():
+    return [1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0]
+
+
+def door_aabb(pos, yaw: float, half_width: float = 64.0,
+              height: float = 128.0):
+    """Conservative axis-aligned box around a door leaf.
+
+    The interaction ray only needs a coarse target; the exact bhk shape is
+    not available for every door in the first slice.
+    """
+    x, y, z = pos
+    r = half_width
+    return (x - r, y - r, z, x + r, y + r, z + height)
+
+
+def terrain_height(cell: GameCell, x: float, y: float) -> float:
+    """Sample the 33x33 terrain grid with the same triangle split as the mesh."""
+    if not cell.has_terrain:
+        return 0.0
+    cell_size = 4096.0
+    step = cell_size / (TERRAIN_GRID - 1)
+    fx = (x - cell.gx * cell_size) / step
+    fy = (y - cell.gy * cell_size) / step
+    fx = max(0.0, min(float(TERRAIN_GRID - 1), fx))
+    fy = max(0.0, min(float(TERRAIN_GRID - 1), fy))
+    ix = min(TERRAIN_GRID - 2, int(math.floor(fx)))
+    iy = min(TERRAIN_GRID - 2, int(math.floor(fy)))
+    u = fx - ix
+    v = fy - iy
+    grid = cell.terrain
+    h00 = grid[iy * TERRAIN_GRID + ix]
+    h10 = grid[iy * TERRAIN_GRID + ix + 1]
+    h01 = grid[(iy + 1) * TERRAIN_GRID + ix]
+    h11 = grid[(iy + 1) * TERRAIN_GRID + ix + 1]
+    if u + v <= 1.0:
+        return h00 + (h10 - h00) * u + (h01 - h00) * v
+    return h10 * u + h01 * v + h11 * (1.0 - u - v)
+
+
+def terrain_from_mesh(mesh) -> list[float] | None:
+    """Extract the 33x33 Z grid from a converted terrain mesh.
+
+    ``convert_cell.land_mesh`` writes vertices row-major (y*33+x), and
+    ``convert_area.blend_terrain_edges`` only changes Z, so the order is still
+    the VHGT order.  Returns None if the mesh is not a terrain mesh.
+    """
+    if not getattr(mesh, "terrain", False):
+        return None
+    if len(mesh.vertices) != TERRAIN_POINTS:
+        return None
+    return [float(v[2]) for v in mesh.vertices]
+
+
+# ---- writing ----------------------------------------------------------------
+
+def _write_u32(f, value: int) -> None:
+    f.write(struct.pack("<I", int(value) & 0xFFFFFFFF))
+
+
+def _write_i32(f, value: int) -> None:
+    f.write(struct.pack("<i", int(value)))
+
+
+def _write_f32(f, value: float) -> None:
+    f.write(struct.pack("<f", float(value)))
+
+
+def _write_vec(f, values, count: int) -> None:
+    values = list(values)
+    if len(values) != count:
+        raise G5mError(f"expected {count} values, got {len(values)}")
+    f.write(struct.pack(f"<{count}f", *[float(v) for v in values]))
+
+
+def write_g5m(path: str, scenes) -> None:
+    if not scenes:
+        raise G5mError("no scenes")
+    with open(path, "wb") as f:
+        f.write(MAGIC)
+        _write_u32(f, VERSION)
+        _write_u32(f, len(scenes))
+        for scene in scenes:
+            _write_u32(f, scene.form_id)
+            _write_i32(f, scene.grid_x)
+            _write_i32(f, scene.grid_y)
+            _write_u32(f, scene.flags)
+            _write_f32(f, scene.water_height)
+            _write_vec(f, scene.spawn, 3)
+            _write_f32(f, scene.spawn_yaw)
+            _write_u32(f, len(scene.cells))
+            for cell in scene.cells:
+                _write_u32(f, cell.form_id)
+                _write_i32(f, cell.gx)
+                _write_i32(f, cell.gy)
+                _write_u32(f, cell.flags)
+                _write_vec(f, cell.terrain, TERRAIN_POINTS)
+                _write_u32(f, len(cell.doors))
+                for door in cell.doors:
+                    f.write(DOOR_RECORD.pack(
+                        door.form_id, *door.pos, door.yaw, *door.aabb,
+                        door.dest_scene, door.dest_cell,
+                        *door.dest_pos, door.dest_yaw,
+                        1 if door.locked else 0))
+                _write_u32(f, len(cell.shapes))
+                for shape in cell.shapes:
+                    f.write(SHAPE_HEADER.pack(
+                        shape.type, *shape.transform, *shape.dims,
+                        len(shape.vertices) // 3))
+                    if shape.vertices:
+                        _write_vec(f, shape.vertices, len(shape.vertices))
+                    _write_u32(f, len(shape.indices))
+                    if shape.indices:
+                        f.write(struct.pack(f"<{len(shape.indices)}H",
+                                            *shape.indices))
+            _write_vec(f, scene.lod_aabb, 6)
+
+
+# ---- reading ----------------------------------------------------------------
+
+class _Reader:
+    __slots__ = ("f", "path")
+
+    def __init__(self, f, path: str):
+        self.f = f
+        self.path = path
+
+    def raw(self, size: int) -> bytes:
+        data = self.f.read(size)
+        if len(data) != size:
+            raise G5mError(f"{self.path}: truncated at {self.f.tell()}")
+        return data
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.raw(4))[0]
+
+    def i32(self) -> int:
+        return struct.unpack("<i", self.raw(4))[0]
+
+    def f32(self) -> float:
+        return struct.unpack("<f", self.raw(4))[0]
+
+    def vec(self, count: int) -> tuple[float, ...]:
+        return struct.unpack(f"<{count}f", self.raw(count * 4))
+
+
+def read_g5m(path: str) -> list[GameScene]:
+    with open(path, "rb") as f:
+        r = _Reader(f, path)
+        if r.raw(4) != MAGIC:
+            raise G5mError(f"{path}: not a G5M1 file")
+        version = r.u32()
+        if version != VERSION:
+            raise G5mError(f"{path}: unsupported G5M version {version}")
+        scene_count = r.u32()
+        if scene_count > 64:
+            raise G5mError(f"{path}: too many scenes ({scene_count})")
+        scenes = []
+        for _ in range(scene_count):
+            scene = GameScene()
+            scene.form_id = r.u32()
+            scene.grid_x = r.i32()
+            scene.grid_y = r.i32()
+            scene.flags = r.u32()
+            scene.water_height = r.f32()
+            scene.spawn = r.vec(3)
+            scene.spawn_yaw = r.f32()
+            cell_count = r.u32()
+            if cell_count > 4096:
+                raise G5mError(f"{path}: too many cells ({cell_count})")
+            for _ in range(cell_count):
+                cell = GameCell()
+                cell.form_id = r.u32()
+                cell.gx = r.i32()
+                cell.gy = r.i32()
+                cell.flags = r.u32()
+                cell.terrain = list(r.vec(TERRAIN_POINTS))
+                door_count = r.u32()
+                if door_count > 65536:
+                    raise G5mError(f"{path}: too many doors ({door_count})")
+                for _ in range(door_count):
+                    values = DOOR_RECORD.unpack(r.raw(DOOR_RECORD.size))
+                    door = GameDoor()
+                    door.form_id = values[0]
+                    door.pos = tuple(values[1:4])
+                    door.yaw = values[4]
+                    door.aabb = tuple(values[5:11])
+                    door.dest_scene = values[11]
+                    door.dest_cell = values[12]
+                    door.dest_pos = tuple(values[13:16])
+                    door.dest_yaw = values[16]
+                    door.locked = bool(values[17])
+                    cell.doors.append(door)
+                shape_count = r.u32()
+                if shape_count > 65536:
+                    raise G5mError(f"{path}: too many shapes ({shape_count})")
+                for _ in range(shape_count):
+                    values = SHAPE_HEADER.unpack(r.raw(SHAPE_HEADER.size))
+                    shape = GameShape()
+                    shape.type = values[0]
+                    shape.transform = tuple(values[1:17])
+                    shape.dims = tuple(values[17:20])
+                    vertex_count = values[20]
+                    if vertex_count > 1 << 20:
+                        raise G5mError(f"{path}: shape has {vertex_count} verts")
+                    shape.vertices = list(r.vec(vertex_count * 3))
+                    index_count = r.u32()
+                    if index_count > 1 << 21:
+                        raise G5mError(f"{path}: shape has {index_count} indices")
+                    if index_count:
+                        shape.indices = list(
+                            struct.unpack(f"<{index_count}H",
+                                          r.raw(index_count * 2)))
+                    cell.shapes.append(shape)
+                scene.cells.append(cell)
+            scene.lod_aabb = r.vec(6)
+            scenes.append(scene)
+        trailing = f.read(1)
+        if trailing:
+            raise G5mError(f"{path}: trailing data after scenes")
+        return scenes

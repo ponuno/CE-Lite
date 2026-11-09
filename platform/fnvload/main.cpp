@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "render_test.h"
+#include "game.h"
 
 extern "C" {
 extern const char fnvload_build_id[];
@@ -143,6 +144,32 @@ static int render_only(void)
     return v;
 }
 
+/* Stage 5 opt-ins.  play.txt runs the game after stage 3; gameonly.txt skips
+ * stages 0-3 and loads the converted area directly, like renderonly.txt. */
+static int play_mode(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/play.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v;
+}
+
+static int game_only(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/gameonly.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v;
+}
+
 // returns 1 on B / auto.txt, 0 on START
 static int wait_start(const char* msg)
 {
@@ -267,6 +294,20 @@ static void stage4(void)
         SAY("stage 4: rendered %d frames\n", frames);
 }
 
+/* Stage 5: playable slice.  The same process that loaded the ESM now streams
+ * area.f3m around a player capsule and uses area.game for terrain/spawn. */
+static void stage5()
+{
+    SAY("-- stage 5: playable slice (terrain, player, streaming)\n");
+    int frames = game_run("sdmc:/3ds/fnvviewer/area.f3m",
+                          "sdmc:/3ds/fnvviewer/area.game",
+                          "sdmc:/3ds/fnvviewer/", 0);
+    if (frames < 0)
+        SAY("stage 5: could not start (need area.f3m + area.game)\n");
+    else
+        SAY("stage 5: played %d frames\n", frames);
+}
+
 int main()
 {
     gfxInitDefault();
@@ -286,6 +327,15 @@ int main()
         SAY("renderonly.txt found: skipping stages 0-3, drawing assets directly\n");
         stage4();
         SAY("renderonly: done\n");
+        gfxExit();
+        return 0;
+    }
+
+    if (game_only())
+    {
+        SAY("gameonly.txt found: skipping stages 0-3, starting stage 5\n");
+        stage5();
+        SAY("gameonly: done\n");
         gfxExit();
         return 0;
     }
@@ -336,7 +386,13 @@ int main()
         unsigned long long freq = os_tick_freq();
         SAY("Stage 3 finished (%.1f s).\n",
             freq ? (double)(t1 - t0) / (double)freq : 0.0);
-        stage4();
+        if (play_mode())
+        {
+            SAY("play.txt found: starting stage 5\n");
+            stage5();
+        }
+        else
+            stage4();
         wait_start("All done. Log: sdmc:/3ds/fnv/fnvplat.log");
     }
     gfxExit();

@@ -2,6 +2,29 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
+## Stage 5 M1/M2 (2026-11-10, играбельный terrain-срез)
+
+- `esm.py` читает `REFR.XTEL` (`RefInfo.teleport`: form ID, позиция,
+  поворот, flags) и держит `refs_by_id`; `RefInfo.teleport` покрыт тестом.
+- `tools/assets/game_data.py` — writer/reader `G5M1`: terrain 33×33 на
+  ячейку, spawn, двери (`XTEL`) и зарезервированные static shapes.
+  `convert_area.py --game-data [--spawn x,y,z[,yaw]]` пишет `area.game`
+  рядом с `area.f3m`; двери ищутся по мировой позиции (persistent REFR).
+- Runtime разделён: `render_f3m.c/.h` (F3M1/F3M2 + GPU + draw),
+  `stream.c/.h` (кольцо 3×3 + lod), `game_data.c/.h` (G5M1),
+  `collision.c/.h` (terrain heightfield), `player.c/.h` (капсула,
+  гравитация, ввод), `hud.c/.h` (нижний экран), `game.c/.h` (fixed step).
+  `render_test.c` остался debug-просмотрщиком.
+- Режимы: `play.txt` — stage 5 после stage 3; `gameonly.txt` — сразу
+  stage 5; `renderonly.txt` — stage 4; `autoplay.txt` — unattended
+  (1800 кадров, идёт вперёд и поворачивает).
+- Проверено в Azahar (сборка `2026-11-10T…`, Goodsprings 3×3,
+  `area.game` 40 504 байт, 14 дверей): 600 кадров, игрок на terrain,
+  `grounded 1`, streaming 10 resident, linear free 6,77 МиБ → 1,05 МиБ,
+  FPS ~30 на 100% CPU. Stage 4 после refactor тоже 600 кадров без ошибок.
+- Ограничение этой вехи: статика (стены/дома) и двери ещё не
+  обрабатываются — M3 (bhk) и M4 (`interact.c` + interior scene) дальше.
+
 ## Cell pipeline (2026-11-09, stage 4 рисует настоящую ячейку)
 
 - Добавлен офлайн-путь «ESM → NIF → F3M1»:

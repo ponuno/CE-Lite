@@ -66,7 +66,10 @@ def build_esm() -> bytes:
                sub(b"XSCL", struct.pack("<f", 1.5)))
     ref2 = rec(b"REFR", 0x01000002,
                sub(b"NAME", struct.pack("<I", stat_id2)) +
-               sub(b"DATA", struct.pack("<6f", -4.0, 5.0, 6.0, 0.0, 0.0, 1.0)))
+               sub(b"DATA", struct.pack("<6f", -4.0, 5.0, 6.0, 0.0, 0.0, 1.0)) +
+               sub(b"XTEL", struct.pack("<I6fI", 0x01000004,
+                                        7.0, 8.0, 9.0,
+                                        0.0, 0.0, 1.5707964, 0)))
     ref3 = rec(b"REFR", 0x01000003,
                sub(b"NAME", struct.pack("<I", 0x00BADBAD)) +
                sub(b"DATA", struct.pack("<6f", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)))
@@ -262,6 +265,21 @@ class EsmTests(unittest.TestCase):
         self.assertAlmostEqual(by_form[0x01000001].ry, 0.2)
         self.assertAlmostEqual(by_form[0x01000001].scale, 1.5)
         self.assertEqual(by_form[0x01000003].base_id, 0x00BADBAD)
+        self.assertIs(self.esm.ref(0x01000001), by_form[0x01000001])
+        self.assertIs(self.esm.cell_of_ref(by_form[0x01000001]), cell)
+
+    def test_xtel_teleport(self):
+        cell = self.esm.find_cell("TestCell")
+        ref = {r.form_id: r for r in self.esm.refs(cell)}[0x01000002]
+        tel = ref.teleport
+        self.assertIsNotNone(tel)
+        self.assertEqual(tel.dest_id, 0x01000004)
+        self.assertAlmostEqual(tel.x, 7.0)
+        self.assertAlmostEqual(tel.y, 8.0)
+        self.assertAlmostEqual(tel.z, 9.0)
+        self.assertAlmostEqual(tel.rz, 1.5707964, places=5)
+        self.assertEqual(tel.flags, 0)
+        self.assertIsNone(self.esm.refs(cell)[0].teleport)
 
     def test_forms_and_models(self):
         self.assertEqual(self.esm.model_path(0x000F2F64),

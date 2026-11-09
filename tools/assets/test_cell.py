@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ import convert_area
 import convert_cell
 import esm as esm_mod
 import f3m
+import game_data
 import nif
 
 
@@ -328,6 +330,67 @@ class CameraTests(unittest.TestCase):
     def test_bad_camera(self):
         with self.assertRaises(ValueError):
             convert_cell.parse_camera("1,2,3", [0, 0, 0], [1, 1, 1])
+
+
+class GameSceneTests(unittest.TestCase):
+    def _fake_esm(self):
+        cell = esm_mod.CellInfo(0x1000)
+        cell.grid_x, cell.grid_y = 0, 0
+        dest_cell = esm_mod.CellInfo(0x9998)
+        door_ref = esm_mod.RefInfo(
+            b"REFR", 0x2000, 0x3000, 0x9999, 0,
+            struct.pack("<6f", 100.0, 200.0, 300.0, 0.0, 0.0, 0.0), 1.0)
+        door_ref.teleport = esm_mod.TeleportInfo(
+            0x4000, 500.0, 600.0, 700.0, 0.0, 0.0, 1.0, 0)
+        dest_ref = esm_mod.RefInfo(b"REFR", 0x4000, 0x3000, 0x9998, 0,
+                                   b"", 1.0)
+        door_form = esm_mod.FormInfo(b"DOOR", 0x3000)
+        door_form.edid = "TestDoor"
+        esm = type("FakeEsm", (), {})()
+        esm.refs_by_id = {0x2000: door_ref, 0x4000: dest_ref}
+        esm.form = lambda form_id: door_form if form_id == 0x3000 else None
+        esm.ref = lambda form_id: esm.refs_by_id.get(form_id)
+        esm.cell_of_ref = lambda ref: (dest_cell
+                                       if ref.form_id == 0x4000 else cell)
+        esm.refs = lambda c: []
+        return esm, cell
+
+    def _converted(self, cell):
+        mesh = nif.Mesh()
+        mesh.terrain = True
+        for i in range(game_data.TERRAIN_POINTS):
+            mesh.vertices.append((float(i % 33), float(i // 33), 1000.0))
+        return [{"cell": cell, "scene": {"meshes": [mesh]}}]
+
+    def test_game_scene_collects_persistent_door_by_position(self):
+        esm, cell = self._fake_esm()
+        converted = self._converted(cell)
+        scene = convert_area.build_game_scene(
+            esm, converted, 0x7777, [1.0, 2.0, 1003.0], 0.5, [])
+        self.assertEqual(len(scene.cells), 1)
+        game_cell = scene.cells[0]
+        self.assertTrue(game_cell.has_terrain)
+        self.assertAlmostEqual(game_cell.terrain[0], 1000.0)
+        self.assertEqual(len(game_cell.doors), 1)
+        door = game_cell.doors[0]
+        self.assertEqual(door.form_id, 0x2000)
+        self.assertEqual(door.pos, (100.0, 200.0, 300.0))
+        # Destination cell is not part of this area.
+        self.assertEqual(door.dest_scene, -1)
+        self.assertEqual(door.dest_cell, -1)
+        self.assertEqual(door.dest_pos, (500.0, 600.0, 700.0))
+        self.assertEqual(scene.spawn, (1.0, 2.0, 1003.0))
+        self.assertAlmostEqual(scene.spawn_yaw, 0.5)
+
+    def test_spawn_override_and_centre_fallback(self):
+        esm, cell = self._fake_esm()
+        converted = self._converted(cell)
+        pos, yaw = convert_area.find_spawn(esm, converted, "1,2,3,90")
+        self.assertEqual(pos, [1.0, 2.0, 3.0])
+        self.assertAlmostEqual(yaw, math.pi / 2)
+        pos, yaw = convert_area.find_spawn(esm, converted, None)
+        self.assertEqual(pos, [2048.0, 2048.0, 1032.0])
+        self.assertEqual(yaw, 0.0)
 
 
 class F3mTests(unittest.TestCase):
