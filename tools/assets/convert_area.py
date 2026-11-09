@@ -209,8 +209,14 @@ def clip_lod_mesh(mesh, rects) -> int:
 def build_lod(esm: esm_mod.EsmFile, game: GameFiles, world_id: int | None,
               cells, out_dir: str, rings: int = 1, max_blocks: int = 24,
               max_texture: int = 128, z_offset: float = 16.0,
-              convert_texture: bool = True) -> tuple[list, dict]:
-    """Load the baked level-4 terrain LOD around the selected cells."""
+              convert_texture: bool = True,
+              covered_cells=None) -> tuple[list, dict]:
+    """Load the baked level-4 terrain LOD around the selected cells.
+
+    ``covered_cells`` are the cells that actually got a high-resolution
+    terrain mesh; LOD is only clipped there.  Cells without LAND keep their
+    LOD triangles so the ground does not disappear under objects/water.
+    """
     report = {
         "enabled": False,
         "world": None,
@@ -231,7 +237,9 @@ def build_lod(esm: esm_mod.EsmFile, game: GameFiles, world_id: int | None,
     report["world"] = world_edid
 
     near = {(cell.grid_x, cell.grid_y) for cell in cells if cell.has_grid}
-    rects = [cell.bounds() for cell in cells if cell.has_grid]
+    if covered_cells is None:
+        covered_cells = [cell for cell in cells if esm.land(cell) is not None]
+    rects = [cell.bounds() for cell in covered_cells if cell.has_grid]
     blocks = lod_block_keys(near, rings)
     if max_blocks and len(blocks) > max_blocks:
         cx = sum(gx for gx, _gy in near) / max(1, len(near))
@@ -507,7 +515,9 @@ def main(argv: list[str] | None = None) -> int:
             esm, game, world_id, cells, out,
             rings=args.lod_rings, max_blocks=args.lod_max_blocks,
             max_texture=args.lod_max_texture, z_offset=args.lod_z_offset,
-            convert_texture=not args.no_textures)
+            convert_texture=not args.no_textures,
+            covered_cells=[item["cell"] for item in converted
+                           if item["report"].get("land")])
         meshes.extend(lod_meshes)
         if lod_report["enabled"]:
             print(f"lod: {lod_report['world']}: "
@@ -518,6 +528,10 @@ def main(argv: list[str] | None = None) -> int:
                   f"{len(lod_report['textures'])} textures")
         for error in lod_report.get("errors", []):
             print(f"warning: lod: {error}", file=sys.stderr)
+
+    # Merge batches by material across cell boundaries: terrain cells share a
+    # texture, props repeat, so this cuts draw calls without changing geometry.
+    meshes = convert_cell.group_meshes(meshes)
 
     try:
         if args.camera == "auto":

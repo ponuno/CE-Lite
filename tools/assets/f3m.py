@@ -102,6 +102,10 @@ class F3MMesh:
         return self.color[3]
 
     @property
+    def alpha_blend(self):
+        return self.color[3] < 0.999
+
+    @property
     def unlit(self):
         return bool(self.flags & FLAG_UNLIT)
 

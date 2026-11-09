@@ -376,6 +376,20 @@ class F3mTests(unittest.TestCase):
         self.assertLess(data["cells"][1]["meshes"][0].color[3], 0.999)
         self.assertEqual(data["cells"][1]["camera"]["pitch"], 0.0)
 
+    def test_regroup_meshes_read_from_file(self):
+        # convert_area merges per-cell F3M1 meshes again; F3MMesh must expose
+        # the same material attributes as nif.Mesh (including water).
+        mesh = make_mesh("water", "textures/w.dds", alpha_blend=True)
+        mesh.water = True
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "cell.f3m")
+            f3m.write_f3m(path, [mesh])
+            loaded = f3m.read_f3m(path)["meshes"]
+            merged = convert_cell.group_meshes(loaded)
+        self.assertEqual(len(merged), 1)
+        self.assertTrue(merged[0].water)
+        self.assertAlmostEqual(merged[0].material_alpha, 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -175,15 +175,16 @@ python tools/assets/convert_area.py \
 `--water-alpha` (override).
 
 LOD: level4-блоки `landscape\lod\<world>\<world>.level4.xN.yN.nif` (4×4
-ячейки) вокруг выбранной площади. Треугольники, целиком накрытые high-res
-ячейками, отбрасываются; LOD опускается на `--lod-z-offset 16`, чтобы не
-z-fighting'овать с terrain. Текстуры — ETC1, `--lod-max-texture 128`.
+ячейки) вокруг выбранной площади. Треугольники, целиком накрытые ячейками с
+high-res terrain, отбрасываются; под ячейками без `LAND` LOD остаётся, чтобы
+не было дыр. LOD опускается на `--lod-z-offset 16`, чтобы не z-fighting'овать
+с terrain. Текстуры — ETC1, `--lod-max-texture 128`.
 `--no-lod`, `--lod-rings 1`, `--lod-max-blocks 24`.
 
 Stage 4 ищет `area.f3m` раньше `cells.f3m`. Бюджет площади — 5 МиБ файла и
 7 МиБ оценки GPU (линейная куча 8 МиБ). Goodsprings `--radius 1500
 --max-refs 60` с землёй даёт ~48 тыс. вершин / 90 тыс. треугольников и
-`area.f3m` ~2,7 МиБ; `--radius 3000 --max-refs 10` — 9 ячеек, 57 батчей,
+`area.f3m` ~2,7 МиБ; `--radius 3000 --max-refs 10` — 9 ячеек, 39 батчей,
 76 тыс. вершин / 163 тыс. треугольников, 4,3 МиБ (из них 12 LOD-блоков).
 
 ## NIF
