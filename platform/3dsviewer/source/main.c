@@ -57,6 +57,14 @@ static C3D_Light s_light;
 static C3D_LightLut s_lut;
 
 static float s_angle;
+static bool s_raw_texture;
+
+static bool file_exists(const char* path)
+{
+    FILE* f = fopen(path, "rb");
+    if (f) { fclose(f); return true; }
+    return false;
+}
 static float s_distance;
 static float s_center[3];
 
@@ -231,10 +239,20 @@ static void scene_render(void)
     for (int i = 0; i < s_mesh_count; ++i)
     {
         Mesh* m = &s_meshes[i];
-        C3D_TexEnvSrc(env, C3D_Both,
-                      m->has_texture ? GPU_TEXTURE0 : GPU_FRAGMENT_PRIMARY_COLOR,
-                      m->has_texture ? GPU_FRAGMENT_PRIMARY_COLOR : 0, 0);
-        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        if (s_raw_texture && m->has_texture)
+        {
+            /* Diagnostic: show the texture without lighting/texenv modulation.
+             * Enable with an empty sdmc:/3ds/fnvviewer/rawtex.txt. */
+            C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+        }
+        else
+        {
+            C3D_TexEnvSrc(env, C3D_Both,
+                          m->has_texture ? GPU_TEXTURE0 : GPU_FRAGMENT_PRIMARY_COLOR,
+                          m->has_texture ? GPU_FRAGMENT_PRIMARY_COLOR : 0, 0);
+            C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        }
         if (m->has_texture)
             C3D_TexBind(0, &m->tex);
 
@@ -272,6 +290,8 @@ int main(void)
         GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
 
     bool ok = load_scene(SCENE_PATH);
+    s_raw_texture = file_exists("sdmc:/3ds/fnvviewer/rawtex.txt");
+    if (s_raw_texture) printf("raw texture mode: lighting and texenv disabled\n");
     if (ok) scene_init();
 
     while (aptMainLoop())

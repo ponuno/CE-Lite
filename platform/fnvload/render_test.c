@@ -104,6 +104,8 @@ static bool load_scene(const char* path, const char* asset_root)
         if (!read_exact(f, m->vertices, m->vertex_count * sizeof(Vertex)) ||
             !read_exact(f, m->indices, m->index_count * sizeof(u16)))
             goto bad;
+        GSPGPU_FlushDataCache(m->vertices, m->vertex_count * sizeof(Vertex));
+        GSPGPU_FlushDataCache(m->indices, m->index_count * sizeof(u16));
 
         if (texpath)
         {
@@ -229,29 +231,49 @@ static void draw_frame(C3D_RenderTarget* target)
 
 static void free_scene(void)
 {
-    for (int i = 0; i < s_mesh_count; ++i)
+    for (int i = 0; i < MAX_MESHES; ++i)
     {
         Mesh* m = &s_meshes[i];
         if (m->tex3ds) Tex3DS_TextureFree(m->tex3ds);
+        if (m->has_texture) C3D_TexDelete(&m->tex);
         if (m->vertices) linearFree(m->vertices);
         if (m->indices) linearFree(m->indices);
+        memset(m, 0, sizeof *m);
     }
     s_mesh_count = 0;
 }
 
 int render_test_run(const char* scene_path, const char* asset_root, int max_frames)
 {
-    if (!load_scene(scene_path, asset_root))
+    /* Match fnvviewer: initialize citro3d before importing GPU resources. */
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE))
+    {
+        plat_log("render: C3D_Init failed\n");
         return -1;
+    }
 
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C3D_RenderTarget* target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!target)
+    {
+        plat_log("render: render target allocation failed\n");
+        C3D_Fini();
+        return -1;
+    }
     C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
         GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
         GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
         GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
         GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
 
+    plat_log("render: GPU initialized before scene import; console on bottom\n");
+    if (!load_scene(scene_path, asset_root))
+    {
+        free_scene();
+        C3D_RenderTargetDelete(target);
+        C3D_Fini();
+        return -1;
+    }
+    s_angle = 0.0f;
     setup_gpu();
 
     int frames = 0;
@@ -271,10 +293,11 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
     }
 
     plat_log("render: %d frames\n", frames);
+    C3D_FrameSync();
     shaderProgramFree(&s_program);
     DVLB_Free(s_dvlb);
+    free_scene();
     C3D_RenderTargetDelete(target);
     C3D_Fini();
-    free_scene();
     return frames;
 }

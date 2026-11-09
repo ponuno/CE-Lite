@@ -223,6 +223,17 @@ int main()
         SAY("Stage 3 finished (%.1f s).\n",
             freq ? (double)(t1 - t0) / (double)freq : 0.0);
         SAY("-- stage 4: citro3d render test\n");
+        // Keep console writes away from the GPU's top-screen output, as in fnvviewer.
+        consoleInit(GFX_BOTTOM, NULL);
+        // consoleInit(GFX_TOP) selected RGB565 during startup. The render
+        // target transfers RGB8, so restore the matching LCD format too.
+        unsigned old_top_format = (unsigned)gfxGetScreenFormat(GFX_TOP);
+        gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+        gfxSetDoubleBuffering(GFX_TOP, true);
+        gfxSwapBuffersGpu();
+        gspWaitForVBlank();
+        SAY("stage 4: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
+            old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
         int frames = render_test_run("sdmc:/3ds/fnvviewer/scene.f3m",
                                      "sdmc:/3ds/fnvviewer/",
                                      auto_run() ? 600 : 0);
