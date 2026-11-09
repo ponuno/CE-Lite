@@ -428,6 +428,9 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
 
 ## Следующие шаги
 
+0. **План перехода к игре:** `docs/PLAN-stage5.md` — playable slice
+   (игрок, коллизия, двери, HUD) на предварительно собранных F3M2 + `G5M`.
+   Живые ESM/NIF, скрипты, AI и Jolt — этап 6.
 1. **`cell.f3m` проверен на железе** (сборка `5664f83dc605`): stage 3
    `LoadDataFiles returned 1` за 900.2 с, stage 4 загрузил `cell.f3m` и отрисовал
    3044 кадра без дампа. Осталось визуально сверить комнату с игрой и решить,
