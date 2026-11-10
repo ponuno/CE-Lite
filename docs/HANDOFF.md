@@ -35,6 +35,11 @@
 - **Не сделано:** весь WastelandNV, погодные `WTHR`-пресеты, NPC, вода
   `NNAM`, object LOD, world-game переходы в интерьеры (двери уже пишутся
   в `.game`, но в `worldgame` не активируются).
+- **Stage 3:** финальная сборка проходит `LoadDataFiles returned 1` на
+  `FalloutNV.min.esm` (11,2 с, Azahar). Полный ESM в Azahar снова упирается
+  в известное долгое чтение на `LoadForm 61591` (одинаково при 64/68/72 МиБ
+  heap), поэтому heap возвращён к 72 МиБ; полный прогон на железе — за
+  пользователем.
 - **Сборка:** `2026-11-10T04:37:11Z-532dcd0664e7`; `fnvload.3dsx` SHA256
   `85107ADBA51D6C4DAA01ED6EE4E5E153698C3271DCE1F791D2BE19C17983F105`.
   Артефакты: `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-37-11Z-532dcd0664e7\`.
