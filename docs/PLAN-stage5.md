@@ -15,6 +15,11 @@ F3M1/F3M2-сцены, есть free-fly камера и streaming 3×3 ячее�
 сконвертированными (F3M2 + сайдкар), а не читаются из ESM/NIF на лету.
 Живые ESM/NIF, скрипты, AI и Jolt — этап 6.
 
+После играбельного среза M4 следующий шаг (M5) — **полный мир**: все
+внешние ячейки и все renderable-объекты, потоково по одной ячейке с SD,
+с общим кэшем текстур и LOD. Это ещё офлайн-конвертация, но уже не
+«Goodsprings 3×3».
+
 ## 1. Что оставляем и что меняем
 
 Оставляем:
@@ -29,25 +34,28 @@ F3M1/F3M2-сцены, есть free-fly камера и streaming 3×3 ячее�
   игрок, столкновения и HUD разъезжаются по модулям;
 - камера перестаёт быть свободной: появляется капсула игрока с гравитацией;
 - к F3M2 добавляется сайдкар `area.game` с коллизией, дверями и спавном;
+- монолитный `area.f3m` на 3×3 уступает место каталогу per-cell сцен
+  (`convert_world.py`) с общим texture cache и `world.idx`;
 - stage 4 становится отладочным режимом, игра — отдельным режимом stage 5.
 
 ## 2. Архитектура
 
 ```
 tools/assets/
-  esm.py                 + XTEL (двери), XACT/контейнеры
+  esm.py                 + XTEL (двери), все exterior CELL/REFR и отчёт о пропусках
   nif.py                 + bhk* (коллизия), иначе fallback по render-mesh
   convert_area.py        + --game-data: area.game
+  convert_world.py       новый: per-cell F3M/G5M + world.idx (M5)
   game_data.py           новый writer/reader G5M
 platform/fnvload/
-  render_f3m.c/.h        загрузка F3M1/F3M2, GPU, draw
-  stream.c/.h            кольцо ячеек, память, LOD
+  render_f3m.c/.h        загрузка F3M1/F3M2, GPU, draw, frustum culling
+  stream.c/.h            каталог ячеек, texture cache, LOD ring, память
   collision.c/.h         капсула, треугольники, примитивы, BVH
   player.c/.h            ввод, движение, камера, стойка
   interact.c/.h          луч, двери, контейнеры, prompts
   hud.c/.h               верхний crosshair, нижний экран
-  game.c/.h              fixed-step loop, переходы сцен
-  main.cpp               + режим play.txt / gameonly.txt
+  game.c/.h              fixed-step loop, переходы сцен, режим world
+  main.cpp               + режим play.txt / gameonly.txt / worldonly.txt
 ```
 
 `render_test.c` остаётся точкой входа отладочного просмотрщика; игровые
@@ -88,6 +96,31 @@ per scene:
 Для вертикального среза достаточно одной внешней area + одной внутренней
 сцены. `convert_area.py --game-data` пишет `area.game` рядом с `area.f3m`;
 `--interior <cell>` собирает `interior.f3m` + `interior.game`.
+
+Для M5 формат остаётся per-cell: `cells/<gx>_<gy>.f3m` + `.game`, а
+`world.idx` — бинарный индекс мира (world_id, сетка ячеек, bounds
+каждой ячейки, LOD-блоки, spawn, корень текстур). Runtime
+читает индекс один раз и дальше грузит только нужные ячейки; монолитный
+`area.f3m` остаётся для отладочных срезов и старых прогонов.
+
+Черновик `world.idx` (little-endian, версионируемый):
+
+```
+char magic[4] = "W5M1"
+u32 version
+u32 world_id
+i32 grid_min[2], grid_max[2]
+u32 cell_count
+per cell: i32 gx, gy; f32 bounds_min[3], bounds_max[3];
+          u32 flags (has_land/has_water/has_lod)
+u32 lod_block_count, per block: i32 bx, by; f32 bounds[6]; u32 file_index
+f32 spawn[3], f32 spawn_yaw
+u32 texture_root_len, char texture_root[]
+```
+
+Имена файлов выводятся из grid (`cells/<gx>_<gy>.f3m`/`.game`), поэтому
+смещения в индексе не нужны; LOD-блоки лежат отдельно (`lod/<bx>_<by>.f3m`)
+и переиспользуются несколькими ячейками.
 
 ## 4. Данные из ESM
 
@@ -182,6 +215,13 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
 Цель по FPS: стабильные 30+ (лучше 60) в Goodsprings на New 3DS при 804 МГц;
 на старой 3DS — 20–30 с упрощёнными текстурами.
 
+Для M5 бюджет меняется: near radius 2–3 ячейки, per-cell геометрия
+≤ 150–250 КБ, общий texture cache ≤ 2–3 МиБ (refcount + LRU), LOD ≤ 1 МиБ.
+Главный лимит — не суммарный размер мира на SD, а **resident-набор**:
+ячейка выгружается сразу, как только вышла из радиуса, а текстуры
+освобождаются по последнему пользователю. Цель — ≥1,5 МиБ линейной кучи
+после прогрева в Goodsprings и в плотном Vegas.
+
 ## 10. Вехи
 
 ### M1. Разделение рендера и streaming (1 сессия)
@@ -205,11 +245,56 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
 - Луч, prompt, fade, переключение сцены, spawn.
 - Критерий: Goodsprings ↔ салун, туда-обратно, без утечек и падений.
 
-### M5. HUD и мелочи (1 сессия)
+### M5. Полный мир: все объекты и per-cell streaming (2–3 сессии)
+Цель: уйти от среза Goodsprings 3×3 к потоковому рендеру всего внешнего
+мира (сначала регион Goodsprings → Primm → Novac → Freeside/Vegas, затем
+весь WastelandNV) со всеми renderable-объектами.
+
+Конвертация:
+- `convert_world.py` обходит exterior-ячейки WRLD (или
+  `--region x0,y0,x1,y1`) и пишет `cells/<gx>_<gy>.f3m` (F3M1) + `.game`
+  (G5M) + `world.idx`;
+- включаются все base-типы с непустым MODL: STAT, FURN, ACTI, CONT, TERM,
+  DOOR, TREE, FLOR, GRAS, MSTT, SCOL, IDLM, ADDN, PWAT, MISC/WEAP/ARMO/ALCH,
+  LIGH с моделью (glow-меши); NPC_/CREA, маркеры и формы без модели
+  пропускаются с counters в отчёте;
+- `SCOL` разворачивается в дочерние STAT; `LVLI/LVLN` пока не
+  рандомизируются (детерминированный первый вариант или пропуск — решить
+  по замеру);
+- текстуры дедуплицируются в общий `textures/`; для вывесок/атласов
+  повышенный `--max-texture`, для остального 64/128; один manifest;
+- LOD-блоки мира индексируются в `world.idx` отдельно от near-геометрии.
+
+Runtime:
+- `stream.c` грузит ячейки по grid из каталога: near radius 2–3
+  (5×5/7×7), LOD radius 4–8; выгрузка за спиной и по бюджету памяти;
+- общий texture cache с refcount/LRU: одна `.t3x` на путь, free только
+  когда её не использует ни одна resident-ячейка;
+- загрузка бюджетируется (N КБ/кадр), VBlank не блокируется; для больших
+  ячеек — короткий fade/loading, но не на каждый шаг;
+- `render_f3m` — frustum culling по ячейкам и батчам, distance culling;
+- `game.c`/`main.cpp` — режим `worldonly.txt` (свободный полёт по миру без
+  stage 3) и `world.txt` (игра); HUD: grid, resident cells, texture cache,
+  linear free.
+
+Критерий:
+- свободный полёт Goodsprings → Primm → Novac → Vegas: ячейки
+  подгружаются/выгружаются, linear free стабилен, без утечек;
+- все распространённые объекты на месте (нет «missing model» кроме
+  известных исключений), вывески читаемы, LOD и вода видны;
+- двери/интерьеры M4 продолжают работать;
+- 30+ FPS в Goodsprings и 20+ в плотном Vegas на New 3DS; ≥1,5 МиБ
+  линейной кучи в запасе.
+
+Риски: объём ассетов и время конвертации (сначала регион, потом мир),
+память texture cache (LRU + меньшие текстуры), подвисания на границах
+ячеек (бюджет загрузки), неполное покрытие типов (отчёт и fallback).
+
+### M6. HUD и мелочи (1 сессия)
 - Crosshair, health/AP/ammo-заглушки, debug-панель, пауза.
 - Критерий: HUD не ломает TEV/текстуры, нижний экран читаем.
 
-### M6. Железо (1 сессия)
+### M7. Железо (1 сессия)
 - Сборка, SD-ассеты, 10-минутный прогон, замер frame time/памяти.
 - Критерий: без дампа, 30+ FPS, дверной цикл.
 
@@ -217,25 +302,35 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
 
 - чтение ESM/NIF в runtime вместо предварительной конвертации;
 - `TESObjectCELL`/`TESObjectREFR` как источник истины для форм и состояний;
+- NPC/существа, скелетная анимация и ragdoll;
+- рандомизация `LVLI/LVLN` и game-time состояние контейнеров;
 - скрипты, CTDA, диалоги, квесты;
 - AI/боёвка, оружие, урон, VATS;
 - инвентарь, контейнеры, Pip-Boy, меню;
-- Jolt и динамические объекты/ragdoll;
+- Jolt и динамические объекты;
 - звук, музыка, радио;
 - save/load;
 - DLC/моды и полноценный LOD/water shader.
 
 ## 12. Первые задачи в порядке выполнения
 
-1. `esm.py`: разобрать `XTEL`, добавить `RefInfo.teleport`.
+1. `esm.py`: разобрать `XTEL`, добавить `RefInfo.teleport` (M4 — готово).
 2. `convert_area.py`: `--game-data` и `--spawn`; writer `G5M` (terrain,
-   spawn, doors) + тесты roundtrip.
-3. Вынести `render_f3m`/`stream` из `render_test.c`, не меняя поведение.
-4. `player.c`: капсула, гравитация, heightfield collision, ввод.
-5. `nif.py`: bhk-примитивы; `--game-data` пишет collision shapes.
-6. `interact.c` + `XTEL` + `--interior`; проверить дверной цикл.
-7. HUD, `play.txt`, `autoplay.txt`, прогон в Azahar.
-8. Сборка и прогон на New 3DS.
+   spawn, doors) + тесты roundtrip (M2–M4 — готово).
+3. `esm.py` для M5: полный обход exterior-ячеек WRLD, все REFR-типы и
+   отчёт о пропущенных формах/моделях.
+4. `convert_world.py`: per-cell `cells/<gx>_<gy>.f3m` + `.game`,
+   `world.idx`, дедупликация текстур, `--region`; тесты и прогон на
+   Goodsprings.
+5. `stream.c`: загрузка из каталога, texture cache с refcount/LRU,
+   near/LOD-радиусы, бюджет загрузки; замер linear free.
+6. `render_f3m.c`: frustum/distance culling по ячейкам и батчам.
+7. `game.c`/`main.cpp`: `worldonly.txt`/`world.txt`, свободный полёт,
+   HUD с grid/resident/cache.
+8. Прогон региона Goodsprings → Primm → Novac → Vegas в Azahar, замеры;
+   затем весь WastelandNV.
+9. HUD, `play.txt`, `autoplay.txt`, дверной цикл.
+10. Сборка и прогон на New 3DS.
 
 ## 13. Риски и решения
 
@@ -251,7 +346,19 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
   функции.
 - **OpenGL/PICA**: вода и LOD пока упрощены; не тратить этап 5 на
   water-шейдер, если он не мешает играбельности.
-- **Железо**: Azahar не доказывает железо; M6 обязателен.
+- **Железо**: Azahar не доказывает железо; M7 обязателен.
+- **Объём мира (M5)**: полный WastelandNV — это тысячи ячеек и гигабайты
+  ассетов; начинать с региона, кэшировать per-cell результат и не
+  пересобирать неизменившиеся ячейки. Время конвертации важнее размера SD.
+- **Texture cache (M5)**: без refcount/LRU текстуры разных ячеек быстро
+  съедят линейную кучу. Одна текстура на путь, free по последнему
+  пользователю, лимит на кадр.
+- **Подвисания стриминга (M5)**: загрузка ячейки целиком на границе может
+  дать фриз; грузить по бюджету за кадр и держать LOD-заглушку, пока
+  near-геометрия не готова.
+- **Покрытие типов (M5)**: `SCOL`, `LVLI`, `TREE` и movable static могут
+  требовать отдельного разбора. Сначала отчёт `convert_world.py`, затем
+  fallback/пропуск, а не молчаливая потеря объектов.
 
 ## 14. Статус (2026-11-10)
 
@@ -276,7 +383,10 @@ ragdoll и физики взрывов (этап 6). Свой capsule controller
   `XTEL.dest_pos`. Проверено в Azahar: цикл салун ↔ улица несколько раз,
   `grounded 1`, linear free ~1,9 МиБ. Дверные bhk-боксы исключены из
   collision; `resolve_floors` обнуляет `vel.z` на полу.
-- **V-flip исправлен:** UV больше не инвертируются по умолчанию
-  (PICA200/tex3ds top-left origin); `--flip-v` — legacy opt-in. Это должно
-  исправить перевёрнутые плакаты и надписи.
-- **Дальше:** M5 crosshair/HUD; M6 сборка и прогон на New 3DS.
+- **V-flip исправлен:** tex3ds/PICA200 используют bottom-left origin,
+  NIF/Gamebryo — top-left (D3D). V снова инвертируется по умолчанию
+  (`v' = 1-v`); без этого надписи из атласа берут чужие строки и
+  превращаются в мусор. `--no-flip-v` — только для отладки. Ассеты
+  пересобраны, проверено в Azahar.
+- **Дальше:** M5 — полный рендер мира: `convert_world.py` + per-cell
+  streaming всех объектов, затем M6 HUD и M7 железо.

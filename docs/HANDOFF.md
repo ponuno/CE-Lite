@@ -65,12 +65,18 @@
 - Проверено в Azahar: цикл `салун ↔ улица` несколько раз,
   `interior 1/0`, `grounded 1`, без падений и утечек; linear free
   ~1,9 МиБ после каждого перехода.
-- **V-flip:** PICA200/tex3ds используют top-left origin, поэтому UV больше
-  не инвертируются по умолчанию. `--flip-v` — legacy opt-in,
-  `--no-flip-v` — deprecated no-op. Ассеты пересобраны; это должно
-  исправить перевёрнутые плакаты/надписи.
+- **V-flip:** tex3ds/PICA200 используют bottom-left origin (`v=0` — низ
+  текстуры), а NIF/Gamebryo — top-left (D3D). Поэтому V инвертируется
+  (`v' = 1-v`) по умолчанию. Без этого атласные надписи берут не те
+  строки атласа: «PROSPECTOR SALOON» на салуне превращалась в мусор.
+  `--no-flip-v` оставлен для отладки. Ассеты пересобраны; проверено в
+  Azahar — надпись на салуне читается.
 - Сборка `2026-11-09T23:46:33Z-3fbb48a0101b`, `fnvload.3dsx` SHA256
   `F6A142B209F376A264A32B605A449A512FC1FFE052C19481C1BB6045BAEE0785`.
+- **Дальше — M5:** полный рендер мира. `convert_world.py` пишет per-cell
+  `cells/<gx>_<gy>.f3m` + `.game` и `world.idx`, все renderable-объекты;
+  runtime грузит ячейки из каталога с общим texture cache и LOD. План —
+  `docs/PLAN-stage5.md`, §10 (M5).
 
 ## Cell pipeline (2026-11-09, stage 4 рисует настоящую ячейку)
 

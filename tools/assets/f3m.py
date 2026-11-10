@@ -259,7 +259,7 @@ def compute_tangents(vertices, normals, uvs, indices,
 
 # ---- writing ----------------------------------------------------------------
 
-def write_f3m(path: str, meshes, flip_v: bool = False,
+def write_f3m(path: str, meshes, flip_v: bool = True,
               transparent_last: bool = False) -> tuple[list[float], list[float]]:
     """Write ``meshes`` and return (bounds_min, bounds_max)."""
     batches = [m for m in meshes if m.vertices and m.indices]
@@ -303,6 +303,8 @@ def _write_mesh(f, mesh, flip_v: bool) -> None:
     for i, p in enumerate(mesh.vertices):
         u, v = mesh.uvs[i] if i < len(mesh.uvs) else (0.0, 0.0)
         if flip_v:
+            # Gamebryo NIF V grows downwards (D3D top-left), while the
+            # 3DS/tex3ds texture origin is bottom-left (v=0 is the last row).
             v = 1.0 - v
         nx, ny, nz = (mesh.normals[i] if i < len(mesh.normals)
                       else (0.0, 0.0, 1.0))
@@ -312,7 +314,7 @@ def _write_mesh(f, mesh, flip_v: bool) -> None:
     f.write(struct.pack(f"<{len(mesh.indices)}H", *mesh.indices))
 
 
-def write_f3m2(path: str, cells, flip_v: bool = False,
+def write_f3m2(path: str, cells, flip_v: bool = True,
                transparent_last: bool = True) -> None:
     """Write several cells into one F3M2 container.
 

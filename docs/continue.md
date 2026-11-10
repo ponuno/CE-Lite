@@ -387,10 +387,13 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   проход по горизонтальным треугольникам после статики; обнуляет `vel.z`.
 - Проверено в Azahar: цикл `салун ↔ улица` несколько раз, `grounded 1`,
   `interior 1/0`, linear free ~1,9 МиБ, без падений.
-- **V-flip:** UV больше не инвертируются по умолчанию (top-left origin
-  PICA200/tex3ds); `--flip-v` — legacy opt-in, `--no-flip-v` — no-op.
-  Ассеты пересобраны; это исправляет перевёрнутые плакаты/надписи.
-- Дальше: M5 HUD/crosshair, M6 железо.
+- **V-flip:** tex3ds/PICA200 используют bottom-left origin, NIF/Gamebryo —
+  top-left (D3D), поэтому V инвертируется по умолчанию. Без этого
+  атласные надписи («PROSPECTOR SALOON» на салуне) читаются как мусор:
+  UV попадают в чужие строки атласа. `--no-flip-v` — только для отладки.
+  Ассеты пересобраны; проверено в Azahar.
+- Дальше: M5 — полный рендер мира (`convert_world.py`, per-cell streaming,
+  все renderable-объекты), затем M6 HUD/crosshair и M7 железо.
 
 ## 5. Следующие шаги
 

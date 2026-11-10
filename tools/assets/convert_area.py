@@ -582,8 +582,9 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
         cmd.append("--no-normal-maps")
     if args.no_textures:
         cmd.append("--no-textures")
-    if args.flip_v:
-        cmd.append("--flip-v")
+    # The per-cell F3M is an intermediate: keep raw NIF V here and flip once
+    # when the merged scene is written below (avoids a double flip).
+    cmd.append("--no-flip-v")
     proc = subprocess.run(cmd)
     if proc.returncode != 0:
         print(f"error: convert_cell.py exited {proc.returncode}",
@@ -614,7 +615,7 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
 
     f3m_path = os.path.join(out, "interior.f3m")
     game_path = os.path.join(out, "interior.game")
-    f3m.write_f3m(f3m_path, meshes, flip_v=args.flip_v,
+    f3m.write_f3m(f3m_path, meshes, flip_v=not args.no_flip_v,
                   transparent_last=True)
     with open(os.path.join(out, "camera.txt"), "w", encoding="utf-8") as f:
         f.write(convert_cell.camera_text(eye, yaw, pitch))
@@ -746,10 +747,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lod-z-offset", type=float, default=16.0,
                     help="push LOD this far below high-res terrain (default 16)")
     ap.add_argument("--no-textures", action="store_true")
-    ap.add_argument("--flip-v", action="store_true",
-                    help="flip texture V coordinates (legacy; default: no flip)")
     ap.add_argument("--no-flip-v", action="store_true",
-                    help="deprecated no-op; V is no longer flipped by default")
+                    help="keep NIF texture V coordinates (debugging; V is "
+                         "flipped by default)")
+    ap.add_argument("--flip-v", action="store_true",
+                    help="deprecated no-op; V is flipped by default")
     ap.add_argument("--camera", default="auto",
                     help="'auto' or x,y,z,yaw,pitch for the merged scene")
     ap.add_argument("--keep-temp", action="store_true",
@@ -847,8 +849,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd += ["--water-alpha", str(args.water_alpha)]
         if args.no_textures:
             cmd.append("--no-textures")
-        if args.flip_v:
-            cmd.append("--flip-v")
+        # Intermediate per-cell F3M: raw NIF V; the merged area flips once.
+        cmd.append("--no-flip-v")
         print(f"[{index + 1}/{len(cells)}] {cell.edid or hex(cell.form_id)}")
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
@@ -960,14 +962,14 @@ def main(argv: list[str] | None = None) -> int:
                 "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
                 "meshes": lod_meshes,
             })
-        f3m.write_f3m2(area_path, stream_cells, flip_v=args.flip_v,
+        f3m.write_f3m2(area_path, stream_cells, flip_v=not args.no_flip_v,
                        transparent_last=True)
     else:
         # Merge batches by material across cell boundaries: terrain cells
         # share a texture, props repeat, so this cuts draw calls without
         # changing geometry.
         meshes = convert_cell.group_meshes(meshes)
-        f3m.write_f3m(area_path, meshes, flip_v=args.flip_v,
+        f3m.write_f3m(area_path, meshes, flip_v=not args.no_flip_v,
                       transparent_last=True)
     with open(os.path.join(out, "camera.txt"), "w", encoding="utf-8") as f:
         f.write(convert_cell.camera_text(eye, yaw, pitch))

@@ -392,10 +392,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not convert or reference normal maps")
     ap.add_argument("--no-textures", action="store_true",
                     help="write the mesh without converting textures")
-    ap.add_argument("--flip-v", action="store_true",
-                    help="flip texture V coordinates (legacy; default: no flip)")
     ap.add_argument("--no-flip-v", action="store_true",
-                    help="deprecated no-op; V is no longer flipped by default")
+                    help="keep NIF texture V coordinates (debugging; V is "
+                         "flipped by default)")
+    ap.add_argument("--flip-v", action="store_true",
+                    help="deprecated no-op; V is flipped by default")
     ap.add_argument("--dry-run", action="store_true",
                     help="parse and report, but write nothing")
     args = ap.parse_args(argv)
@@ -711,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
     f3m_path = os.path.join(out_dir, "cell.f3m")
     if not args.dry_run:
         os.makedirs(out_dir, exist_ok=True)
-        f3m.write_f3m(f3m_path, batches, flip_v=args.flip_v,
+        f3m.write_f3m(f3m_path, batches, flip_v=not args.no_flip_v,
                       transparent_last=True)
         f3m_size = os.path.getsize(f3m_path)
         with open(os.path.join(out_dir, "camera.txt"), "w", encoding="utf-8") as f:

@@ -166,6 +166,20 @@ class F3mTests(unittest.TestCase):
         self.assertEqual(len(mesh.tangents), 3)
         self.assertAlmostEqual(mesh.tangents[0][0], 1.0)
 
+    def test_writer_flips_v_by_default(self):
+        mesh = self._mesh()
+        mesh.uvs = [(0.0, 0.25), (1.0, 0.25), (0.0, 0.75)]
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [mesh])
+            flipped = f3m.read_f3m(path)["meshes"][0]
+            f3m.write_f3m(path, [mesh], flip_v=False)
+            raw = f3m.read_f3m(path)["meshes"][0]
+        self.assertAlmostEqual(flipped.uvs[0][1], 0.75)
+        self.assertAlmostEqual(flipped.uvs[2][1], 0.25)
+        self.assertAlmostEqual(raw.uvs[0][1], 0.25)
+        self.assertAlmostEqual(raw.uvs[2][1], 0.75)
+
     def test_alpha_is_stored_in_color_alpha(self):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "x.f3m")

@@ -75,9 +75,10 @@ make
 - `sdmc:/3ds/fnv/spawn.txt` — отладочный override spawn: `x y z yaw_deg`.
 - `autoplay.txt`: пустой — идёт прямо, `turn` — по кругу, `look` — стоит
   и вращается (удобно для дверного цикла), A нажимается каждые 120 кадров.
-- V-координаты текстур больше **не** инвертируются по умолчанию
-  (PICA200/tex3ds используют top-left origin). `--flip-v` оставлен для
-  старых ассетов; `--no-flip-v` — deprecated no-op.
+- V-координаты текстур инвертируются по умолчанию: tex3ds/PICA200
+  используют bottom-left origin, NIF/Gamebryo — top-left (D3D). Без этого
+  надписи из атласа читаются как мусор. `--no-flip-v` — только для
+  отладки; `--flip-v` — устаревший no-op.
 
 ## Отладчик (Luma3DS 13.x, вместо фото экрана)
 Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).
