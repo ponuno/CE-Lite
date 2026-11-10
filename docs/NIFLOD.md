@@ -1,5 +1,7 @@
 # NIF LOD + texture tooling: статус реализации
 
+Дальнейший план и handoff для нового чата: `docs/NIFLOD-NEXT.md`.
+
 Инструментарий для ТЗ `ai_nif_lod_agent_spec_full.md`. ИИ-агент **внешний**:
 здесь только детерминированные операции, метрики, рендеры, рецепты и JSON API.
 Основная документация и примеры — `tools/niflod/README.md`.
