@@ -383,10 +383,21 @@ def _html(payload: dict, images: dict, metrics: dict, validation: dict,
         f"<td>{_safe(c.get('value', ''))}</td>"
         f"<td>{_safe(c.get('limit', ''))}</td></tr>"
         for c in validation.get("checks", []))
+    errors = validation.get("errors") or []
+    if not errors and validation.get("status") == "failed":
+        errors = [f"{name}: failed check"
+                  for name in (validation.get("failed") or [])]
+    errors_html = ("<ul>" + "".join(f"<li>{_safe(e)}</li>" for e in errors)
+                   + "</ul>" if errors else
+                   "<p class=\"muted\">No errors.</p>")
     warnings = validation.get("warnings") or []
     warnings_html = ("<ul>" + "".join(f"<li>{_safe(w)}</li>"
                                       for w in warnings) + "</ul>"
-                     if warnings else "<p class=\"muted\">No warnings.</p>")
+                     if warnings else
+                     ("<p class=\"muted\">No warnings.</p>"
+                      if validation.get("status") != "failed" else
+                      "<p class=\"muted\">No warnings; validation failed "
+                      "(see errors).</p>"))
     status = validation.get("status", "unknown")
     triangles = (f"{metrics.get('triangles_before', '?')} → "
                  f"{metrics.get('triangles_after', '?')}")
@@ -512,6 +523,8 @@ a {{ color:var(--accent); }}
     <section class="card">
       <h2>Validation</h2>
       <table><tr><th>Check</th><th>Value</th><th>Limit</th></tr>{checks_html}</table>
+      <h2 style="margin-top:16px">Errors</h2>
+      {errors_html}
       <h2 style="margin-top:16px">Warnings</h2>
       {warnings_html}
     </section>

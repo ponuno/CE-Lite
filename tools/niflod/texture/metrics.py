@@ -161,5 +161,12 @@ def acceptance(metrics: dict, limits: dict | None = None) -> dict:
                   conf >= limits.get("min_ocr_confidence", 0.85), conf,
                   limits.get("min_ocr_confidence"))
     failed = [c["name"] for c in checks if not c["ok"]]
+    errors = []
+    by_name = {c["name"]: c for c in checks}
+    for name in failed:
+        check = by_name[name]
+        errors.append(
+            f"{name}: value={check.get('value')!r}, "
+            f"limit={check.get('limit')!r}")
     return {"status": "passed" if not failed else "failed",
-            "failed": failed, "checks": checks}
+            "failed": failed, "errors": errors, "checks": checks}

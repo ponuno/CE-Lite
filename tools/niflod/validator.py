@@ -36,8 +36,29 @@ class ValidationLimits:
         return dict(self.__dict__)
 
 
+def _check_error(check: dict) -> str:
+    """Human-readable error for a failed hard check."""
+    name = check.get("name", "unknown")
+    value = check.get("value")
+    limit = check.get("limit")
+    message = check.get("message") or ""
+    detail = f"{name}: value={value!r}"
+    if limit is not None:
+        detail += f", limit={limit!r}"
+    if message:
+        detail += f" ({message})"
+    return detail
+
+
+def _failed_errors(failed: list[str], checks: list[dict]) -> list[str]:
+    """Failed checks are errors, never silent warnings."""
+    by_name = {c.get("name"): c for c in checks}
+    return [_check_error(by_name[name]) for name in failed if name in by_name]
+
+
 def nif_health(path: str) -> dict:
-    result = {"path": os.path.abspath(path), "ok": False, "warnings": []}
+    result = {"path": os.path.abspath(path), "ok": False, "warnings": [],
+              "errors": []}
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -84,6 +105,7 @@ def nif_health(path: str) -> dict:
                 + ", ".join(sorted(scene.unsupported_properties)))
     except Exception as exc:  # noqa: BLE001
         result["error"] = str(exc)
+        result["errors"].append(f"NIF import failed: {exc}")
     return result
 
 
@@ -157,9 +179,11 @@ def validate(original: Model, optimized: Model, metrics: dict,
               "source asset must not change")
 
     failed = [c["name"] for c in checks if not c["ok"]]
+    errors = _failed_errors(failed, checks)
     return {
         "status": "passed" if not failed else "failed",
         "failed": failed,
+        "errors": errors,
         "checks": checks,
         "warnings": warnings,
         "limits": limits.to_dict(),
@@ -174,16 +198,20 @@ def validate_exported(exported_path: str, optimized: Model,
     health = nif_health(exported_path)
     checks = []
     if not health.get("ok"):
+        message = health.get("error") or "exported NIF did not parse"
         return {"status": "failed", "failed": ["nif_import"],
+                "errors": [f"nif_import: {message}"],
                 "checks": [{"name": "nif_import", "ok": False,
-                            "message": health.get("error")}],
-                "warnings": []}
+                            "message": message}],
+                "warnings": health.get("warnings", [])}
     try:
         reloaded = import_nif(exported_path, allow_skinned=True)
     except Exception as exc:  # noqa: BLE001
         return {"status": "failed", "failed": ["nif_reimport"],
+                "errors": [f"nif_reimport: {exc}"],
                 "checks": [{"name": "nif_reimport", "ok": False,
-                            "message": str(exc)}], "warnings": []}
+                            "message": str(exc)}],
+                "warnings": health.get("warnings", [])}
     def check(name, ok, value=None, limit=None):
         checks.append({"name": name, "ok": bool(ok), "value": value,
                        "limit": limit})
@@ -232,4 +260,6 @@ def validate_exported(exported_path: str, optimized: Model,
               for a, b in zip(optimized.meshes, reloaded.meshes)), True, True)
     failed = [c["name"] for c in checks if not c["ok"]]
     return {"status": "passed" if not failed else "failed", "failed": failed,
-            "checks": checks, "warnings": [], "health": health}
+            "errors": _failed_errors(failed, checks),
+            "checks": checks, "warnings": health.get("warnings", []),
+            "health": health}

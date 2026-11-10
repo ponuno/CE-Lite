@@ -269,7 +269,8 @@ def run_orchestrator(paths, out_dir: str, profile_name: str = "static_prop",
             if chosen is None:
                 reasons = []
                 for candidate in candidates:
-                    failed = (candidate.get("validation") or {}).get("failed")
+                    validation = candidate.get("validation") or {}
+                    failed = validation.get("errors") or validation.get("failed")
                     if failed:
                         reasons.extend(failed)
                 manual_review.append({
