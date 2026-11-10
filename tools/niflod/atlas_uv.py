@@ -97,12 +97,19 @@ def apply_atlas_uv(model, operation: dict) -> tuple[object, dict]:
         scale = _pair(entry.get("uv_scale", (1.0, 1.0)), "uv_scale")
         offset = _pair(entry.get("uv_offset", (0.0, 0.0)), "uv_offset")
         moved = []
-        for mesh in target.meshes:
-            if mesh.material != material.index:
-                continue
-            if mesh.uvs is None:
-                skipped.append({"mesh": mesh.name, "reason": "no UVs"})
-                continue
+        bound_meshes = [mesh for mesh in target.meshes
+                        if mesh.material == material.index]
+        if not bound_meshes:
+            skipped.append({"material": material.index,
+                            "reason": "material has no meshes"})
+            continue
+        missing_uv = [mesh.name for mesh in bound_meshes
+                      if mesh.uvs is None]
+        if missing_uv:
+            raise AtlasUVError(
+                f"cannot atlas {material.texture!r}: no UVs on "
+                f"{', '.join(missing_uv)}")
+        for mesh in bound_meshes:
             before = mesh.uvs.copy()
             after = before * scale.reshape(1, 2) + offset.reshape(1, 2)
             outside = ((after < -tolerance) | (after > 1.0 + tolerance))
