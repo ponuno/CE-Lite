@@ -1,7 +1,7 @@
 # niflod: план дальнейшего развития (handoff для нового чата)
 
-Дата: 2026-11-11. Текущий запушенный коммит: `1519e6c`
-(`niflod: asset pipeline, LOD policy, textures and viewers`), ветка `main`,
+Дата: 2026-11-11. Текущий запушенный коммит: `9b53867`
+(`niflod: M0 data safety and M1 batch pipeline`), ветка `main`,
 remote `git@github.com:ponuno/CE-Lite.git`.
 
 Основная документация: `tools/niflod/README.md`, `docs/NIFLOD.md`,
@@ -44,8 +44,8 @@ remote `git@github.com:ponuno/CE-Lite.git`.
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     28 OK
-tools/niflod/texture/tests             16 OK
+tools/niflod/tests                     36 OK
+tools/niflod/texture/tests             17 OK
 ```
 
 ## 2. Важное состояние репозитория
@@ -59,9 +59,8 @@ tools/niflod/texture/tests             16 OK
   пересобрать из `variants/fnv/utilitypolewsingle01/stage9.jsonl`.
 - **Никогда не нормализовать переводы строк через
   `open(p,'wb').write(open(p,'rb').read()...)`** — это сначала обнуляет файл.
-  Читать в память, закрывать, потом писать. Лучше добавить `.gitattributes`:
-  `*.py text eol=lf`, `*.json text eol=lf`, `*.md text eol=lf`,
-  `*.nif binary`, `*.dds binary`, `*.png binary`.
+  Читать в память, закрывать, потом писать. `.gitattributes` уже добавлен;
+  для ручных правок использовать `tools/niflod/tools/normalize_eol.py`.
 - NIF reader поддерживает только FNV/FO3 stream (`20.2.0.7`, BSVER 34).
   Oblivion `20.0.0.5` пока не читается.
 
