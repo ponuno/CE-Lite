@@ -42,6 +42,13 @@ There is no root `README.md`. The closest user-facing entry points are
 | `ARCHITECTURE.md` | **Canonical** | Current and target architecture, invariants, subsystem boundaries |
 | `REPOSITORY-MAP.md` | **Canonical** | This file |
 | `BUILD-AND-TEST.md` | **Canonical** | Build, test, emulator, CI and debug-switch commands |
+| `ASSET-PIPELINE.md` | **Canonical** | Deterministic pipeline, AI boundary, status/hash rules |
+| `formats/F3M.md` | **Canonical** | F3M1/F3M2 binary contract |
+| `formats/G5M.md` | **Canonical** | G5M1 game-data contract |
+| `formats/W5M.md` | **Canonical** | W5M1 world-index contract |
+| `formats/T3X.md` | **Canonical** | Runtime texture container usage |
+| `formats/RECIPE.md` | **Canonical** | Unified recipe envelope and statuses |
+| `formats/TEXTURE-RECIPE.md` | **Canonical** | Texture recipe fields and operations |
 | `CONTEXT.md` | Historical (Russian) | Project context, decompilation chain, stage-3 state |
 | `NIFLOD.md` | Historical (Russian) | NIF/texture tool status |
 | `NIFLOD-NEXT.md` | Historical (Russian) | niflod handoff and milestones |

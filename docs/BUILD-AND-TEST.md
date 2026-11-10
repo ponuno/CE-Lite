@@ -55,6 +55,10 @@ Observed in this audit:
 | `py -3.13 -B -m unittest discover -s tools/niflod/texture/tests` | **18 tests, OK** (0.242 s) |
 | `git diff --check` | Run after documentation; see final report |
 
+After Phase 2/3 the suites are 110 asset tests, 90 niflod tests and 19 texture
+tests; the added cases cover validation errors, viewer report wording, the
+shared recipe schema and deterministic re-application.
+
 Notes:
 
 - The repository's plain `python` is 3.12 (devkitPro) and may lack numpy.
@@ -377,10 +381,15 @@ deterministic and must not be bypassed by direct binary edits.
 - Failed validation must list failed checks. "No warnings" is only valid when
   the status is `passed` and there are no non-fatal warnings.
 
-Known current defect to fix in Phase 2: the HTML viewer can render
+Previously known defect (fixed in Phase 2): the HTML viewer could render
 `status: failed` together with the text `No warnings.` when a validation failed
 without populating the warnings list. The validator must surface failed checks
 as errors, or the viewer must label the state accurately.
+
+**Phase 2 status: fixed.** `validator.py` now returns an `errors` list for
+failed checks, `validate_exported` carries errors for import/reimport failures,
+and the model viewer renders an Errors section. A failed report never presents
+"No warnings." as its only diagnostic.
 
 ---
 

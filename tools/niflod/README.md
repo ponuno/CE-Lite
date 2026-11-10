@@ -11,6 +11,10 @@ optimized meshes back into a copy of the original NIF by replacing only the
 collision, animation and LOD links are copied byte-for-byte unless an explicit
 `atlas_uv` or `simplify_collision` recipe operation asks otherwise.
 
+The portable recipe and validation contracts are defined in
+`docs/formats/RECIPE.md` and `docs/formats/TEXTURE-RECIPE.md`; the pipeline
+boundary is in `docs/ASSET-PIPELINE.md`.
+
 ## Requirements
 
 - Python 3.13 with numpy and Pillow. On this machine the repo's default

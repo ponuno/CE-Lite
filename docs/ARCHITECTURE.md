@@ -292,8 +292,8 @@ NIF ──niflod importer──► Model ──optimizer──► Model ──ex
 
 ## 5. Current binary format contracts
 
-All formats are little-endian. Full field-by-field contracts will live in
-`docs/formats/` in Phase 1; this is the audit summary.
+All formats are little-endian. Field-by-field contracts live in
+`docs/formats/`; this is the audit summary.
 
 | Format | Magic | Version | Role | Compatibility |
 |---|---|---|---|---|
@@ -473,5 +473,6 @@ Minimum fields:
 - evidence (tests, measurements, hashes);
 - rollback.
 
-The first records will be created when Phase 1 formalizes the format and
-recipe contracts.
+The first records are created when a contract, format, hardware assumption or
+migration boundary changes. Format and recipe records are in
+`docs/formats/`.
