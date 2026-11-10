@@ -1,7 +1,7 @@
 # niflod: план дальнейшего развития (handoff для нового чата)
 
-Дата: 2026-11-11. Последний функциональный коммит: `89082ab`
-(`niflod: packed collision LOD writing and MOPP bypass`), ветка `main`,
+Дата: 2026-11-11. Последний функциональный коммит: `9197191`
+(`niflod: HLOD foliage billboards and version migration docs`), ветка `main`,
 remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смотрите через
 `git log -1` (после него могут идти только docs-коммиты).
 
@@ -303,8 +303,10 @@ py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
 ```
 
 3. Не трогать `tools/decompcc/cc1_target.json`.
-4. M0/M1 уже сделаны; следующий этап — M2: material batching, atlas, UV
-   rewrite в NIF, проверка draw calls/UV seams.
+4. M0–M3 и M5–M8 закрыты в основном; M4 (skinning) — policy + read-only
+   analysis с защитой от destructive export. Остались только пункты, которым
+   нужны внешние условия: Havok MOPP rebuild, runtime shader для impostor,
+   реальные замеры на 3DS/Azahar и skinning-aware decimation.
 5. После каждого этапа — коммит + push в `origin/main`.
 
 ## 8. Шаблон первого сообщения для нового чата
