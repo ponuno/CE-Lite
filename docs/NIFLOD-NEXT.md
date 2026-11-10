@@ -1,7 +1,7 @@
 # niflod: план дальнейшего развития (handoff для нового чата)
 
-Дата: 2026-11-11. Последний функциональный коммит: `222f0d0`
-(`niflod: texture-tool atlas packing command`), ветка `main`,
+Дата: 2026-11-11. Последний функциональный коммит: `89082ab`
+(`niflod: packed collision LOD writing and MOPP bypass`), ветка `main`,
 remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смотрите через
 `git log -1` (после него могут идти только docs-коммиты).
 
