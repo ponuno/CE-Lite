@@ -1,2 +1,9 @@
 __pycache__/
 *.pyc
+.tmp/
+
+# niflod generated artifacts
+tools/niflod/outputs/*
+!tools/niflod/outputs/README.md
+tools/niflod/variants/*
+!tools/niflod/variants/README.md

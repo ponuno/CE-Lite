@@ -1,0 +1,37 @@
+{
+  "name": "character",
+  "version": 1,
+  "classification": "character",
+  "supported": false,
+  "note": "Skeleton/skinning, bone weights and morph targets are out of scope for v1.",
+  "lod_ratios": [
+    1.0,
+    0.6,
+    0.3
+  ],
+  "candidate_ratios": [],
+  "candidate_weight_scales": [],
+  "max_triangles": 30000,
+  "screen_thresholds_px": [
+    200,
+    100,
+    40
+  ],
+  "texture_scales": [
+    1.0,
+    0.75,
+    0.5,
+    0.25
+  ],
+  "allow_atlas": true,
+  "allow_billboard": false,
+  "alpha_policy": "preserve",
+  "animation": {
+    "required": true,
+    "max_hz": 30
+  },
+  "collision": {
+    "max_triangles": 500,
+    "allow_render_mesh": false
+  }
+}

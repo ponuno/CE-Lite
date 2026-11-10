@@ -1,0 +1,16 @@
+{
+  "name": "normal",
+  "semantic": "normal",
+  "resize_filter": "lanczos",
+  "preserve_alpha": false,
+  "allow_format_change": false,
+  "preferred_format": "auto",
+  "renormalize_mips": true,
+  "mipmaps": {"generate": true, "min_size": 4, "alpha_coverage": false},
+  "validation": {
+    "max_pixel_error": 0.06,
+    "max_normal_error": 0.08,
+    "min_ssim": 0.8,
+    "max_vram_increase": 0
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "name": "foliage",
+  "version": 1,
+  "classification": "foliage",
+  "lod_ratios": [
+    1.0,
+    0.3,
+    0.05
+  ],
+  "silhouette_weight": 6.0,
+  "normal_weight": 1.0,
+  "uv_weight": 8.0,
+  "material_boundary_weight": 100.0,
+  "color_weight": 2.0,
+  "preserve_hard_edges": false,
+  "preserve_uv_seams": true,
+  "preserve_material_boundaries": true,
+  "max_error_ratio": 0.08,
+  "protect_regions": [
+    "outer_silhouette"
+  ],
+  "protect_thin": true,
+  "allow_billboard": true,
+  "candidate_ratios": [
+    0.5,
+    0.35,
+    0.25,
+    0.15
+  ],
+  "candidate_weight_scales": [
+    0.8,
+    1.0,
+    1.5
+  ],
+  "validation": {
+    "max_silhouette_error": 0.05,
+    "max_normal_error": 0.15,
+    "max_uv_error": 0.001,
+    "max_material_changes": 0,
+    "max_bbox_error": 0.01,
+    "max_hole_edges": 0
+  },
+  "max_triangles": 8000,
+  "screen_thresholds_px": [
+    200,
+    100,
+    40
+  ],
+  "texture_scales": [
+    1.0,
+    0.75,
+    0.5,
+    0.25
+  ],
+  "allow_atlas": true,
+  "alpha_policy": "preserve",
+  "animation": {
+    "required": false,
+    "max_hz": 30
+  },
+  "collision": {
+    "max_triangles": 500,
+    "allow_render_mesh": false
+  }
+}

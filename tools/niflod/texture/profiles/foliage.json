@@ -1,0 +1,16 @@
+{
+  "name": "foliage",
+  "semantic": "foliage",
+  "resize_filter": "lanczos",
+  "preserve_alpha": true,
+  "alpha_aware_mips": true,
+  "allow_format_change": false,
+  "preferred_format": "auto",
+  "mipmaps": {"generate": true, "min_size": 4, "alpha_coverage": true},
+  "validation": {
+    "max_pixel_error": 0.05,
+    "max_alpha_error": 0.02,
+    "min_ssim": 0.8,
+    "max_vram_increase": 0
+  }
+}

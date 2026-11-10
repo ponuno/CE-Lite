@@ -1,0 +1,187 @@
+"""Synthetic Gamebryo NIF fixtures (no game files required)."""
+
+from __future__ import annotations
+
+import struct
+
+import numpy as np
+
+from niflod.model import Material, MeshData, Model  # noqa: E402
+
+NIF_VERSION = 0x14020007
+BSVER = 34
+
+
+def _bstring(text: str) -> bytes:
+    data = text.encode("cp1252", "replace")
+    return bytes((len(data),)) + data
+
+
+def _sized(text: str) -> bytes:
+    data = text.encode("cp1252", "replace")
+    return struct.pack("<I", len(data)) + data
+
+
+def _net(name_index: int) -> bytes:
+    return struct.pack("<IIi", name_index, 0, -1)
+
+
+def _av() -> bytes:
+    out = bytearray()
+    out += struct.pack("<I", 0)               # flags
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)  # translation
+    out += struct.pack("<9f", 1, 0, 0, 0, 1, 0, 0, 0, 1)
+    out += struct.pack("<f", 1.0)             # scale
+    out += struct.pack("<I", 0)               # properties
+    out += struct.pack("<i", -1)              # collision
+    return bytes(out)
+
+
+def _av_with_props(props: list[int], collision: int = -1) -> bytes:
+    out = bytearray()
+    out += struct.pack("<I", 0)
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)
+    out += struct.pack("<9f", 1, 0, 0, 0, 1, 0, 0, 0, 1)
+    out += struct.pack("<f", 1.0)
+    out += struct.pack("<I", len(props))
+    for prop in props:
+        out += struct.pack("<i", prop)
+    out += struct.pack("<i", collision)
+    return bytes(out)
+
+
+def make_grid(n: int = 8, size: float = 10.0, colors: bool = True) -> MeshData:
+    xs = np.linspace(0.0, size, n + 1)
+    ys = np.linspace(0.0, size, n + 1)
+    positions = []
+    uvs = []
+    col = []
+    for y in ys:
+        for x in xs:
+            positions.append((x, y, 0.0))
+            uvs.append((x / size, y / size))
+            col.append((0.2 + 0.7 * x / size, 0.3, 0.8 - 0.4 * y / size, 1.0))
+    triangles = []
+    for j in range(n):
+        for i in range(n):
+            a = j * (n + 1) + i
+            b = a + 1
+            c = a + n + 1
+            d = c + 1
+            triangles.append((a, b, d))
+            triangles.append((a, d, c))
+    count = len(positions)
+    mesh = MeshData(
+        name="Grid",
+        positions=np.asarray(positions, dtype=np.float64),
+        triangles=np.asarray(triangles, dtype=np.int32),
+        normals=np.tile((0.0, 0.0, 1.0), (count, 1)),
+        uvs=np.asarray(uvs, dtype=np.float64),
+        colors=np.asarray(col, dtype=np.float64) if colors else None,
+        tangents=np.tile((1.0, 0.0, 0.0), (count, 1)),
+        bitangents=np.tile((0.0, 1.0, 0.0), (count, 1)),
+        data_index=2,
+        data_type="NiTriShapeData",
+        bs_flags=0x1001,
+        uv_sets=1,
+    )
+    return mesh
+
+
+def make_model(mesh: MeshData | None = None, source: str = "grid.nif") -> Model:
+    mesh = mesh or make_grid()
+    material = Material(index=0, key="test", texture=None, color=(0.8, 0.7, 0.6))
+    return Model(source_path=source, source_sha256="0" * 64,
+                 meshes=[mesh], materials=[material])
+
+
+def make_nif(mesh: MeshData | None = None, strips: bool = False,
+             texture: str | None = None,
+             normal_texture: str | None = None) -> bytes:
+    mesh = mesh or make_grid()
+    pos = np.asarray(mesh.positions, dtype="<f4")
+    nrm = np.asarray(mesh.normals, dtype="<f4")
+    tan = np.asarray(mesh.tangents, dtype="<f4")
+    bit = np.asarray(mesh.bitangents, dtype="<f4")
+    uv = np.asarray(mesh.uvs, dtype="<f4")
+    col = (np.asarray(mesh.colors, dtype="<f4") if mesh.colors is not None
+           else None)
+    tris = np.asarray(mesh.triangles, dtype="<u2")
+    n = pos.shape[0]
+    center = pos.mean(axis=0)
+    radius = float(np.max(np.linalg.norm(pos - center, axis=1)))
+
+    data = bytearray()
+    data += struct.pack("<iHBB", 0, n, 0, 0)
+    data += b"\x01" + pos.tobytes()
+    flags = 0x1001 | (0x1000 if tan.size else 0)
+    data += struct.pack("<H", flags)
+    data += b"\x01" + nrm.tobytes()
+    if flags & 0x1000:
+        data += tan.tobytes() + bit.tobytes()
+    data += struct.pack("<4f", float(center[0]), float(center[1]),
+                        float(center[2]), radius)
+    data += b"\x01" if col is not None else b"\x00"
+    if col is not None:
+        data += col.tobytes()
+    data += uv.tobytes()
+    data += struct.pack("<Hi", 0, -1)
+    data += struct.pack("<H", tris.shape[0])
+    data += struct.pack("<I", tris.size) + b"\x01" + tris.reshape(-1).tobytes()
+    data = bytes(data)
+
+    node = _net(0) + _av() + struct.pack("<I", 1) + struct.pack("<i", 1) \
+        + struct.pack("<I", 0)
+    props = 1 if (texture or normal_texture) else 0
+    shape = (_net(1) + _av() + struct.pack("<i", 2)
+             + struct.pack("<i", -1)             # skin
+             + struct.pack("<I", 0)              # materials
+             + struct.pack("<i", -1)             # active material
+             + b"\x00")                          # needs update
+    if props:
+        # Add the property reference in the AV block (after the collision ref).
+        shape = (_net(1) + _av_with_props([3]) + struct.pack("<i", 2)
+                 + struct.pack("<i", -1) + struct.pack("<I", 0)
+                 + struct.pack("<i", -1) + b"\x00")
+    blocks = [node, shape, data]
+    types = ["NiNode", "NiTriShape" if not strips else "NiTriStrips",
+             "NiTriShapeData" if not strips else "NiTriStripsData"]
+    strings = ["Root", "Grid", ""]
+    if props:
+        shader = (_net(2) + struct.pack("<HIII", 0, 0, 0, 0)
+                  + struct.pack("<fI", 1.0, 0)
+                  + struct.pack("<i", 4))
+        names = []
+        if texture:
+            names.append(texture)
+        if normal_texture:
+            names.append(normal_texture)
+        texset = struct.pack("<I", len(names)) + b"".join(
+            _sized(name) for name in names)
+        blocks += [shader, texset]
+        types += ["BSShaderPPLightingProperty", "BSShaderTextureSet"]
+
+    out = bytearray()
+    out += b"Gamebryo File Format, Version 20.2.0.7\n"
+    out += struct.pack("<IBIII", NIF_VERSION, 1, 0, len(blocks), BSVER)
+    out += _bstring("niflod-test") + _bstring("") + _bstring("")
+    out += struct.pack("<H", len(types))
+    for name in types:
+        out += _sized(name)
+    for index in range(len(blocks)):
+        out += struct.pack("<H", index)
+    for block in blocks:
+        out += struct.pack("<I", len(block))
+    out += struct.pack("<II", len(strings), 16)
+    for text in strings:
+        out += _sized(text)
+    out += struct.pack("<I", 0)
+    for block in blocks:
+        out += block
+    return bytes(out)
+
+
+def write_nif(path: str, mesh: MeshData | None = None, **kwargs) -> str:
+    with open(path, "wb") as f:
+        f.write(make_nif(mesh, **kwargs))
+    return path

@@ -179,6 +179,7 @@ class Mesh:
         self.has_vertex_colors = False
         self.texture: str | None = None
         self.normal_texture: str | None = None
+        self.texture_slots: list[str] = []
         self.material_alpha = 1.0
         self.material_color = (1.0, 1.0, 1.0)
         self.material_emissive = (0.0, 0.0, 0.0)
@@ -201,6 +202,7 @@ class Scene:
         self.meshes: list[Mesh] = []
         self.textures: list[str] = []
         self.normal_textures: list[str] = []
+        self.shader_textures: list[str] = []
         self.unsupported_properties: dict[str, int] = {}
 
 
@@ -509,6 +511,45 @@ class NifFile:
             name = r.sized_string()
             return (name or None), None, True
         return None, None, False
+
+    def _shader_slots(self, block: Block) -> list[str]:
+        """Return every texture path in a shader property's texture set."""
+        r = block.reader(self.data)
+        if block.type == "BSShaderPPLightingProperty":
+            self._net(r)
+            r.u16(); r.u32(); r.u32(); r.u32(); r.f32()
+            r.u32()                      # clamp mode
+            tex_set = r.i32()
+            if 0 <= tex_set < len(self.blocks) and \
+                    self.blocks[tex_set].type == "BSShaderTextureSet":
+                tr = self.blocks[tex_set].reader(self.data)
+                count = tr.u32()
+                return [t for t in (tr.sized_string() for _ in range(count)) if t]
+            return []
+        if block.type == "BSShaderNoLightingProperty":
+            self._net(r)
+            r.u16(); r.u32(); r.u32(); r.u32(); r.f32()
+            r.u32()
+            name = r.sized_string()
+            return [name] if name else []
+        if block.type == "BSShaderTextureSet":
+            count = r.u32()
+            return [t for t in (r.sized_string() for _ in range(count)) if t]
+        return []
+
+    def _texture_slots_for_shape(self, props) -> list[str]:
+        slots: list[str] = []
+        for prop in props:
+            if not (0 <= prop < len(self.blocks)):
+                continue
+            block = self.blocks[prop]
+            if block.type in ("BSShaderPPLightingProperty",
+                              "BSShaderNoLightingProperty",
+                              "BSShaderTextureSet"):
+                for path in self._shader_slots(block):
+                    if path not in slots:
+                        slots.append(path)
+        return slots
 
     def _textures_for_shape(self, props):
         """Return (diffuse, normal) texture paths for a geometry node."""
@@ -908,6 +949,7 @@ class NifFile:
                 mesh.transform = mat_mul(parent, local)
                 mesh.texture, mesh.normal_texture = \
                     self._textures_for_shape(props)
+                mesh.texture_slots = self._texture_slots_for_shape(props)
                 (mesh.material_alpha, mesh.material_color,
                  mesh.material_emissive, mesh.alpha_blend,
                  mesh.alpha_test, mesh.alpha_threshold, mesh.alpha_func,
@@ -938,6 +980,9 @@ class NifFile:
                 if (mesh.normal_texture
                         and mesh.normal_texture not in scene.normal_textures):
                     scene.normal_textures.append(mesh.normal_texture)
+                for path in mesh.texture_slots:
+                    if path not in scene.shader_textures:
+                        scene.shader_textures.append(path)
                 return
 
             # Unknown node type: do not guess its children.

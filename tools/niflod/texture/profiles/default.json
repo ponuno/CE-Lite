@@ -1,0 +1,15 @@
+{
+  "name": "default",
+  "semantic": "diffuse",
+  "resize_filter": "lanczos",
+  "preserve_alpha": true,
+  "allow_format_change": false,
+  "preferred_format": "auto",
+  "mipmaps": {"generate": true, "min_size": 4, "alpha_coverage": true},
+  "validation": {
+    "max_pixel_error": 0.04,
+    "max_alpha_error": 0.01,
+    "min_ssim": 0.85,
+    "max_vram_increase": 0
+  }
+}

@@ -1,0 +1,86 @@
+"""Collision analysis and collision-LOD recommendations.
+
+Render geometry must not be reused as collision. This module reads bhk shapes,
+profiles their cost and recommends box/capsule/convex/hull/simplified-mesh
+targets. Writing those shapes back into a NIF is intentionally separate.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+_ASSETS = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "assets")
+if _ASSETS not in sys.path:
+    sys.path.insert(0, _ASSETS)
+
+import nif as nif_mod  # noqa: E402
+
+
+def analyze_collision(nif_path: str) -> dict:
+    nif = nif_mod.NifFile.from_path(nif_path)
+    shapes = nif.collision_shapes()
+    out = []
+    total_vertices = 0
+    total_triangles = 0
+    for i, shape in enumerate(shapes):
+        vertices = len(shape.vertices)
+        triangles = len(shape.indices) // 3
+        total_vertices += vertices
+        total_triangles += triangles
+        out.append({
+            "index": i,
+            "type": shape.type,
+            "vertices": vertices,
+            "triangles": triangles,
+            "dims": list(shape.dims),
+            "transform": shape.transform,
+        })
+    return {
+        "path": os.path.abspath(nif_path),
+        "shape_count": len(shapes),
+        "types": sorted({shape.type for shape in shapes}),
+        "vertices": total_vertices,
+        "triangles": total_triangles,
+        "shapes": out,
+    }
+
+
+def suggest_collision(analysis: dict, profile: dict | None = None) -> dict:
+    profile = profile or {}
+    max_triangles = int(profile.get("max_collision_triangles") or 500)
+    recommendations = []
+    if analysis["shape_count"] == 0:
+        recommendations.append("no collision shapes; keep as-is or add authored "
+                               "collision separately")
+    elif analysis["triangles"] > max_triangles:
+        recommendations.append(
+            f"collision has {analysis['triangles']} triangles; build a "
+            f"simplified convex/box collision LOD")
+    elif analysis["vertices"] > 128 and "mesh" in analysis["types"]:
+        recommendations.append("mesh collision is fine for the near LOD; "
+                               "use box/convex for distant LODs")
+    if any(shape["type"] == "mesh" for shape in analysis["shapes"]):
+        recommendations.append("keep render mesh and collision mesh separate")
+    return {
+        "path": analysis["path"],
+        "max_collision_triangles": max_triangles,
+        "recommendations": recommendations,
+        "suggested_modes": (["box", "simplified_mesh"] if analysis["triangles"]
+                            else []),
+        "status": "analysis_only",
+        "note": "collision NIF patching is not enabled; this is a policy report",
+    }
+
+
+def write_collision_report(nif_path: str, out_path: str,
+                           profile: dict | None = None) -> dict:
+    analysis = analyze_collision(nif_path)
+    suggestion = suggest_collision(analysis, profile)
+    report = {"analysis": analysis, "suggestion": suggestion}
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    return report
