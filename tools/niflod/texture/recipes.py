@@ -6,17 +6,21 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 
 import numpy as np
 
+from .. import RECIPE_VERSION, TOOL_VERSION
+from ..recipe_schema import (RecipeSchemaError, normalize_review,
+                             validate_recipe)
 from . import metrics as tex_metrics
 from . import resize as tex_resize
 from . import text as tex_text
 from .image import (TextureImage, choose_format, load_texture,
                     load_texture_from_game, save_texture)
 
-TEXTURE_RECIPE_VERSION = 1
-TEXTURE_TOOL_VERSION = "0.1.0"
+TEXTURE_RECIPE_VERSION = RECIPE_VERSION
+TEXTURE_TOOL_VERSION = TOOL_VERSION
 
 
 class TextureRecipeError(Exception):
@@ -50,17 +54,32 @@ def _normalized_operations(operations: list[dict]) -> list[dict]:
     return out
 
 
+def normalized_texture_hash(rgba) -> str:
+    """Stable hash of the decoded RGBA image, independent of file format."""
+    data = np.ascontiguousarray(rgba, dtype=np.uint8)
+    h = hashlib.sha256()
+    h.update(b"RGBA8")
+    h.update(struct.pack("<II", int(data.shape[1]), int(data.shape[0])))
+    h.update(data.tobytes())
+    return h.hexdigest()
+
+
 def make_texture_recipe(image: TextureImage, semantic: str,
                         operations: list[dict], metrics: dict,
                         text_regions: list[dict] | None = None,
                         review: dict | None = None,
                         limits: dict | None = None,
                         output_sha256: str = "") -> dict:
+    normalized = normalized_texture_hash(image.rgba)
     return {
+        "kind": "texture",
         "recipe_version": TEXTURE_RECIPE_VERSION,
         "asset_id": _asset_id(image.path, image.source_sha256),
         "source": os.path.basename(image.path),
         "source_sha256": image.source_sha256,
+        "normalized_asset_hash": normalized,
+        "normalized_texture_hash": normalized,
+        "tool_version": TEXTURE_TOOL_VERSION,
         "semantic": semantic,
         "source_resolution": [image.width, image.height],
         "source_format": image.source_format,
@@ -83,7 +102,7 @@ def make_texture_recipe(image: TextureImage, semantic: str,
                 "pixel_error", "ssim", "psnr", "alpha_error",
                 "normal_angular_error", "estimated_vram_saving")},
         },
-        "review": review or {"status": "pending", "author": "", "notes": ""},
+        "review": normalize_review(review),
     }
 
 
@@ -146,6 +165,10 @@ def apply_texture_recipe(source_path: str, recipe_path: str, out_dir: str,
                          write_copy: bool = True) -> dict:
     with open(recipe_path, "r", encoding="utf-8") as f:
         recipe = json.load(f)
+    schema = validate_recipe(recipe, kind="texture")
+    if schema["errors"]:
+        raise RecipeSchemaError(
+            "invalid texture recipe: " + "; ".join(schema["errors"]))
     if recipe.get("source_sha256"):
         actual = _sha256_file(source_path) if os.path.isfile(source_path) \
             else load_texture_from_game(source_path, game).source_sha256
@@ -159,6 +182,7 @@ def apply_texture_recipe(source_path: str, recipe_path: str, out_dir: str,
     text_regions = recipe.get("text_regions") or []
     current, levels, recipe_format, warnings = _apply_operations(
         image, recipe.get("operations", []), semantic, text_regions)
+    warnings = list(schema["warnings"]) + warnings
     optimize_format = output_format or recipe_format or "auto"
     ext = _output_extension(image, recipe, recipe.get("output_extension"))
     stem = os.path.splitext(os.path.basename(source_path))[0]
@@ -198,6 +222,8 @@ def apply_texture_recipe(source_path: str, recipe_path: str, out_dir: str,
         "output": written,
         "output_sha256": _sha256_file(out_path),
         "metrics": metrics,
+        "errors": acceptance.get("errors", []),
+        "criteria": acceptance,
         "warnings": warnings + ([text_report.get("status")]
                                 if text_report else []),
         "semantic": semantic,
@@ -221,8 +247,14 @@ def verify_texture_recipe(source_path: str, recipe_path: str,
     with open(recipe_path, "r", encoding="utf-8") as f:
         recipe = json.load(f)
     result = {"status": "failed", "recipe_id": recipe.get("asset_id"),
-              "source_match": False, "output_match": None, "warnings": []}
+              "source_match": False, "output_match": None,
+              "errors": [], "warnings": []}
     try:
+        schema = validate_recipe(recipe, kind="texture")
+        if schema["errors"]:
+            raise RecipeSchemaError(
+                "invalid texture recipe: " + "; ".join(schema["errors"]))
+        result["warnings"].extend(schema["warnings"])
         actual = _sha256_file(source_path) if os.path.isfile(source_path) \
             else load_texture_from_game(source_path, game).source_sha256
         result["source_match"] = actual == recipe.get("source_sha256")
@@ -240,11 +272,14 @@ def verify_texture_recipe(source_path: str, recipe_path: str,
                             if report["metrics"]["status"] == "passed"
                             and result["output_match"] is not False
                             else "failed")
+        result["errors"] = report.get("errors", [])
         result["warnings"] = report["warnings"]
     except TextureRecipeMismatch as exc:
         result["error"] = str(exc)
+        result["errors"].append(str(exc))
     except Exception as exc:  # noqa: BLE001
         result["error"] = str(exc)
+        result["errors"].append(str(exc))
     return result
 
 
@@ -383,7 +418,12 @@ def apply_folder(input_dir: str, recipes_dir: str, out_dir: str,
                 items.append({"path": path, "status": "hash_mismatch"})
             except Exception as exc:  # noqa: BLE001
                 errors.append({"path": path, "error": str(exc)})
+    failed = len([item for item in items
+                  if item.get("status") == "failed"])
     report = {
+        "status": ("dry_run" if dry_run else
+                   "passed" if not errors and not mismatches and not failed
+                   else "needs_review"),
         "processed": processed,
         "planned": planned,
         "applied": applied,
@@ -391,6 +431,7 @@ def apply_folder(input_dir: str, recipes_dir: str, out_dir: str,
         "backup": backup_path,
         "no_recipe": no_recipe,
         "hash_mismatches": mismatches,
+        "validation_failed": failed,
         "errors": errors,
         "source_bytes": source_bytes,
         "output_bytes": output_bytes,

@@ -25,6 +25,7 @@ from niflod.optimizer import (SimplifySettings, optimize_vertex_cache,  # noqa: 
                               simplify_model)
 from niflod.recipes import (RecipeMismatch, apply_recipe, load_profile,  # noqa: E402
                             make_recipe)
+from niflod.recipe_schema import validate_recipe  # noqa: E402
 from niflod.renderer import difference, render  # noqa: E402
 from niflod.validator import ValidationLimits, validate, validate_exported  # noqa: E402
 from niflod.viewer import build_viewer  # noqa: E402
@@ -255,6 +256,10 @@ class AgentApiTests(unittest.TestCase):
         recipe = self.session.dispatch({"operation": "save_recipe"})
         self.assertTrue(recipe["ok"], recipe)
         self.assertTrue(os.path.isfile(recipe["recipe"]))
+        with open(recipe["recipe"], "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        schema = validate_recipe(saved, strict=True)
+        self.assertEqual(schema["status"], "passed", schema)
         rollback = self.session.dispatch({"operation": "rollback"})
         self.assertTrue(rollback["ok"], rollback)
         self.assertEqual(rollback["state"]["triangles"], 128)

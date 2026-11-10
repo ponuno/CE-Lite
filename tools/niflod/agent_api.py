@@ -302,6 +302,7 @@ class AgentSession:
         self._save_current()
         self.candidates[cid] = {
             "candidate": cid,
+            "status": "candidate",
             "settings": self.last_settings,
             "from_source": from_source,
             "stats": stats,
@@ -314,6 +315,7 @@ class AgentSession:
             "ok": True,
             "operation": "simplify",
             "candidate": cid,
+            "status": "candidate",
             "from_source": from_source,
             "settings": self.last_settings,
             "stats": stats,
@@ -426,7 +428,7 @@ class AgentSession:
         classification = payload.get("classification") or \
             self.classify()["suggested"]
         validation = payload.get("validation") or {
-            "status": "pending", "checks": [], "warnings": []}
+            "status": "pending", "checks": [], "errors": [], "warnings": []}
         recipe = make_recipe(
             self.original, classification, self.profile, operations, metrics,
             validation, review=payload.get("review"),
@@ -503,6 +505,7 @@ class AgentSession:
                 model.save_npz(os.path.join(cdir, "model.npz"))
                 entry = {
                     "candidate": cid,
+                    "status": "candidate",
                     "ratio": float(ratio),
                     "weight_scale": float(scale),
                     "settings": settings.to_dict(),

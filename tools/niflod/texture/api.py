@@ -251,6 +251,7 @@ class TextureSession:
             metrics["acceptance"] = acceptance
             variants.append({"ratio": ratio, "resolution": [width, height],
                              "metrics": metrics, "mipmaps": mip_stats,
+                             "errors": acceptance.get("errors", []),
                              "warnings": warnings})
         return {"ok": True, "operation": "variants", "variants": variants,
                 "note": "no winner selected; agent decides"}

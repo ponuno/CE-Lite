@@ -18,6 +18,7 @@ from .agent_api import AgentSession
 from .asset_graph import (load_graph, save_graph, scan_assets,
                           summary as graph_summary)
 from .profiling import profile_graph, save_profile
+from .recipe_schema import recipe_kind, validate_recipe
 from .recipes import apply_recipe_file, load_profile, verify_recipe
 from .texture.recipes import apply_texture_recipe, verify_texture_recipe
 from .validator import nif_health
@@ -43,11 +44,12 @@ def _dump(obj, path):
 
 
 def _recipe_index(recipes_dir: str):
-    """Return (model_recipes, texture_recipes, loaded, by_name) indexes."""
+    """Return (model_recipes, texture_recipes, loaded, by_name, invalid)."""
     models = {}
     textures = {}
     loaded = {}
     by_name = {}
+    invalid = []
     for root, _dirs, files in os.walk(recipes_dir):
         for name in files:
             if not name.lower().endswith(".json"):
@@ -59,19 +61,28 @@ def _recipe_index(recipes_dir: str):
                 sha = recipe.get("source_sha256")
                 if not sha:
                     continue
+                schema = validate_recipe(recipe)
+                if schema["errors"]:
+                    # Keep it visible to the stale-recipe report, but never
+                    # apply a recipe that violates the portable contract.
+                    loaded[sha] = recipe
+                    invalid.append({"path": path,
+                                    "source_sha256": sha,
+                                    "errors": schema["errors"]})
+                    continue
+                kind = recipe_kind(recipe)
                 source_name = os.path.basename(
                     str(recipe.get("source") or "")).lower()
                 if source_name:
                     by_name[source_name] = path
-                if "operations" in recipe and "lods" in recipe:
+                if kind == "model":
                     models[sha] = path
                     loaded[sha] = recipe
-                elif "semantic" in recipe and "operations" in recipe:
+                else:
                     textures[sha] = path
-                    loaded[sha] = recipe
             except Exception:  # noqa: BLE001
                 continue
-    return models, textures, loaded, by_name
+    return models, textures, loaded, by_name, invalid
 
 
 def _output_hash_index(recipes_dir: str) -> dict[str, str]:
@@ -190,9 +201,10 @@ def optimize_inputs(inputs, recipes_dir: str, out_dir: str, game: str = "",
                     dry_run: bool = False, backup: bool = False,
                     jobs: int = 1) -> dict:
     """Apply recipes by source hash. No recipe, no change."""
-    model_recipes, texture_recipes, loaded, by_name = _recipe_index(
+    model_recipes, texture_recipes, loaded, by_name, invalid = _recipe_index(
         recipes_dir)
     recipe_map = {**model_recipes, **texture_recipes}
+    invalid_by_sha = {item["source_sha256"]: item for item in invalid}
     files = _files(inputs, (".nif", ".dds", ".png", ".tga"))
     root = inputs[0] if inputs else ""
     from .model import sha256_file
@@ -202,6 +214,14 @@ def optimize_inputs(inputs, recipes_dir: str, out_dir: str, game: str = "",
     for path in files:
         sha = sha256_file(path)
         input_shas.add(sha)
+        if sha in invalid_by_sha:
+            manual_review.append({
+                "path": path,
+                "reason": ("invalid recipe contract: "
+                           + "; ".join(invalid_by_sha[sha]["errors"])),
+                "recipe": invalid_by_sha[sha]["path"],
+            })
+            continue
         if sha not in recipe_map:
             if os.path.basename(path).lower() in by_name:
                 manual_review.append({
@@ -281,6 +301,9 @@ def optimize_inputs(inputs, recipes_dir: str, out_dir: str, game: str = "",
         accounting["triangles_before"] += result["triangles_before"]
         accounting["triangles_after"] += result["triangles_after"]
     report = {
+        "status": ("dry_run" if dry_run else
+                   "passed" if not errors and not failed and not mismatch_count
+                   else "needs_review"),
         "input": os.path.abspath(root) if root else "",
         "recipes": os.path.abspath(recipes_dir),
         "dry_run": dry_run,
@@ -352,10 +375,12 @@ def validate_inputs(inputs, recipes_dir: str | None, out_dir: str) -> dict:
             manual.append({"path": path,
                            "reason": "texture hash has no matching recipe"})
         results.append(item)
-    report = {"processed": len(results), "validated": len(results),
+    report = {"status": "passed" if not manual else "needs_review",
+              "processed": len(results), "validated": len(results),
               "recipe_matches": recipe_matches,
               "failed": len([m for m in manual if "import failed" in
                              m["reason"]]),
+              "errors": [m["reason"] for m in manual],
               "manual_review": manual, "assets": results}
     _dump(report, os.path.join(out_dir, "validation_report.json"))
     return report

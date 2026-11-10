@@ -18,6 +18,8 @@ from .exporter import export_model
 from .model import Model, sha256_file
 from .optimizer import (SimplifySettings, optimize_vertex_cache,
                         simplify_model)
+from .recipe_schema import (RecipeSchemaError, normalize_review,
+                            validate_recipe)
 from .validator import ValidationLimits, validate, validate_exported
 
 PROFILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -159,10 +161,12 @@ def make_recipe(model: Model, classification: str, profile: dict,
             "screen_error_limit": [0.0, 0.01, 0.03, 0.07][min(i, 3)],
         })
     recipe = {
+        "kind": "model",
         "recipe_version": RECIPE_VERSION,
         "asset_id": asset_id(model.source_path, model.source_sha256),
         "source": os.path.basename(model.source_path),
         "source_sha256": model.source_sha256,
+        "normalized_asset_hash": model.hash_normalized(),
         "normalized_mesh_hash": model.hash_normalized(),
         "game": game or model.game,
         "platform": platform,
@@ -190,11 +194,11 @@ def make_recipe(model: Model, classification: str, profile: dict,
             "output_sha256": metrics.get("output_sha256", ""),
         },
         "validation_result": validation,
-        "review": review or {
+        "review": normalize_review(review or {
             "status": "pending",
             "author": "",
             "notes": notes,
-        },
+        }),
         "created": _now(),
     }
     if lod_policy:
@@ -245,7 +249,11 @@ def version_warnings(recipe: dict) -> list[str]:
 
 def apply_recipe(model: Model, recipe: dict, source_path: str | None = None,
                  check_hash: bool = True) -> tuple[Model, dict]:
-    warnings = version_warnings(recipe)
+    schema = validate_recipe(recipe, kind="model")
+    if schema["errors"]:
+        raise RecipeSchemaError(
+            "invalid model recipe: " + "; ".join(schema["errors"]))
+    warnings = version_warnings(recipe) + schema["warnings"]
     if source_path and check_hash:
         _check_source(recipe, source_path)
     if check_hash and recipe.get("source_sha256"):
@@ -260,8 +268,14 @@ def apply_recipe(model: Model, recipe: dict, source_path: str | None = None,
             raise RecipeMismatch(
                 "Normalized mesh does not match recipe.\n"
                 "AI re-analysis or manual review is required.")
+    elif recipe.get("normalized_asset_hash") and check_hash:
+        if model.hash_normalized() != recipe["normalized_asset_hash"]:
+            raise RecipeMismatch(
+                "Normalized mesh does not match recipe.\n"
+                "AI re-analysis or manual review is required.")
     return optimized, {"operations": log, "warnings": warnings,
-                       "recipe_hash": recipe_hash(recipe)}
+                       "recipe_hash": recipe_hash(recipe),
+                       "schema": schema}
 
 
 def apply_recipe_file(source_path: str, recipe_path: str, out_dir: str,
@@ -295,6 +309,7 @@ def apply_recipe_file(source_path: str, recipe_path: str, out_dir: str,
         "output_sha256": output_sha,
         "export_validation": export_info,
         "recipe": info,
+        "errors": list(export_info.get("errors") or []),
         "warnings": info.get("warnings", []),
     }
     with open(os.path.join(out_dir, "optimization_report.json"), "w",
@@ -315,6 +330,7 @@ def verify_recipe(source_path: str, recipe_path: str, out_dir: str | None = None
         "recipe_id": recipe.get("asset_id"),
         "source_match": False,
         "output_match": None,
+        "errors": [],
         "warnings": version_warnings(recipe),
     }
     try:
@@ -335,6 +351,8 @@ def verify_recipe(source_path: str, recipe_path: str, out_dir: str | None = None
                 result["warnings"].append(
                     "Output hash differs from the recipe; revalidation recommended.")
         result["export_validation"] = validate_exported(out_nif, optimized)
+        result["errors"] = list(
+            result["export_validation"].get("errors") or [])
         result["status"] = ("passed"
                             if result["export_validation"]["status"] == "passed"
                             and result["output_match"] is not False
@@ -343,8 +361,10 @@ def verify_recipe(source_path: str, recipe_path: str, out_dir: str | None = None
         result["recipe"] = info
     except RecipeMismatch as exc:
         result["error"] = str(exc)
+        result["errors"].append(str(exc))
     except Exception as exc:  # noqa: BLE001
         result["error"] = str(exc)
+        result["errors"].append(str(exc))
     return result
 
 
@@ -355,6 +375,10 @@ def export_lods(source_path: str, recipe_path: str, out_dir: str,
 
     with open(recipe_path, "r", encoding="utf-8") as f:
         recipe = json.load(f)
+    schema = validate_recipe(recipe, kind="model")
+    if schema["errors"]:
+        raise RecipeSchemaError(
+            "invalid model recipe: " + "; ".join(schema["errors"]))
     _check_source(recipe, source_path)
     model = import_nif(source_path, game=game)
     profile = load_profile(recipe.get("profile", "default"))
@@ -399,7 +423,7 @@ def export_lods(source_path: str, recipe_path: str, out_dir: str,
         "asset_id": recipe.get("asset_id"),
         "source": os.path.abspath(source_path),
         "outputs": outputs,
-        "warnings": version_warnings(recipe),
+        "warnings": version_warnings(recipe) + schema["warnings"],
     }
     with open(os.path.join(out_dir, "lod_report.json"), "w",
               encoding="utf-8") as f:

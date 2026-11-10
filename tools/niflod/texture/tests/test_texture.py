@@ -178,6 +178,24 @@ class TextureRecipeTests(unittest.TestCase):
         self.assertIn("Source texture does not match recipe.",
                       str(ctx.exception))
 
+    def test_recipe_has_shared_contract(self):
+        from niflod.recipe_schema import validate_recipe
+        metrics = tex_metrics.compare(self.image.rgba, self.image.rgba,
+                                      "diffuse", source_bytes=100,
+                                      output_bytes=100)
+        recipe = tex_recipes.make_texture_recipe(
+            self.image, "diffuse",
+            [{"type": "resize", "width": 32, "height": 32}], metrics,
+            review={"status": "needs_review"})
+        report = validate_recipe(recipe, kind="texture", strict=True)
+        self.assertEqual(report["status"], "passed", report)
+        self.assertEqual(recipe["kind"], "texture")
+        self.assertTrue(recipe["tool_version"])
+        self.assertEqual(recipe["normalized_asset_hash"],
+                         recipe["normalized_texture_hash"])
+        self.assertEqual(recipe["review"]["status"], "needs_review")
+        self.assertEqual(recipe["source"], "Tires01.dds")
+
 
 from niflod.texture.deps import scan_nif  # noqa: E402
 
@@ -337,6 +355,11 @@ class TextureApiTests(unittest.TestCase):
         recipe = self.session.dispatch({"operation": "save_recipe"})
         self.assertTrue(recipe["ok"], recipe)
         self.assertTrue(os.path.isfile(recipe["recipe"]))
+        from niflod.recipe_schema import validate_recipe
+        with open(recipe["recipe"], "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        schema = validate_recipe(saved, strict=True)
+        self.assertEqual(schema["status"], "passed", schema)
         rollback = self.session.dispatch({"operation": "rollback"})
         self.assertTrue(rollback["ok"], rollback)
         self.assertEqual(rollback["state"]["resolution"], [64, 64])
