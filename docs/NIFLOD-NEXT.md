@@ -42,8 +42,8 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
   oscillations) и A/B verdict. Осталось: реальные замеры на 3DS/Azahar.
 - **M6 — в основном сделано**: multi-view impostor atlas + UV mapping +
   silhouette/alpha coverage, alpha-aware particle atlas, overdraw estimate,
-  spawn-rate policy и foliage LOD policy. Runtime shader и автоматическая
-  вставка billboard в HLOD — следующие шаги.
+  spawn-rate policy, foliage LOD policy и `hlod --billboard-foliage` для
+  alpha-листвы. Runtime shader — следующий шаг.
 - **M7 — сделано**: детерминированный orchestrator (classifier → planner →
   candidates → metrics/validator critics), лимиты времени/кандидатов,
   decision history, manual review и повторный запуск без кандидатов при
@@ -77,7 +77,7 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     70 OK
+tools/niflod/tests                     71 OK
 tools/niflod/texture/tests             18 OK
 ```
 

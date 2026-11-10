@@ -25,6 +25,7 @@ from niflod.collision import (analyze_collision, suggest_collision,  # noqa: E40
                               write_collision_report)
 from niflod.collision_write import patch_collision  # noqa: E402
 from niflod.exporter import export_model  # noqa: E402
+from niflod.hlod import merge_models  # noqa: E402
 from niflod.importer import import_nif  # noqa: E402
 from niflod.material_analysis import analyze_materials  # noqa: E402
 from niflod.metrics import mesh_metrics  # noqa: E402
@@ -78,6 +79,18 @@ class AssetGraphTests(unittest.TestCase):
         self.assertGreater(profile["totals"]["triangles"], 0)
         self.assertGreaterEqual(profile["totals"]["texture_vram"], 0)
         self.assertIn("hotspots", profile)
+
+    def test_hlod_billboard_foliage(self):
+        model = helpers.make_model()
+        model.materials[0].texture = "textures/trees/tree_leaf.dds"
+        model.materials[0].alpha_test = True
+        model.materials[0].two_sided = True
+        merged = merge_models([model], billboard_foliage=True)
+        self.assertEqual(len(merged.meshes), 2)
+        self.assertEqual(merged.triangle_count, 4)
+        self.assertEqual(len(merged.metadata["billboard_groups"]), 1)
+        normal = merge_models([model], billboard_foliage=False)
+        self.assertEqual(normal.triangle_count, model.triangle_count)
 
     def test_planner_operations(self):
         model = Model("m.nif", meshes=helpers.make_model().meshes,

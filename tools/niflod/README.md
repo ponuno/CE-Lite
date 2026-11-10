@@ -110,6 +110,10 @@ py -3.13 tools/niflod/converter.py simplify model.nif `
 py -3.13 tools/niflod/converter.py hlod house_a.nif house_b.nif crate.nif `
     --out out/hlod --ratio 0.25
 
+# alpha foliage batches become crossed billboards in the same HLOD merge
+py -3.13 tools/niflod/converter.py hlod tree_a.nif tree_b.nif `
+    --out out/hlod --billboard-foliage
+
 # crossed billboard impostor for a distant tree/prop
 py -3.13 tools/niflod/converter.py impostor tree.nif --out out/impostor
 ```
@@ -123,6 +127,8 @@ py -3.13 tools/niflod/converter.py impostor tree.nif --out out/impostor
   preservation is optional.
 - **HLOD** (`hlod.py`) groups meshes by material, simplifies the merged batch,
   and writes a standalone static NIF via `nifwriter.py` plus OBJ/npz/report.
+  With `--billboard-foliage`, alpha tree/leaf/plant batches are replaced by
+  crossed billboards at their merged bounds.
 - **Impostors** (`impostor.py`) generate crossed or single quads with the
   source material and full UV range.
 - **Character LOD** (`converter.py character-lod --nif model.nif`) writes bone/
@@ -437,7 +443,7 @@ hashes and validation result for one asset.
 - `export-lods` writes LOD0 as a byte copy of the source and generates the rest
   from the recipe's simplify operation at each ratio.
 - Tool/recipe version mismatches produce a revalidation warning, not silent
-  acceptance.
+  acceptance. See `docs/NIFLOD-VERSIONS.md` for fields and migration.
 
 ### Atlas UV operation
 

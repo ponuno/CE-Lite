@@ -389,7 +389,8 @@ def cmd_hlod(args):
     profile = load_profile(args.profile)
     report = build_hlod(args.nifs, args.out, ratio=args.ratio,
                         profile=profile, game=args.game or "",
-                        group_by_material=not args.merge_all)
+                        group_by_material=not args.merge_all,
+                        billboard_foliage=args.billboard_foliage)
     print(json.dumps({k: report[k] for k in
                       ("draw_calls_before", "draw_calls_after",
                        "triangles_before", "triangles_merged",
@@ -747,6 +748,8 @@ def build_parser():
     p.add_argument("--game", default="")
     p.add_argument("--merge-all", action="store_true",
                    help="merge all materials into one batch (may lose textures)")
+    p.add_argument("--billboard-foliage", action="store_true",
+                   help="replace alpha foliage batches with crossed billboards")
     p.set_defaults(func=cmd_hlod)
 
     p = sub.add_parser("impostor",

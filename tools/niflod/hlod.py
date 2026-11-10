@@ -32,7 +32,36 @@ def _transform_vectors(mesh: MeshData, values: np.ndarray) -> np.ndarray:
     return out / np.maximum(n, 1e-9)
 
 
-def merge_models(models: list[Model], group_by_material: bool = True) -> Model:
+def _is_foliage(material: Material) -> bool:
+    name = (material.texture or "").lower()
+    return (material.alpha_test or material.alpha_blend) and any(
+        word in name for word in ("tree", "leaf", "leaves", "bush", "plant",
+                                  "grass", "shrub", "fern", "vine"))
+
+
+def _cross_quads(lo, hi, material_index: int, name: str) -> list[MeshData]:
+    center = (np.asarray(lo) + np.asarray(hi)) * 0.5
+    size = max(float(np.max(np.asarray(hi) - np.asarray(lo))), 1e-6)
+    u = np.array((size * 0.5, 0.0, 0.0))
+    v = np.array((0.0, 0.0, size * 0.5))
+    w = np.array((0.0, size * 0.5, 0.0))
+    uvs = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
+    tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+    out = []
+    for label, axis, normal in (("X", u, (0.0, -1.0, 0.0)),
+                                ("Y", w, (0.0, 0.0, -1.0))):
+        corners = np.array([center - axis - v, center + axis - v,
+                            center + axis + v, center - axis + v])
+        out.append(MeshData(
+            name=f"{name}_{label}", positions=corners, triangles=tris,
+            material=material_index, uvs=uvs.copy(),
+            normals=np.tile(np.asarray(normal, dtype=np.float64), (4, 1)),
+            data_type="NiTriShapeData"))
+    return out
+
+
+def merge_models(models: list[Model], group_by_material: bool = True,
+                 billboard_foliage: bool = False) -> Model:
     """Merge meshes from several models into one world-space Model."""
     groups: dict[str, list[tuple[Model, MeshData]]] = {}
     materials: dict[str, Material] = {}
@@ -45,6 +74,7 @@ def merge_models(models: list[Model], group_by_material: bool = True) -> Model:
             materials.setdefault(key, material)
     out = Model(source_path=models[0].source_path if models else "hlod.nif",
                 source_sha256="", game=models[0].game if models else "")
+    billboard_groups = []
     for key, items in groups.items():
         positions = []
         normals = []
@@ -91,6 +121,21 @@ def merge_models(models: list[Model], group_by_material: bool = True) -> Model:
                             blend_dst=material.blend_dst,
                             two_sided=material.two_sided, unlit=material.unlit)
         out.materials.append(material)
+        if billboard_foliage and _is_foliage(material):
+            all_positions = np.vstack(positions) if positions else np.zeros((0, 3))
+            if all_positions.size:
+                lo = all_positions.min(axis=0)
+                hi = all_positions.max(axis=0)
+                name = "HLOD_" + (key.split("|", 1)[0].split("/")[-1]
+                                  or "billboard")
+                out.meshes.extend(_cross_quads(lo, hi, mat_index, name))
+                billboard_groups.append({
+                    "key": key,
+                    "texture": material.texture,
+                    "quads": 2,
+                    "source_meshes": len(items),
+                })
+                continue
         merged = MeshData(
             name="HLOD_" + (key.split("|", 1)[0].split("/")[-1] or "batch"),
             positions=np.vstack(positions),
@@ -105,6 +150,8 @@ def merge_models(models: list[Model], group_by_material: bool = True) -> Model:
             data_type="NiTriShapeData",
         )
         out.meshes.append(merged)
+    if billboard_groups:
+        out.metadata["billboard_groups"] = billboard_groups
     return out
 
 
@@ -145,11 +192,13 @@ def write_obj(model: Model, path: str) -> str:
 
 def build_hlod(paths: list[str], out_dir: str, ratio: float = 0.25,
                profile: dict | None = None, game: str = "",
-               group_by_material: bool = True) -> dict:
+               group_by_material: bool = True,
+               billboard_foliage: bool = False) -> dict:
     models = [import_nif(path, game=game) for path in paths]
     if not models:
         raise ValueError("no models")
-    merged = merge_models(models, group_by_material=group_by_material)
+    merged = merge_models(models, group_by_material=group_by_material,
+                          billboard_foliage=billboard_foliage)
     settings = SimplifySettings.from_dict({
         "target_ratio": float(ratio),
         "preserve_bbox": True,
@@ -172,6 +221,8 @@ def build_hlod(paths: list[str], out_dir: str, ratio: float = 0.25,
         "npz": os.path.abspath(out_npz),
         "ratio": ratio,
         "group_by_material": group_by_material,
+        "billboard_foliage": billboard_foliage,
+        "billboard_groups": merged.metadata.get("billboard_groups", []),
         "draw_calls_before": before_meshes,
         "draw_calls_after": len(optimized.meshes),
         "triangles_before": sum(m.triangle_count for m in models),
