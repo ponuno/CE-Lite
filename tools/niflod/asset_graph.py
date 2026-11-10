@@ -130,9 +130,13 @@ def _model_meta_data(data: bytes, relpath: str) -> dict:
     meta = {"triangles": 0, "vertices": 0, "meshes": 0, "materials": [],
             "textures": [], "collision": {"count": 0, "types": {},
                                            "triangles": 0, "vertices": 0},
-            "animations": [], "lods": [], "unsupported": [], "error": None}
+            "animations": [], "lods": [], "unsupported": [], "error": None,
+            "skinned": False}
     try:
         nif = nif_mod.NifFile(data)
+        meta["skinned"] = any("Skin" in block.type
+                              and "Instance" in block.type
+                              for block in nif.blocks)
         scene = nif.scene()
         meta["triangles"] = sum(len(m.indices) // 3 for m in scene.meshes)
         meta["vertices"] = sum(len(m.vertices) for m in scene.meshes)

@@ -14,23 +14,30 @@ import sys
 from . import TOOL_VERSION
 from .agent_api import AgentSession, CANDIDATE_VIEWS, serve
 from .asset_graph import save_graph, scan_assets, summary as graph_summary
-from .character_lod import write_character_policy
+from .character_lod import plan_character_lods
 from .collision import write_collision_report
 from .exporter import export_model
 from .hlod import build_hlod
 from .importer import import_nif
 from .impostor import export_impostor
+from .impostor_atlas import export_impostor_atlas
+from .ingame_log import write_ingame_report
 from .lod import make_policy
 from .material_analysis import analyze_materials
 from .metrics import metrics_report, render_metrics
 from .model import Model, sha256_file
 from .optimizer import SimplifySettings, optimize_vertex_cache, simplify_model
+from .orchestrator import run_orchestrator
+from .particles import build_particle_atlas
 from .planner import plan_asset
 from .profiling import save_profile, profile_graph
 from .recipes import (apply_recipe_file, export_lods, list_profiles,
                       load_profile, make_recipe, verify_recipe)
+from .runtime_lod import export_runtime_lod, run_trace
+from .skinning import describe_skinning
 from .renderer import (DEFAULT_VIEWS, TextureProvider, contact_sheet,
                        difference, render, render_views, save_png)
+from .texture.image import load_texture
 from .validator import ValidationLimits, nif_health, validate, validate_exported
 from .viewer import MODES as VIEWER_MODES, build_viewer
 
@@ -252,6 +259,43 @@ def cmd_lod_policy(args):
     return 0
 
 
+def cmd_runtime_lod(args):
+    with open(args.recipe, "r", encoding="utf-8") as f:
+        recipe = json.load(f)
+    result = export_runtime_lod(recipe, args.out, name=args.name)
+    if args.sizes:
+        result["trace"] = run_trace(result["levels"], args.sizes)
+    print(json.dumps({k: result[k] for k in
+                      ("json", "header", "macro", "warnings")}
+                     | ({"transitions": result["trace"]["transitions"]}
+                        if "trace" in result else {}), indent=2))
+    return 0
+
+
+def cmd_ingame_report(args):
+    compare = tuple(args.compare) if args.compare else None
+    report = write_ingame_report(args.logs, args.out, compare=compare)
+    print(json.dumps({
+        "out": os.path.abspath(args.out),
+        "runs": len(report["runs"]),
+        "comparison": report.get("comparison", {}).get("verdict"),
+    }, indent=2))
+    return 0
+
+
+def cmd_orchestrate(args):
+    report = run_orchestrator(
+        args.inputs, args.out, profile_name=args.profile,
+        ratios=tuple(args.ratios or (0.5, 0.3)),
+        max_assets=args.max_assets, time_limit_s=args.time_limit,
+        game=args.game or "", allow_character=args.allow_character)
+    print(json.dumps({
+        "out": report["out"], "summary": report["summary"],
+        "manual_review": len(report["manual_review"]),
+    }, indent=2))
+    return 0
+
+
 def cmd_view(args):
     variants = []
     for item in args.variant or []:
@@ -364,11 +408,46 @@ def cmd_impostor(args):
     return 0
 
 
+def cmd_impostor_atlas(args):
+    report = export_impostor_atlas(
+        args.nif, args.out, views=args.views, size=args.size,
+        name=args.name, game=args.game or "")
+    print(json.dumps({k: report[k] for k in
+                      ("texture", "atlas_width", "atlas_height",
+                       "used_ratio", "views", "coverage",
+                       "alpha_coverage", "mapping_path")}, indent=2))
+    return 0
+
+
+def cmd_particle_atlas(args):
+    images = [load_texture(path) for path in args.textures]
+    report = build_particle_atlas(images, args.out, max_size=args.max_size,
+                                  padding=args.padding, name=args.name)
+    print(json.dumps({"texture": report["texture"],
+                      "width": report["width"],
+                      "height": report["height"],
+                      "used_ratio": report["used_ratio"],
+                      "alpha_coverage": report["alpha_coverage"],
+                      "mapping": report["mapping_path"]}, indent=2))
+    return 0
+
+
+def cmd_skinning(args):
+    report = describe_skinning(args.nif)
+    if args.out:
+        _json_dump(report, args.out)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_character_lod(args):
-    policy = write_character_policy(
-        args.out, bones=args.bones, partitions=args.partitions,
+    policy = plan_character_lods(
+        bones=args.bones, partitions=args.partitions,
         base_animation_hz=args.animation_hz,
         allow_facial=not args.no_facial, allow_cloth=not args.no_cloth)
+    if args.nif:
+        policy["skinning"] = describe_skinning(args.nif)
+    _json_dump(policy, args.out)
     print(json.dumps(policy, indent=2))
     return 0
 
@@ -600,6 +679,35 @@ def build_parser():
     p.add_argument("--hysteresis", type=float, default=0.25)
     p.set_defaults(func=cmd_lod_policy)
 
+    p = sub.add_parser("runtime-lod",
+                       help="export recipe LODs to JSON/C header")
+    p.add_argument("recipe")
+    p.add_argument("--out", required=True)
+    p.add_argument("--name", default="lod")
+    p.add_argument("--sizes", type=float, nargs="*", default=None,
+                   help="optional projected-size trace to simulate")
+    p.set_defaults(func=cmd_runtime_lod)
+
+    p = sub.add_parser("ingame-report",
+                       help="summarize in-game CSV/JSONL profiling logs")
+    p.add_argument("logs", nargs="+")
+    p.add_argument("--out", required=True)
+    p.add_argument("--compare", nargs=2, default=None,
+                   metavar=("BASELINE", "CANDIDATE"))
+    p.set_defaults(func=cmd_ingame_report)
+
+    p = sub.add_parser("orchestrate",
+                       help="classify -> plan -> candidates -> validate a folder")
+    p.add_argument("inputs", nargs="+")
+    p.add_argument("--out", required=True)
+    p.add_argument("--profile", default="static_prop")
+    p.add_argument("--ratios", type=float, nargs="*", default=None)
+    p.add_argument("--max-assets", type=int, default=20)
+    p.add_argument("--time-limit", type=float, default=None)
+    p.add_argument("--game", default="")
+    p.add_argument("--allow-character", action="store_true")
+    p.set_defaults(func=cmd_orchestrate)
+
     p = sub.add_parser("view",
                        help="HTML viewer: original vs optimized NIF/npz")
     p.add_argument("original")
@@ -650,15 +758,42 @@ def build_parser():
     p.add_argument("--scale", type=float, default=1.0)
     p.set_defaults(func=cmd_impostor)
 
+    p = sub.add_parser("impostor-atlas",
+                       help="octahedral-style multi-view impostor atlas")
+    p.add_argument("nif")
+    p.add_argument("--out", required=True)
+    p.add_argument("--views", type=int, default=8)
+    p.add_argument("--size", type=int, default=128)
+    p.add_argument("--name", default="impostor")
+    p.add_argument("--game", default="")
+    p.set_defaults(func=cmd_impostor_atlas)
+
+    p = sub.add_parser("particle-atlas",
+                       help="alpha-aware particle/foliage atlas + coverage")
+    p.add_argument("textures", nargs="+")
+    p.add_argument("--out", required=True)
+    p.add_argument("--max-size", type=int, default=1024)
+    p.add_argument("--padding", type=int, default=2)
+    p.add_argument("--name", default="particles")
+    p.set_defaults(func=cmd_particle_atlas)
+
     p = sub.add_parser("character-lod",
                        help="write a character LOD policy (skinning not edited)")
     p.add_argument("--out", required=True)
+    p.add_argument("--nif", default=None,
+                   help="optional skinned NIF to include skin analysis")
     p.add_argument("--bones", type=int, default=60)
     p.add_argument("--partitions", type=int, default=6)
     p.add_argument("--animation-hz", type=float, default=30.0)
     p.add_argument("--no-facial", action="store_true")
     p.add_argument("--no-cloth", action="store_true")
     p.set_defaults(func=cmd_character_lod)
+
+    p = sub.add_parser("skinning",
+                       help="read-only NiSkinInstance/NiSkinPartition report")
+    p.add_argument("nif")
+    p.add_argument("--out", default=None)
+    p.set_defaults(func=cmd_skinning)
 
     p = sub.add_parser("scan",
                        help="build an asset graph (NIF/textures/animations)")

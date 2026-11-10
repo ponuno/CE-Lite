@@ -98,7 +98,8 @@ def make_model(mesh: MeshData | None = None, source: str = "grid.nif") -> Model:
 def make_nif(mesh: MeshData | None = None, strips: bool = False,
              texture: str | None = None,
              normal_texture: str | None = None,
-             collision: bool = False) -> bytes:
+             collision: bool = False,
+             skinning: bool = False) -> bytes:
     mesh = mesh or make_grid()
     pos = np.asarray(mesh.positions, dtype="<f4")
     nrm = np.asarray(mesh.normals, dtype="<f4")
@@ -193,6 +194,38 @@ def make_nif(mesh: MeshData | None = None, strips: bool = False,
         blocks += [bytes(packed), shape_block, mopp, body, coll]
         types += ["hkPackedNiTriStripsData", "bhkPackedNiTriStripsShape",
                   "bhkMoppBvTreeShape", "bhkRigidBodyT", "bhkCollisionObject"]
+
+    if skinning:
+        base = len(blocks)
+        data_i, part_i, inst_i = base, base + 1, base + 2
+        xform = struct.pack("<9f", 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        xform += struct.pack("<3f", 0, 0, 0) + struct.pack("<f", 1.0)
+        skin_data = bytearray(xform)
+        skin_data += struct.pack("<I", 1)
+        skin_data += b"\x01"                    # has vertex weights
+        skin_data += xform
+        skin_data += struct.pack("<4f", 0, 0, 0, 10)
+        skin_data += struct.pack("<H", 3)
+        for index in range(3):
+            skin_data += struct.pack("<Hf", index, 1.0)
+
+        part = bytearray(struct.pack("<I", 1))
+        part += struct.pack("<5H", 3, 1, 1, 0, 4)
+        part += struct.pack("<H", 0)            # bone list
+        part += b"\x01"                         # has vertex map
+        part += struct.pack("<3H", 0, 1, 2)
+        part += b"\x01"                         # has vertex weights
+        for _ in range(3):
+            part += struct.pack("<4f", 1.0, 0.0, 0.0, 0.0)
+        part += struct.pack("<3H", 0, 1, 2)     # triangle
+        part += b"\x01"                         # has bone indices
+        for _ in range(3):
+            part += bytes((0, 0, 0, 0))
+
+        inst = (struct.pack("<IiiI", data_i, part_i, -1, 1)
+                + struct.pack("<i", 0))
+        blocks += [bytes(skin_data), bytes(part), inst]
+        types += ["NiSkinData", "NiSkinPartition", "NiSkinInstance"]
 
     out = bytearray()
     out += b"Gamebryo File Format, Version 20.2.0.7\n"

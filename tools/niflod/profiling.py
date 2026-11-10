@@ -79,6 +79,10 @@ def profile_graph(graph: dict, profile: dict | None = None) -> dict:
             issues.append({"kind": "unsupported_shader", "severity": "warning",
                            "message": "unsupported shader properties: "
                                       + ", ".join(meta["unsupported"])})
+        if meta.get("skinned"):
+            issues.append({"kind": "skinned", "severity": "warning",
+                           "message": "skinned mesh: use character-lod policy; "
+                                      "geometry decimation is disabled"})
         assets.append({
             "id": nid,
             "path": node["path"],

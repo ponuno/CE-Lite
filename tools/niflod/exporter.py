@@ -155,6 +155,16 @@ def _texture_rewrite_patches(nif, source_bytes: bytes,
 
 
 def patch_nif(source_bytes: bytes, model: Model) -> bytes:
+    if model.metadata.get("skinned"):
+        expected_v = model.metadata.get("source_vertex_counts")
+        expected_t = model.metadata.get("source_triangle_counts")
+        if expected_v is not None and expected_t is not None:
+            actual_v = [mesh.vertex_count for mesh in model.meshes]
+            actual_t = [mesh.triangle_count for mesh in model.meshes]
+            if actual_v != list(expected_v) or actual_t != list(expected_t):
+                raise ExportError(
+                    "skinned geometry changed: NiSkinInstance/NiSkinPartition "
+                    "rewriting is not enabled; decimate inside partitions first")
     nif = nif_mod.NifFile(source_bytes)
     if not nif.blocks:
         raise ExportError("source NIF has no blocks")

@@ -1,0 +1,18 @@
+{
+  "kind": "character_lod_policy",
+  "viewport_height": 240,
+  "thresholds_px": [200, 100, 40],
+  "hysteresis": 0.25,
+  "lod_levels": [
+    {"name": "LOD0", "enter_px": null, "exit_px": 250.0, "max_bones": 60, "max_partitions": 6, "animation_hz": 30.0, "facial_animation": true, "cloth_simulation": true, "head_detail": 1.0, "geometry_ratio": 1.0},
+    {"name": "LOD1", "enter_px": 200.0, "exit_px": 250.0, "max_bones": 42, "max_partitions": 4, "animation_hz": 30.0, "facial_animation": true, "cloth_simulation": true, "head_detail": 1.0, "geometry_ratio": 0.6},
+    {"name": "LOD2", "enter_px": 100.0, "exit_px": 125.0, "max_bones": 24, "max_partitions": 3, "animation_hz": 15.0, "facial_animation": false, "cloth_simulation": false, "head_detail": 0.5, "geometry_ratio": 0.3},
+    {"name": "LOD3", "enter_px": 40.0, "exit_px": 50.0, "max_bones": 12, "max_partitions": 1, "animation_hz": 10.0, "facial_animation": false, "cloth_simulation": false, "head_detail": 0.0, "geometry_ratio": 0.12}
+  ],
+  "rules": [
+    "reduce animation update frequency before reducing bones",
+    "disable cloth/facial systems at LOD2+",
+    "keep the head at a higher ratio than the body"
+  ],
+  "status": "policy only: NiSkinInstance decimation is not enabled"
+}

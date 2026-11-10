@@ -370,39 +370,101 @@ def cmd_validate(args):
     return 0
 
 
-def _html_report(report: dict) -> str:
-    # Keep the dashboard dependency-free; it links to viewer/gallery folders.
+def _html_report(report: dict, base: str, out_dir: str) -> str:
+    # Keep the dashboard dependency-free; links are relative to out_dir.
+    import html
+
     def esc(v):
-        import html
         return html.escape(str(v), quote=True)
-    totals = report.get("profile", {}).get("totals", {})
+
+    def rel(path):
+        try:
+            return os.path.relpath(path, out_dir).replace("\\", "/")
+        except ValueError:
+            return path
+
+    def link(path, label=None):
+        if not path:
+            return ""
+        return (f'<a href="{esc(rel(path))}">{esc(label or os.path.basename(path))}'
+                f'</a>')
+
+    profile = report.get("profile", {})
+    totals = profile.get("totals", {})
+    pipeline = report.get("pipeline", {})
+    savings = pipeline.get("savings") or {}
+    optimize = report.get("optimize", {})
+    validation = report.get("validation", {})
     cards = [
         ("Models", totals.get("models", 0)),
         ("Triangles", totals.get("triangles", 0)),
         ("Draw calls", totals.get("draw_calls", 0)),
         ("Texture VRAM", f"{totals.get('texture_vram', 0) / 1048576:.2f} MiB"),
         ("Collision tris", totals.get("collision_triangles", 0)),
+        ("Applied recipes", optimize.get("applied", 0)),
+        ("Validated", validation.get("validated", 0)),
         ("Manual review", len(report.get("manual_review", []))),
     ]
     card_html = "".join(f"<div class=card><div class=muted>{esc(k)}</div>"
                         f"<div class=big>{esc(v)}</div></div>"
                         for k, v in cards)
-    hotspots = report.get("profile", {}).get("hotspots", {})
-    rows = []
-    for key in ("triangles", "draw_calls", "texture_vram"):
+    savings_rows = []
+    for key in ("triangles", "draw_calls", "texture_vram", "texture_bytes",
+                "estimated_streaming_bytes", "collision_triangles"):
+        item = savings.get(key)
+        if not item:
+            continue
+        savings_rows.append(
+            f"<tr><td>{esc(key)}</td><td>{esc(item.get('before'))}</td>"
+            f"<td>{esc(item.get('after'))}</td>"
+            f"<td>{esc(item.get('saved'))}</td>"
+            f"<td>{float(item.get('ratio') or 0) * 100:.1f}%</td></tr>")
+    hotspots = profile.get("hotspots", {})
+    hotspot_rows = []
+    for key in ("triangles", "draw_calls", "texture_vram", "collision"):
         for item in hotspots.get(key, [])[:5]:
-            rows.append(f"<tr><td>{esc(item.get('path'))}</td>"
-                        f"<td>{esc(key)}</td><td>{esc(item.get(key, ''))}</td></tr>")
+            hotspot_rows.append(
+                f"<tr><td>{esc(item.get('path'))}</td><td>{esc(key)}</td>"
+                f"<td>{esc(item.get(key, ''))}</td></tr>")
+    asset_rows = []
+    for asset in (profile.get("assets") or [])[:25]:
+        issues = "; ".join(issue.get("message", "")
+                           for issue in asset.get("issues", [])[:3])
+        asset_rows.append(
+            f"<tr><td>{esc(asset.get('path'))}</td>"
+            f"<td>{esc(asset.get('triangles'))}</td>"
+            f"<td>{esc(asset.get('draw_calls'))}</td>"
+            f"<td>{esc(asset.get('texture_vram'))}</td>"
+            f"<td>{esc(asset.get('collision_triangles'))}</td>"
+            f"<td>{esc(issues or '-')}</td></tr>")
+    candidates = report.get("candidates") or []
+    candidate_html = "".join(
+        f"<li>{esc(item.get('path'))}: "
+        f"{esc((item.get('result') or {}).get('count', 0))} candidates "
+        f"({link(os.path.join(base, 'candidates', 'candidates.json'), 'index')})"
+        f"</li>" for item in candidates[:20]) or "<li>none</li>"
     recs = report.get("recommendations", [])
     rec_html = "".join(f"<li>{esc(r.get('path'))}: {esc(r.get('message'))}</li>"
-                       for r in recs[:30])
+                       for r in recs[:30]) or "<li>none</li>"
     manual = report.get("manual_review", [])
     manual_html = "".join(f"<li>{esc(m.get('path'))}: {esc(m.get('reason'))}</li>"
-                          for m in manual[:30]) or "<li>none</li>"
+                          for m in manual[:50]) or "<li>none</li>"
+    artifacts = [
+        (os.path.join(base, "asset_graph.json"), "asset_graph.json"),
+        (os.path.join(base, "profile_report.json"), "profile_report.json"),
+        (os.path.join(base, "profile_optimized.json"), "profile_optimized.json"),
+        (os.path.join(base, "pipeline_report.json"), "pipeline_report.json"),
+        (os.path.join(base, "optimize_report.json"), "optimize_report.json"),
+        (os.path.join(base, "validation", "validation_report.json"),
+         "validation_report.json"),
+        (os.path.join(out_dir, "report.json"), "report.json"),
+    ]
+    artifact_html = " · ".join(link(path, label) for path, label in artifacts
+                               if os.path.isfile(path)) or "none"
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <title>asset-tool report</title><style>
 body{{background:#121417;color:#e7edf3;font:14px system-ui;margin:0;padding:24px}}
-h1,h2{{margin:0 0 12px}} .muted{{color:#94a3b2;font-size:12px}}
+h1,h2{{margin:22px 0 10px}} .muted{{color:#94a3b2;font-size:12px}}
 .cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
 gap:12px;margin:14px 0}} .card{{background:#1a1e23;border:1px solid #2c343d;
 border-radius:10px;padding:12px}} .big{{font-size:22px;font-weight:650}}
@@ -413,14 +475,18 @@ th{{color:#94a3b2}} a{{color:#63b3ed}} code{{background:#0d1116;padding:2px 5px}
 <h1>asset-tool report</h1>
 <div class="muted">Generated by the deterministic pipeline; AI decisions are separate.</div>
 <div class="cards">{card_html}</div>
+<h2>Savings</h2>
+<table><tr><th>Metric</th><th>Before</th><th>After</th><th>Saved</th>
+<th>Ratio</th></tr>{''.join(savings_rows) or '<tr><td colspan=5>no optimized outputs</td></tr>'}</table>
 <h2>Hotspots</h2><table><tr><th>Asset</th><th>Metric</th><th>Value</th></tr>
-{''.join(rows)}</table>
-<h2>Recommendations</h2><ul>{rec_html or '<li>none</li>'}</ul>
+{''.join(hotspot_rows) or '<tr><td colspan=3>none</td></tr>'}</table>
+<h2>Assets</h2><table><tr><th>Asset</th><th>Triangles</th><th>Draw calls</th>
+<th>Texture VRAM</th><th>Collision tris</th><th>Issues</th></tr>
+{''.join(asset_rows) or '<tr><td colspan=6>none</td></tr>'}</table>
+<h2>Candidates</h2><ul>{candidate_html}</ul>
+<h2>Recommendations</h2><ul>{rec_html}</ul>
 <h2>Manual review</h2><ul>{manual_html}</ul>
-<p><a href="asset_graph.json">asset_graph.json</a> ·
-<a href="profile_report.json">profile_report.json</a> ·
-<a href="optimize_report.json">optimize_report.json</a> ·
-<a href="validation_report.json">validation_report.json</a></p>
+<h2>Artifacts</h2><p>{artifact_html}</p>
 </body></html>"""
 
 
@@ -429,10 +495,14 @@ def build_report(base: str, out: str) -> dict:
     profile_path = os.path.join(base, "profile_report.json")
     optimize_path = os.path.join(base, "optimize_report.json")
     validation_path = os.path.join(base, "validation_report.json")
+    pipeline_path = os.path.join(base, "pipeline_report.json")
+    candidates_path = os.path.join(base, "candidates", "candidates.json")
     report = {}
     for path, key in ((graph_path, "graph"), (profile_path, "profile"),
                       (optimize_path, "optimize"),
-                      (validation_path, "validation")):
+                      (validation_path, "validation"),
+                      (pipeline_path, "pipeline"),
+                      (candidates_path, "candidates")):
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
                 report[key] = json.load(f)
@@ -452,7 +522,7 @@ def build_report(base: str, out: str) -> dict:
         json.dump(report, f, indent=2)
     with open(os.path.join(out, "index.html"), "w",
               encoding="utf-8") as f:
-        f.write(_html_report(report))
+        f.write(_html_report(report, base, out))
     return report
 
 

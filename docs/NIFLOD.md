@@ -115,6 +115,11 @@ py -3.13 tools/niflod/converter.py verify-recipe model.nif out/model/recipe.json
 py -3.13 tools/niflod/converter.py lod-policy model.nif --out out/lod_policy.json
 py -3.13 tools/niflod/converter.py hlod a.nif b.nif --out out/hlod --ratio 0.25
 py -3.13 tools/niflod/converter.py impostor tree.nif --out out/impostor
+py -3.13 tools/niflod/converter.py impostor-atlas tree.nif --out out/impostor --views 8
+py -3.13 tools/niflod/converter.py particle-atlas smoke.dds spark.dds --out out/particles
+py -3.13 tools/niflod/converter.py runtime-lod out/model/recipe.json --out out/runtime
+py -3.13 tools/niflod/converter.py ingame-report base.csv cand.csv --out out/ingame.json --compare base.csv cand.csv
+py -3.13 tools/niflod/converter.py orchestrate extracted/ --out build/orchestrator --ratios 0.5 0.3
 py -3.13 tools/niflod/converter.py view model.nif --optimized out/applied/model.nif --out out/view --open
 py -3.13 tools/niflod/converter.py gallery --session out/session --out out/gallery --open
 
@@ -155,13 +160,16 @@ python -B -m unittest discover -s tools/assets
    alpha-cutout учёт не реализованы.
 4. **HLOD** — материальные батчи + standalone NIF/OBJ; BSA/world links не
    выполняются, но `atlas_uv`/`merge_materials` можно применять до HLOD.
-5. **Impostors** — crossed/single quads; octahedral atlas — следующий шаг.
-6. **Character LOD** — только policy (кости/partitions/анимация); skinning-
-   aware decimation не включён.
+5. **Impostors** — crossed/single quads + multi-view atlas с UV mapping и
+   coverage; runtime shader не генерируется.
+6. **Character LOD** — policy + read-only `skinning` (NiSkinInstance/
+   NiSkinData/NiSkinPartition, weights, partitions); skinning-aware decimation
+   и перенос весов не включены, destructive export блокируется.
 7. **Channel packing / super-resolution** — зарезервированы в рецептах, но
    детерминированно не применяются.
-8. **Runtime LOD hysteresis** — политика сохранена в рецепте; сам runtime
-   переключения — вне инструмента.
+8. **Runtime LOD hysteresis** — `runtime-lod` экспортирует JSON/C header и
+   reference state machine; in-game логи разбирает `ingame-report`, но сами
+   замеры и A/B прогоны остаются ручными.
 9. **OCR** — `pytesseract` опционален; внешний агент может передать регионы
    через API, инструмент проверит пиксельную ошибку и (при OCR) строку.
 10. **Asset Graph** — `--include-bsa` индексирует архивы, но BSA-записи

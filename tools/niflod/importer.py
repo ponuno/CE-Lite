@@ -46,7 +46,7 @@ def detect_game(path: str) -> str:
 
 
 def import_nif_bytes(data: bytes, source_path: str = "<memory>",
-                     game: str = "") -> Model:
+                     game: str = "", allow_skinned: bool = False) -> Model:
     try:
         nif = nif_mod.NifFile(data)
     except Exception as exc:  # noqa: BLE001 - report the parser's message
@@ -54,10 +54,18 @@ def import_nif_bytes(data: bytes, source_path: str = "<memory>",
 
     skinned = [b.type for b in nif.blocks
                if "Skin" in b.type and "Instance" in b.type]
-    if skinned:
+    if skinned and not allow_skinned:
         raise ImportError_(
             f"{source_path}: skinned meshes are not supported in v1 "
-            f"({', '.join(sorted(set(skinned)))})")
+            f"({', '.join(sorted(set(skinned)))}); pass allow_skinned=True "
+            f"for read-only analysis")
+    skin_report = None
+    if skinned:
+        try:
+            from .skinning import describe_skinning_bytes
+            skin_report = describe_skinning_bytes(data)
+        except Exception:  # noqa: BLE001
+            skin_report = {"skinned": True, "status": "unreadable"}
 
     try:
         scene = nif.scene()
@@ -81,6 +89,8 @@ def import_nif_bytes(data: bytes, source_path: str = "<memory>",
             "normal_textures": list(scene.normal_textures),
             "shader_textures": list(getattr(scene, "shader_textures", [])),
             "node_count": sum(1 for b in nif.blocks if b.type in nif_mod.NODE_TYPES),
+            "skinned": bool(skinned),
+            "skinning": skin_report,
         },
     )
 
@@ -133,10 +143,16 @@ def import_nif_bytes(data: bytes, source_path: str = "<memory>",
 
     if not model.meshes:
         raise ImportError_(f"{source_path}: all geometry was empty")
+    if skinned:
+        model.metadata["source_vertex_counts"] = [
+            mesh.vertex_count for mesh in model.meshes]
+        model.metadata["source_triangle_counts"] = [
+            mesh.triangle_count for mesh in model.meshes]
     return model
 
 
-def import_nif(path: str, game: str = "") -> Model:
+def import_nif(path: str, game: str = "",
+               allow_skinned: bool = False) -> Model:
     with open(path, "rb") as f:
         data = f.read()
-    return import_nif_bytes(data, path, game)
+    return import_nif_bytes(data, path, game, allow_skinned=allow_skinned)

@@ -98,14 +98,16 @@ def _look_at(eye, target, up):
     return view
 
 
-def _camera(model: Model, view_name: str, size: int):
-    spec = VIEWS[view_name]
+def _camera(model: Model, view_name: str, size: int, spec: dict | None = None):
+    spec = spec or VIEWS[view_name]
     lo, hi = model.bounds()
     center = (lo + hi) * 0.5
     diag = max(float(np.linalg.norm(hi - lo)), 1e-9)
     direction = _normalize(spec["dir"])
     up = (np.array((0.0, 0.0, 1.0)) if view_name != "top"
           else np.array((0.0, 1.0, 0.0)))
+    if abs(direction[2]) > 0.98:
+        up = np.array((0.0, 1.0, 0.0))
     distance = diag * (float(spec.get("distance", 3.0)))
     eye = center + direction * max(distance, diag * 0.5)
     view = _look_at(eye, center, up)
@@ -198,11 +200,11 @@ def _tri_shade(mesh, ti, bary, uvs, normals, colors, material, texture):
 
 def render(model: Model, view: str = "three_quarter", size: int = 512,
            mode: str = "shaded", textures: TextureProvider | None = None,
-           background=(0.10, 0.11, 0.13, 1.0)):
+           background=(0.10, 0.11, 0.13, 1.0), view_spec: dict | None = None):
     """Render one view. Returns dict with rgba/depth/coverage/normals."""
-    if view not in VIEWS:
+    if view not in VIEWS and view_spec is None:
         raise ValueError(f"unknown view {view!r}")
-    camera = _camera(model, view, size)
+    camera = _camera(model, view, size, spec=view_spec)
     image = np.empty((size, size, 4), dtype=np.float32)
     image[:] = np.asarray(background, dtype=np.float32)
     depth = np.full((size, size), np.inf, dtype=np.float32)

@@ -179,7 +179,7 @@ def validate_exported(exported_path: str, optimized: Model,
                             "message": health.get("error")}],
                 "warnings": []}
     try:
-        reloaded = import_nif(exported_path)
+        reloaded = import_nif(exported_path, allow_skinned=True)
     except Exception as exc:  # noqa: BLE001
         return {"status": "failed", "failed": ["nif_reimport"],
                 "checks": [{"name": "nif_reimport", "ok": False,
@@ -205,6 +205,18 @@ def validate_exported(exported_path: str, optimized: Model,
     tex_b = sorted(set((m.texture or "", m.normal_texture or "")
                        for m in reloaded.materials))
     check("textures_preserved", tex_a == tex_b, tex_b, tex_a)
+    if optimized.metadata.get("skinned"):
+        check("skin_preserved", bool(health.get("skinned")),
+              health.get("skinned"), True)
+        try:
+            from .skinning import describe_skinning
+            skin = describe_skinning(exported_path)
+            check("skin_weights", skin["weights"]["bad_sums"] == 0,
+                  skin["weights"]["bad_sums"], 0)
+            check("skin_partitions", not skin["partition_issues"],
+                  skin["partition_issues"], [])
+        except Exception as exc:  # noqa: BLE001
+            check("skin_analysis", False, str(exc), "readable")
     collision_lod = optimized.metadata.get("collision_lod")
     if collision_lod:
         collision = health.get("collision", {})

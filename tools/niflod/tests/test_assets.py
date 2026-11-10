@@ -121,6 +121,12 @@ class AssetGraphTests(unittest.TestCase):
             ["report", out, "--out", os.path.join(out, "report")]), 0)
         self.assertTrue(os.path.isfile(os.path.join(out, "report",
                                                     "index.html")))
+        with open(os.path.join(out, "report", "index.html"),
+                  encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("Savings", html)
+        self.assertIn("Assets", html)
+        self.assertIn("../asset_graph.json", html)
 
     def test_scan_cache_is_reused(self):
         cache = os.path.join(self.temp.name, "cache.json")

@@ -29,8 +29,29 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
   `simplify_collision`, collision-проверки в validator и
   `collision_recipe.json` в отчёте. Осталось: перестройка MOPP вместо обхода и
   проверка загрузчиком игры.
-- **Следующий milestone — завершить M3 или начать M4** (skinning/animation
-  LOD), в зависимости от приоритета.
+- **M4 — частично**: `skinning.py` читает `NiSkinInstance`/`NiSkinData`/
+  `NiSkinPartition`, проверяет веса, unweighted vertices, influences и
+  bone-index ranges; `character-lod --nif` добавляет анализ в policy;
+  importer работает в explicit read-only режиме, а exporter отказывается
+  менять vertex/triangle count у skinned-модели. Осталось: decimation внутри
+  partitions, перенос/нормализация весов, регенерация partitions и animation
+  LOD runtime.
+- **M5 — в основном сделано**: `runtime-lod` экспортирует `lods[]` в JSON и
+  C header со state machine; есть reference hysteresis, `ingame-report` для
+  CSV/JSONL (FPS, frame time, draw calls, CPU/GPU, VRAM, stalls, transitions,
+  oscillations) и A/B verdict. Осталось: реальные замеры на 3DS/Azahar.
+- **M6 — в основном сделано**: multi-view impostor atlas + UV mapping +
+  silhouette/alpha coverage, alpha-aware particle atlas, overdraw estimate,
+  spawn-rate policy и foliage LOD policy. Runtime shader и автоматическая
+  вставка billboard в HLOD — следующие шаги.
+- **M7 — сделано**: детерминированный orchestrator (classifier → planner →
+  candidates → metrics/validator critics), лимиты времени/кандидатов,
+  decision history, manual review и повторный запуск без кандидатов при
+  совпадении source/output hash. ИИ остаётся внешним (0 вызовов).
+- **M8 — в основном сделано**: единый `report/index.html` (graph, hotspots,
+  assets, savings, candidates, manual review, artifacts), examples без
+  абсолютных путей, README/docs обновлены. Осталось: package/version
+  migration polish.
 
 ## 1. Где мы сейчас
 
@@ -56,7 +77,7 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     50 OK
+tools/niflod/tests                     70 OK
 tools/niflod/texture/tests             18 OK
 ```
 
@@ -142,7 +163,7 @@ draw calls; NIF открывается; UV/текстуры не ломаютс�
 Приёмка: render mesh не меняется; collision triangles уменьшаются; игра/загрузчик
 принимает NIF; исходный файл не тронут.
 
-### M4. Skinning / animation LOD (8–12 дней)
+### M4. Skinning / animation LOD (8–12 дней) — policy + read-only анализ
 
 Самый рискованный блок, делать после статики.
 
@@ -157,7 +178,7 @@ draw calls; NIF открывается; UV/текстуры не ломаютс�
 Приёмка: NPC-модель открывается; анимации не ломаются; веса нормализованы;
 skin partitions валидны; LOD-политика применяется детерминированно.
 
-### M5. Runtime LOD и in-game profiling (5–7 дней)
+### M5. Runtime LOD и in-game profiling (5–7 дней) — в основном сделано
 
 - экспортировать `lods[]` из recipe в C-заголовок/JSON для 3DS runtime;
 - screen-size thresholds + hysteresis state machine (enter/exit px);
@@ -169,7 +190,7 @@ skin partitions валидны; LOD-политика применяется де
 Приёмка: LOD переключается по размеру на экране, без дребезга; метрики
 собираются; есть A/B отчёт.
 
-### M6. Particles / foliage / impostors (3–5 дней)
+### M6. Particles / foliage / impostors (3–5 дней) — в основном сделано
 
 - octahedral impostor atlas вместо простых quads;
 - alpha-aware mipmaps и coverage metrics для листвы;
@@ -180,7 +201,7 @@ skin partitions валидны; LOD-политика применяется де
 Приёмка: silhouette/alpha coverage в допуске; overdraw снижен; визуальное
 сравнение без «дыр».
 
-### M7. Автоматический оркестратор агента (4–6 дней)
+### M7. Автоматический оркестратор агента (4–6 дней) — сделано
 
 Роли уже описаны в `docs/AGENT_PROMPT.md`; нужен оркестратор:
 
@@ -194,7 +215,7 @@ skin partitions валидны; LOD-политика применяется де
 Приёмка: один запуск на папку даёт отчёт + рецепты + очередь ручной проверки;
 повторный запуск не вызывает ИИ, если рецепт и output hash совпали.
 
-### M8. Полировка и распространение (2–3 дня)
+### M8. Полировка и распространение (2–3 дня) — в основном сделано
 
 - единый `report/index.html`: asset graph, hotspots, кандидаты, viewers,
   savings, manual review;

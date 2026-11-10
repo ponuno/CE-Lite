@@ -1,0 +1,42 @@
+{
+  "recipe_version": 1,
+  "asset_id": "ASSET_ID",
+  "source": "meshes/clutter/example.nif",
+  "source_sha256": "SOURCE_SHA256",
+  "normalized_mesh_hash": "NORMALIZED_MESH_HASH",
+  "game": "",
+  "platform": "New 3DS",
+  "tool_version": "0.1.0",
+  "optimizer": "qem_attribute_aware",
+  "profile": "static_prop",
+  "profile_version": 1,
+  "classification": "static_prop",
+  "operations": [
+    {
+      "type": "simplify",
+      "settings": {
+        "target_ratio": 0.5,
+        "silhouette_weight": 8.0,
+        "normal_weight": 3.0,
+        "uv_weight": 6.0,
+        "material_boundary_weight": 100.0,
+        "preserve_hard_edges": true,
+        "preserve_uv_seams": true,
+        "preserve_bbox": true
+      }
+    }
+  ],
+  "lods": [
+    {"name": "LOD0", "ratio": 1.0, "enter_px": null, "exit_px": 250.0, "screen_error_limit": 0.0},
+    {"name": "LOD1", "ratio": 0.5, "enter_px": 200.0, "exit_px": 250.0, "screen_error_limit": 0.01},
+    {"name": "LOD2", "ratio": 0.2, "enter_px": 100.0, "exit_px": 125.0, "screen_error_limit": 0.03},
+    {"name": "LOD3", "ratio": 0.08, "enter_px": 40.0, "exit_px": 50.0, "screen_error_limit": 0.07}
+  ],
+  "result": {
+    "triangles_before": 0,
+    "triangles_after": 0,
+    "output_sha256": "OUTPUT_SHA256"
+  },
+  "validation": {"require_game_test": true},
+  "review": {"status": "pending", "author": "", "notes": "template"}
+}

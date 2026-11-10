@@ -125,9 +125,23 @@ py -3.13 tools/niflod/converter.py impostor tree.nif --out out/impostor
   and writes a standalone static NIF via `nifwriter.py` plus OBJ/npz/report.
 - **Impostors** (`impostor.py`) generate crossed or single quads with the
   source material and full UV range.
-- **Character LOD** (`converter.py character-lod`) writes a policy with bone/
-  partition budgets and animation rates; actual skinning-aware decimation is
-  still out of scope in v1.
+- **Character LOD** (`converter.py character-lod --nif model.nif`) writes bone/
+  partition/animation budgets and includes a read-only skin analysis. Skinned
+  geometry is never decimated implicitly: `export_model` refuses a changed
+  vertex/triangle count for `NiSkinInstance` assets.
+
+Skinning inspection:
+
+```powershell
+py -3.13 tools/niflod/converter.py skinning npc.nif --out out/skin.json
+py -3.13 tools/niflod/converter.py character-lod --out out/character_policy.json `
+    --nif npc.nif --bones 60 --partitions 6
+```
+
+`skinning.py` parses `NiSkinInstance`, `NiSkinData` and `NiSkinPartition`,
+checks weight sums, unweighted vertices, influence counts and bone-index ranges.
+The output status is `validated` or `needs_review`; no block is modified.
+Importer opt-in is explicit (`allow_skinned=True`) for analysis only.
 
 Linked texture LOD:
 
@@ -278,6 +292,61 @@ full per-mesh breakdown.
 `gameplay_medium`, `gameplay_distant`), DDS textures from loose files/BSAs when a
 game folder is given, and modes `shaded`, `wireframe`, `normals`, `uv`,
 `material_ids`, `silhouette`. `Difference` images mark silhouette XOR in red.
+
+## Runtime LOD and in-game profiling
+
+```powershell
+# recipe lods[] -> portable JSON + C header with the hysteresis state machine
+py -3.13 tools/niflod/converter.py runtime-lod out/model/recipe.json --out out/runtime `
+    --name crate --sizes 300 190 205 240 260
+
+# CSV or JSONL frame log -> summary and optional A/B comparison
+py -3.13 tools/niflod/converter.py ingame-report baseline.csv candidate.csv `
+    --out out/ingame_report.json --compare baseline.csv candidate.csv
+```
+
+The generated header contains `NIFLOD_<NAME>_LEVELS[]`, `NIFLOD_<NAME>_COUNT`
+and `niflod_lod_select(levels, count, current, size_px)`. The reference Python
+state machine in `runtime_lod.py` is tested against the same enter/exit rule.
+
+In-game logs may use CSV or JSON-lines with these columns (aliases allowed):
+`frame,time_ms,fps,frame_ms,draw_calls,cpu_ms,gpu_ms,vram_mb,stream_stalls,lod`.
+The report includes FPS min/avg/p1, frame-time p95, draw calls, CPU/GPU, VRAM,
+streaming stalls, LOD transitions/oscillations and an A/B verdict.
+
+## Orchestrator
+
+```powershell
+py -3.13 tools/niflod/converter.py orchestrate extracted/ --out build/orchestrator `
+    --profile static_prop --ratios 0.5 0.3 --max-assets 20 --time-limit 600
+```
+
+`orchestrator.py` runs Classifier -> Planner -> Candidates -> Metrics/Validator
+critics -> recipe without an AI call. It writes
+`orchestrator_report.json`, `decisions/<asset>.json` (full candidate history),
+`recipes/`, `optimized/` and `manual_review.json`. Character assets are queued
+for manual review unless `--allow-character`; failures, validation rejects and
+timeouts go to the same queue. A second run reuses a recipe when both the source
+SHA-256 and output hash match, so no candidates are generated again.
+
+## Impostor atlas, particles and foliage
+
+```powershell
+# 8/16-view impostor atlas + UV mapping + coverage metrics
+py -3.13 tools/niflod/converter.py impostor-atlas tree.nif --out out/impostor `
+    --views 8 --size 128
+
+# alpha-aware particle/foliage atlas
+py -3.13 tools/niflod/converter.py particle-atlas smoke.dds spark.dds `
+    --out out/particles --max-size 1024
+```
+
+`impostor_atlas.py` renders evenly spaced yaw views, packs them into one DXT5
+atlas, writes `impostor_atlas.json` (direction, pixel rect, `uv_scale`,
+`uv_offset`, silhouette/alpha coverage) and a preview. The runtime shader is
+external; the tool produces the deterministic atlas and metrics.
+`particles.py` also exposes `overdraw_estimate`, `spawn_rate_policy` and
+`foliage_lod_policy` for mesh/cross-billboard/impostor transitions.
 
 ## Texture module (`texture-tool`)
 
@@ -434,6 +503,12 @@ tools/niflod/
   atlas_uv.py     atlas_uv/merge_materials recipe operations
   collision_write.py  packed collision LOD writer + MOPP bypass
   nifpatch.py     header rebuild for block retyping/size changes
+  runtime_lod.py  JSON/C runtime LOD export + hysteresis state machine
+  ingame_log.py   in-game CSV/JSONL profiling and A/B reports
+  orchestrator.py classify -> plan -> candidates -> critics -> recipe
+  skinning.py     read-only NiSkinInstance/NiSkinData/NiSkinPartition analysis
+  impostor_atlas.py   multi-view impostor atlas + coverage
+  particles.py    particle atlas, overdraw/spawn/foliage policy
   exporter.py     patch NiTriShapeData/NiTriStripsData in a NIF copy
   renderer.py     fixed-camera software renderer + difference
   metrics.py      counts and render/attribute errors
@@ -457,16 +532,20 @@ tools/niflod/
 
 ## Scope and limitations (v1)
 
-- Static `NiTriShape` / `NiTriStrips` only. Skinned meshes are rejected with a
-  clear error; characters/creatures are out of scope.
+- Static `NiTriShape` / `NiTriStrips` only. Skinned meshes are rejected by the
+  optimizer by default; `skinning`/`character-lod --nif` provide read-only
+  analysis and unchanged skinned NIFs can be re-exported safely.
 - Collision is copied byte-for-byte unless `simplify_collision` is present;
   only packed triangle-strip collision data is rewritten.
 - Hidden-geometry removal is camera-sampling based, not PVS/occlusion; it is
   conservative and skips alpha-test/blend meshes.
 - HLOD exports a standalone static NIF/OBJ; it does not create BSA/LOD links or
   rewrite the world's references.
-- Impostors are simple crossed/single quads, not octahedral atlases yet.
-- Character LOD is policy-only; NiSkinInstance decimation is not implemented.
+- Impostors: crossed/single billboards plus a multi-view octahedral-style atlas
+  with UV mapping; the runtime shader itself is not generated by this tool.
+- Character LOD is policy-only; NiSkinInstance/NiSkinPartition decimation and
+  weight remapping are not implemented. Destructive edits are refused instead
+  of silently breaking skinning.
 - Asset Graph scans loose files by default; `--include-bsa` indexes archives,
   but BSA entries are hashed only with `--hash-bsa` and are not extracted or
   rewritten in place.
