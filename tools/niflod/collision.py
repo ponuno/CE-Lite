@@ -1,8 +1,9 @@
 """Collision analysis and collision-LOD recommendations.
 
 Render geometry must not be reused as collision. This module reads bhk shapes,
-profiles their cost and recommends box/capsule/convex/hull/simplified-mesh
-targets. Writing those shapes back into a NIF is intentionally separate.
+profiles their cost and recommends box/simplified-mesh targets. Writing those
+shapes is done by ``collision_write.py`` as an explicit recipe operation
+(``simplify_collision``); nothing changes unless the recipe asks for it.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ def suggest_collision(analysis: dict, profile: dict | None = None) -> dict:
     profile = profile or {}
     max_triangles = int(profile.get("max_collision_triangles") or 500)
     recommendations = []
+    has_mesh = any(shape["type"] == "mesh" for shape in analysis["shapes"])
     if analysis["shape_count"] == 0:
         recommendations.append("no collision shapes; keep as-is or add authored "
                                "collision separately")
@@ -59,19 +61,33 @@ def suggest_collision(analysis: dict, profile: dict | None = None) -> dict:
         recommendations.append(
             f"collision has {analysis['triangles']} triangles; build a "
             f"simplified convex/box collision LOD")
-    elif analysis["vertices"] > 128 and "mesh" in analysis["types"]:
+    elif analysis["vertices"] > 128 and has_mesh:
         recommendations.append("mesh collision is fine for the near LOD; "
                                "use box/convex for distant LODs")
-    if any(shape["type"] == "mesh" for shape in analysis["shapes"]):
+    if has_mesh:
         recommendations.append("keep render mesh and collision mesh separate")
+    near_mode = ("simplified_mesh" if analysis["triangles"] > max_triangles
+                 else "keep")
+    lods = []
+    if analysis["shape_count"]:
+        lods = [
+            {"lod": "near", "mode": near_mode,
+             "ratio": float(profile.get("near_collision_ratio", 0.5))},
+            {"lod": "mid", "mode": "simplified_mesh",
+             "ratio": float(profile.get("mid_collision_ratio", 0.3))},
+            {"lod": "far", "mode": "box"},
+        ]
     return {
         "path": analysis["path"],
         "max_collision_triangles": max_triangles,
         "recommendations": recommendations,
         "suggested_modes": (["box", "simplified_mesh"] if analysis["triangles"]
                             else []),
-        "status": "analysis_only",
-        "note": "collision NIF patching is not enabled; this is a policy report",
+        "recommended_lods": lods,
+        "status": "ready" if analysis["shape_count"] else "analysis_only",
+        "write_supported": has_mesh,
+        "note": ("apply the explicit simplify_collision recipe operation; "
+                 "render geometry is never changed"),
     }
 
 

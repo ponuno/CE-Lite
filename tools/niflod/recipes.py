@@ -131,6 +131,11 @@ def _apply_operations(model: Model, operations: list[dict]) -> tuple[Model, list
             current, stats = merge_materials(current, params)
             log.append({"type": kind, "settings": params,
                         "status": "applied", "stats": stats})
+        elif kind == "simplify_collision":
+            from .collision_write import apply_collision_settings
+            current, stats = apply_collision_settings(current, op)
+            log.append({"type": kind, "settings": stats["settings"],
+                        "status": "pending_export", "stats": stats})
         elif kind == "remove_hidden_geometry":
             log.append({"type": kind, "settings": settings,
                         "status": "skipped",

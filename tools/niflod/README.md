@@ -8,7 +8,8 @@ validation, export and recipes. It never picks a candidate on its own.
 It reuses the repository's Gamebryo reader (`tools/assets/nif.py`) and writes
 optimized meshes back into a copy of the original NIF by replacing only the
 `NiTriShapeData` / `NiTriStripsData` blocks. Shaders, materials, node hierarchy,
-collision, animation and LOD links are copied byte-for-byte.
+collision, animation and LOD links are copied byte-for-byte unless an explicit
+`atlas_uv` or `simplify_collision` recipe operation asks otherwise.
 
 ## Requirements
 
@@ -211,7 +212,8 @@ py -3.13 tools/niflod/converter.py collision model.nif --out out/collision.json
 
 `plan` is deterministic: it proposes operations and rationale, not a final
 decision. `materials` reports batches/near-duplicates/alpha modes. `collision`
-reports bhk cost and collision-LOD policy; collision NIF patching is not enabled.
+reports bhk cost and a near/mid/far collision-LOD policy; writing is opt-in via
+the `simplify_collision` recipe operation.
 
 ## External agent API
 
@@ -394,6 +396,31 @@ identical full state (it is a bookkeeping/HLOD step, not a texture edit).
 `material_analysis.atlas_groups` lists compatible textures before building an
 atlas.
 
+### Collision LOD operation
+
+Collision is independent from the render mesh and only changes when a recipe
+says so:
+
+```json
+{"type": "simplify_collision",
+ "settings": {"mode": "box", "max_triangles": 500}}
+```
+
+- `mode: "box"` rebuilds the packed collision mesh as an 8-vertex box;
+  `mode: "simplified_mesh"` runs QEM with `ratio` (default `0.5`) and
+  `preserve_bbox`; `mode: "keep"` is a no-op.
+- `max_triangles` skips the operation when the source collision is already
+  small enough.
+- Only `hkPackedNiTriStripsData` is rewritten. The surrounding
+  `bhkPackedNiTriStripsShape`, rigid body transform, Havok scale, filter and
+  material are preserved.
+- A stale MOPP tree is bypassed by re-pointing the rigid body at the packed
+  shape; the old MOPP block stays in the file unreferenced.
+- The exporter re-parses the result and rejects degenerate collision; render
+  geometry, shaders and the source file are untouched.
+- Converting the block type to a real `bhkBoxShape`/`bhkConvexVerticesShape`
+  block is not implemented yet; the box LOD is a packed mesh.
+
 ## Layout
 
 ```
@@ -401,6 +428,8 @@ tools/niflod/
   importer.py     NIF -> normalized Model
   model.py        Model/MeshData/Material + npz cache + hashes
   optimizer.py    attribute-aware QEM, vertex-cache reorder
+  atlas_uv.py     atlas_uv/merge_materials recipe operations
+  collision_write.py  packed collision LOD writer + MOPP bypass
   exporter.py     patch NiTriShapeData/NiTriStripsData in a NIF copy
   renderer.py     fixed-camera software renderer + difference
   metrics.py      counts and render/attribute errors
@@ -426,7 +455,8 @@ tools/niflod/
 
 - Static `NiTriShape` / `NiTriStrips` only. Skinned meshes are rejected with a
   clear error; characters/creatures are out of scope.
-- Collision is not edited (references and blocks are preserved).
+- Collision is copied byte-for-byte unless `simplify_collision` is present;
+  only packed triangle-strip collision data is rewritten.
 - Hidden-geometry removal is camera-sampling based, not PVS/occlusion; it is
   conservative and skips alpha-test/blend meshes.
 - HLOD exports a standalone static NIF/OBJ; it does not create BSA/LOD links or
@@ -436,7 +466,9 @@ tools/niflod/
 - Asset Graph scans loose files by default; `--include-bsa` indexes archives,
   but BSA entries are hashed only with `--hash-bsa` and are not extracted or
   rewritten in place.
-- Collision output is analysis/policy only; bhk rewriting is not implemented.
+- Collision output is analysis/policy by default. `simplify_collision` can
+  rewrite/rebuild `hkPackedNiTriStripsData`; box/convex block-type conversion
+  and MOPP rebuilding are not implemented.
 - Batch `generate-candidates` is intentionally limited; run it on hotspots, not
   blindly on a whole game.
 - Textures are optional for rendering. Without a game folder, renders use flat

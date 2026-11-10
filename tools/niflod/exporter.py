@@ -174,6 +174,11 @@ def patch_nif(source_bytes: bytes, model: Model) -> bytes:
         patches[idx] = _serialize_data(block, mesh)
     patches.update(_texture_rewrite_patches(
         nif, source_bytes, model.metadata.get("texture_rewrites") or {}))
+    collision_lod = model.metadata.get("collision_lod")
+    if collision_lod:
+        from .collision_write import patch_collision
+        collision = patch_collision(source_bytes, collision_lod)
+        patches.update(collision.get("patches") or {})
 
     # Patch block sizes in the header, keep everything before the first block.
     header = bytearray(source_bytes[:nif.blocks[0].offset])
@@ -228,10 +233,24 @@ def export_model(model: Model, source_path: str, out_path: str) -> dict:
         f.write(data)
     check = nif_mod.NifFile(data)
     scene = check.scene()
-    return {
+    result = {
         "output": os.path.abspath(out_path),
         "bytes": len(data),
         "meshes": len(scene.meshes),
         "triangles": sum(len(m.indices) // 3 for m in scene.meshes),
         "vertices": sum(len(m.vertices) for m in scene.meshes),
     }
+    collision_lod = model.metadata.get("collision_lod")
+    if collision_lod:
+        from .collision_write import patch_collision
+        collision = patch_collision(source, collision_lod)
+        shapes = check.collision_shapes()
+        result["collision"] = {
+            "status": collision.get("status"),
+            "mode": collision_lod.get("mode", "box"),
+            "triangles": sum(len(shape.indices) // 3 for shape in shapes),
+            "vertices": sum(len(shape.vertices) for shape in shapes),
+            "shapes": len(shapes),
+            "mopp_bypassed": collision.get("mopp_bypassed", []),
+        }
+    return result

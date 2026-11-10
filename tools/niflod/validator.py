@@ -45,6 +45,24 @@ def nif_health(path: str) -> dict:
         scene = nif.scene()
         skinned = [b.type for b in nif.blocks
                    if "Skin" in b.type and "Instance" in b.type]
+        try:
+            shapes = nif.collision_shapes()
+            degenerate = 0
+            for shape in shapes:
+                idx = shape.indices
+                for i in range(0, len(idx), 3):
+                    tri = idx[i:i + 3]
+                    if len(tri) == 3 and len(set(tri)) < 3:
+                        degenerate += 1
+            collision = {
+                "shapes": len(shapes),
+                "types": sorted({shape.type for shape in shapes}),
+                "triangles": sum(len(shape.indices) // 3 for shape in shapes),
+                "vertices": sum(len(shape.vertices) for shape in shapes),
+                "degenerate": degenerate,
+            }
+        except Exception as exc:  # noqa: BLE001
+            collision = {"error": str(exc)}
         result.update({
             "ok": True,
             "bytes": len(data),
@@ -56,6 +74,7 @@ def nif_health(path: str) -> dict:
             "textures": list(scene.textures),
             "unsupported_properties": dict(scene.unsupported_properties),
             "skinned": skinned,
+            "collision": collision,
         })
         if skinned:
             result["warnings"].append("skinned meshes are present")
@@ -186,6 +205,15 @@ def validate_exported(exported_path: str, optimized: Model,
     tex_b = sorted(set((m.texture or "", m.normal_texture or "")
                        for m in reloaded.materials))
     check("textures_preserved", tex_a == tex_b, tex_b, tex_a)
+    collision_lod = optimized.metadata.get("collision_lod")
+    if collision_lod:
+        collision = health.get("collision", {})
+        check("collision_present", collision.get("shapes", 0) > 0,
+              collision.get("shapes", 0), ">=1")
+        check("collision_triangles", collision.get("triangles", 0) > 0,
+              collision.get("triangles", 0), ">0")
+        check("collision_degenerate", collision.get("degenerate", 0) == 0,
+              collision.get("degenerate", 0), 0)
     check("uv_preserved",
           all((a.uvs is None) == (b.uvs is None)
               for a, b in zip(optimized.meshes, reloaded.meshes)), True, True)

@@ -23,8 +23,14 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
   UV-seam check; `merge_materials`, `material_analysis.atlas_groups` и
   draw-call метрики по material state. Осталось прогнать приёмку на 3–5
   реальных объектах и связать атлас с HLOD.
-- **Следующий milestone — завершить M2**, затем M3 (collision LOD), если не
-  решено иначе.
+- **M3 — в основном сделано**: `collision_write.py` читает/пишет
+  `hkPackedNiTriStripsData`, строит box и simplified-mesh collision LOD,
+  сохраняет transform/Havok scale/filter/material, обходит stale MOPP, есть
+  операция рецепта `simplify_collision` и проверки в validator. Осталось:
+  реальные `bhkBoxShape`/`bhkConvexVerticesShape` блоки, перестройка MOPP,
+  отдельный `collision_recipe.json` и проверка в игре.
+- **Следующий milestone — завершить M3 или начать M4** (skinning/animation
+  LOD), в зависимости от приоритета.
 
 ## 1. Где мы сейчас
 
@@ -50,7 +56,7 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     42 OK
+tools/niflod/tests                     47 OK
 tools/niflod/texture/tests             18 OK
 ```
 
@@ -122,7 +128,7 @@ tools/niflod/texture/tests             18 OK
 draw calls; NIF открывается; UV/текстуры не ломаются; есть recipe-операция
 `atlas_uv` с хэшем.
 
-### M3. Collision LOD: запись, не только анализ (4–6 дней)
+### M3. Collision LOD: запись, не только анализ (4–6 дней) — в основном сделано
 
 Сейчас `collision.py` только читает bhk.
 
@@ -200,15 +206,14 @@ skin partitions валидны; LOD-политика применяется де
 
 ### Collision
 
-`nif.py` уже умеет читать `bhkPackedNiTriStripsData`, но не писать. Для записи
-нужно сохранить:
-- block type и размеры;
-- Havok scale;
-- subparts (filter, vertex count, material);
-- welding info (если не используется — 0);
-- transform из `bhkRigidBodyT`.
-
-Не менять collision, если в recipe нет явной операции.
+`nif.py` читает `hkPackedNiTriStripsData`, `collision_write.py` пишет его
+обратно. Сохраняются Havok scale, subpart filter/material, welding info (0) и
+transform из `bhkRigidBodyT`. При изменении треугольников старый MOPP
+становится невалидным, поэтому rigid body переключается напрямую на packed
+shape, а MOPP-блок остаётся неиспользованным. Не менять collision, если в
+recipe нет явной операции `simplify_collision`. Следующие шаги: настоящие
+`bhkBoxShape`/`bhkConvexVerticesShape` блоки, перестройка MOPP и проверка
+NIF в игре.
 
 ### Atlas и UV
 

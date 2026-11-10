@@ -97,7 +97,8 @@ def make_model(mesh: MeshData | None = None, source: str = "grid.nif") -> Model:
 
 def make_nif(mesh: MeshData | None = None, strips: bool = False,
              texture: str | None = None,
-             normal_texture: str | None = None) -> bytes:
+             normal_texture: str | None = None,
+             collision: bool = False) -> bytes:
     mesh = mesh or make_grid()
     pos = np.asarray(mesh.positions, dtype="<f4")
     nrm = np.asarray(mesh.normals, dtype="<f4")
@@ -160,6 +161,38 @@ def make_nif(mesh: MeshData | None = None, strips: bool = False,
             _sized(name) for name in names)
         blocks += [shader, texset]
         types += ["BSShaderPPLightingProperty", "BSShaderTextureSet"]
+
+    if collision:
+        base = len(blocks)
+        data_i, shape_i, mopp_i, body_i, col_i = (
+            base, base + 1, base + 2, base + 3, base + 4)
+        grid = make_grid(4, size=10.0)
+        centered = np.asarray(grid.positions, dtype=np.float64) - (5.0, 5.0, 0.0)
+        verts = [(float(x), float(y), float(z))
+                 for x, y, z in (centered / 7.0)]
+        faces = [(int(a), int(b), int(c), 0) for a, b, c in grid.triangles]
+        packed = bytearray(struct.pack("<I", len(faces)))
+        for a, b, c, weld in faces:
+            packed += struct.pack("<HHHH", a, b, c, weld)
+        packed += struct.pack("<I", len(verts)) + b"\x00"
+        for x, y, z in verts:
+            packed += struct.pack("<3f", x, y, z)
+        packed += struct.pack("<H", 1)
+        packed += struct.pack("<BBHII", 1, 0, 0, len(verts), 12)
+        shape_block = (struct.pack("<I", 0) + b"\x00" * 4
+                       + struct.pack("<f", 0.1) + b"\x00" * 4
+                       + struct.pack("<4f", 1, 1, 1, 0)
+                       + struct.pack("<f", 0.1)
+                       + struct.pack("<4f", 1, 1, 1, 0)
+                       + struct.pack("<i", data_i))
+        mopp = (struct.pack("<I", shape_i) + b"\x00" * 12
+                + struct.pack("<f", 1.0) + struct.pack("<I", 0)
+                + struct.pack("<4f", 0, 0, 0, 1))
+        body = struct.pack("<I", mopp_i) + b"\x00" * 80
+        coll = b"\x00" * 6 + struct.pack("<I", body_i)
+        blocks += [bytes(packed), shape_block, mopp, body, coll]
+        types += ["hkPackedNiTriStripsData", "bhkPackedNiTriStripsShape",
+                  "bhkMoppBvTreeShape", "bhkRigidBodyT", "bhkCollisionObject"]
 
     out = bytearray()
     out += b"Gamebryo File Format, Version 20.2.0.7\n"

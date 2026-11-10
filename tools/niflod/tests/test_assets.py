@@ -22,6 +22,7 @@ from niflod.asset_tool import optimize_inputs, validate_inputs  # noqa: E402
 from niflod.atlas_uv import (AtlasUVError, apply_atlas_uv,  # noqa: E402
                              merge_materials)
 from niflod.collision import analyze_collision, suggest_collision  # noqa: E402
+from niflod.collision_write import patch_collision  # noqa: E402
 from niflod.exporter import export_model  # noqa: E402
 from niflod.importer import import_nif  # noqa: E402
 from niflod.material_analysis import analyze_materials  # noqa: E402
@@ -33,6 +34,7 @@ from niflod.profiling import profile_graph  # noqa: E402
 from niflod.recipes import (apply_recipe, apply_recipe_file, load_profile,  # noqa: E402
                             make_recipe)
 from niflod.texture.dds_write import write_dds  # noqa: E402
+from niflod.validator import validate_exported  # noqa: E402
 
 
 def _texture(path):
@@ -156,6 +158,85 @@ class AssetGraphTests(unittest.TestCase):
                        if n["kind"] == "texture")
         self.assertEqual(texture["used_by_models"], [model["path"]])
         self.assertEqual(texture["meta"]["width"], 16)
+
+
+class CollisionWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.source = helpers.write_nif(
+            os.path.join(self.temp.name, "m0.nif"), collision=True)
+
+    def test_box_lod_reduces_collision_and_bypasses_mopp(self):
+        before = analyze_collision(self.source)
+        self.assertEqual(before["triangles"], 32)
+        with open(self.source, "rb") as f:
+            source = f.read()
+        report = patch_collision(source, {"mode": "box"})
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["shapes"][0]["after"]["triangles"], 12)
+        self.assertTrue(report["mopp_bypassed"])
+        model = import_nif(self.source)
+        model.metadata["collision_lod"] = {"mode": "box"}
+        out = os.path.join(self.temp.name, "box.nif")
+        exported = export_model(model, self.source, out)
+        self.assertEqual(exported["collision"]["triangles"], 12)
+        self.assertEqual(exported["collision"]["shapes"], 1)
+        after = analyze_collision(out)
+        self.assertEqual(after["triangles"], 12)
+        self.assertEqual(after["shape_count"], before["shape_count"])
+        self.assertEqual(exported["triangles"], model.triangle_count)
+        with open(self.source, "rb") as f:
+            self.assertEqual(f.read(), source)
+
+    def test_simplified_mesh_lod(self):
+        with open(self.source, "rb") as f:
+            source = f.read()
+        report = patch_collision(source, {"mode": "simplified_mesh",
+                                          "ratio": 0.4})
+        self.assertEqual(report["status"], "ok")
+        after = report["shapes"][0]["after"]
+        self.assertLess(after["triangles"], 32)
+        self.assertGreater(after["triangles"], 0)
+        self.assertEqual(after["subparts"], 1)
+
+    def test_threshold_keeps_collision(self):
+        with open(self.source, "rb") as f:
+            source = f.read()
+        report = patch_collision(source, {"mode": "box",
+                                          "max_triangles": 500})
+        self.assertEqual(report["status"], "unchanged")
+        self.assertEqual(report["patches"], {})
+
+    def test_collision_policy_lods(self):
+        analysis = analyze_collision(self.source)
+        suggestion = suggest_collision(analysis)
+        self.assertEqual(suggestion["status"], "ready")
+        self.assertTrue(suggestion["write_supported"])
+        self.assertEqual([lod["mode"] for lod in suggestion["recommended_lods"]],
+                         ["keep", "simplified_mesh", "box"])
+
+    def test_recipe_collision_operation_and_validation(self):
+        model = import_nif(self.source)
+        recipe = make_recipe(
+            model, "static_prop", load_profile("static_prop"),
+            [{"type": "simplify_collision",
+              "settings": {"mode": "box", "max_triangles": 0}}],
+            {"triangles_before": 128, "triangles_after": 128},
+            {"status": "pending"})
+        path = os.path.join(self.temp.name, "collision.recipe.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(recipe, f)
+        out = os.path.join(self.temp.name, "recipe_out")
+        report = apply_recipe_file(self.source, path, out)
+        self.assertEqual(report["status"], "passed", report)
+        self.assertEqual(report["output"]["collision"]["triangles"], 12)
+        exported = os.path.join(out, "m0.nif")
+        validation = validate_exported(exported, import_nif(exported))
+        self.assertEqual(validation["status"], "passed", validation)
+        health = validation["health"]
+        self.assertEqual(health["collision"]["triangles"], 12)
+        self.assertEqual(health["collision"]["degenerate"], 0)
 
 
 class AtlasUVTests(unittest.TestCase):

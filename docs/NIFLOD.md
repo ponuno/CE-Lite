@@ -18,7 +18,7 @@
 | 2. Импорт NIF | готово для FNV/FO3 `20.2.0.7` | `importer.py`, `tools/assets/nif.py` |
 | 3. Классификация | эвристика-подсказка | `agent_api.classify` |
 | 4. Attribute-aware QEM | готово | `optimizer.py` |
-| 5. Bethesda-данные | материалы/шейдеры/UV/цвета/нормали/тангесы/ноды/коллизия сохраняются | `exporter.py` |
+| 5. Bethesda-данные | материалы/шейдеры/UV/цвета/нормали/тангесы/ноды сохраняются; коллизия — только по `simplify_collision` | `exporter.py` |
 | 6. LOD-система | screen-space policy + hysteresis, LOD0–LOD3, `export-lods` | `lod.py`, `recipes.py` |
 | 7. Рендерер | 9 камер, все режимы, difference, HTML viewer/gallery | `renderer.py`, `viewer.py` |
 | 8. Метрики | triangle/vertex/material/vertex buffer/silhouette/normal/UV/bbox/area/draw-call | `metrics.py` |
@@ -26,12 +26,13 @@
 | 10. Логика агента | **не входит**: внешняя модель выбирает; есть `candidates` без выбора победителя | `agent_api.py` |
 | 11. Персонажи | policy-only (bone/partition/animation budgets); skinning-aware decimation — вне v1 | `character_lod.py` |
 | 12. Скрытая геометрия | camera-sampling удаление, alpha-меши пропускаются | `visibility.py` |
-| 13. Render optimization | vertex-cache reorder, material batches/HLOD, impostors | `optimizer.py`, `hlod.py`, `impostor.py` |
+| 13. Render optimization | vertex-cache reorder, material batches/HLOD, atlas_uv, impostors | `optimizer.py`, `hlod.py`, `atlas_uv.py`, `impostor.py` |
 | 14–17. Рецепты/повтор/кэш | apply/verify/export-lods, hash mismatch — жёсткая ошибка | `recipes.py` |
 | 18. Распространение | рецепты без абсолютных путей; ассеты не пишутся | — |
 | 19. Версионирование | версии рецепта/инструмента + предупреждение | `recipes.version_warnings` |
-| 20. Валидация | NIF health, re-import, материал/UV/bbox/текстуры/hash | `validator.py` |
+| 20. Валидация | NIF health, re-import, материал/UV/bbox/текстуры/collision/hash | `validator.py` |
 | 21. Проверка в игре | ручной шаг, `require_game_test: true` | — |
+| 22. Collision LOD | packed mesh box/simplified, MOPP bypass; bhkBoxShape conversion — нет | `collision_write.py` |
 
 Ключевое в оптимизаторе:
 
@@ -58,7 +59,7 @@
 | T7. Super-resolution | не реализовано (внешний отдельный режим) | — |
 | T8. Сжатие | BC1/BC2/BC3/BC5 + uncompressed RGBA, полный mip chain | `texture/dds_write.py` |
 | T9. Mipmaps | semantic-aware, alpha coverage/luminance/normal length stats | `texture/resize.py` |
-| T10. Atlas | shelf packer + `uv_scale`/`uv_offset` JSON; UV rewrite — на стороне модели | `texture/atlas.py` |
+| T10. Atlas | shelf packer + `atlas_mapping.json`; `atlas_uv` переписывает UV и `BSShaderTextureSet` | `texture/atlas.py`, `atlas_uv.py` |
 | T11. Качество | pixel/PSNR/SSIM/alpha/normal/luminance/VRAM/OCR/file size | `texture/metrics.py` |
 | T12. JSON API | `api` | `texture/api.py` |
 | T13. Рецепты | `texture_recipe.json`, полный набор полей | `texture/recipes.py` |
@@ -165,5 +166,7 @@ python -B -m unittest discover -s tools/assets
    через API, инструмент проверит пиксельную ошибку и (при OCR) строку.
 10. **Asset Graph** — `--include-bsa` индексирует архивы, но BSA-записи
     хэшируются только с `--hash-bsa` и не извлекаются автоматически.
-11. **Collision** — анализ и policy; запись bhk collision-LOD в NIF не
-    реализована.
+11. **Collision** — `simplify_collision` переписывает
+    `hkPackedNiTriStripsData` (box/simplified mesh) и обходит stale MOPP;
+    конвертация в `bhkBoxShape`/`bhkConvexVerticesShape` и перестройка MOPP
+    не реализованы.
