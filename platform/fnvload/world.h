@@ -13,9 +13,12 @@ extern "C" {
 #endif
 
 #define WORLD_NEAR_RADIUS 1
-#define WORLD_LOD_RADIUS 0
+/* LOD blocks are 4x4 cells.  Radius 2 keeps a 20x20-cell carpet resident so
+ * the horizon stays filled even without fog; the blocks are cheap (~25 KiB
+ * each at 24 bytes/vertex). */
+#define WORLD_LOD_RADIUS 2
 #define WORLD_MAX_RESIDENT 32
-#define WORLD_MAX_LOD 16
+#define WORLD_MAX_LOD 32
 
 /* Per-cell world catalog (W5M1, see tools/assets/world_index.py). */
 typedef struct
@@ -36,6 +39,8 @@ typedef struct
 {
     bool loaded;
     bool failed;
+    bool loading;       /* incremental load in progress; not drawn yet */
+    bool lod_file;      /* ring cell loaded from cells/<gx>_<gy>.lod.f3m */
     int gx, gy;
     F3mCell meta;
     F3mCell render;
@@ -71,6 +76,8 @@ int world_center_gy(void);
 
 /* Streaming: unload far cells and load at most one new cell per call. */
 void world_update(const float eye[3]);
+/* frametrace.txt enables per-pass GPU syncs/lines for hardware hang triage. */
+bool world_trace_enabled(void);
 void world_draw(C3D_RenderTarget* target, const float eye[3],
                 float yaw_deg, float pitch_deg);
 
@@ -79,6 +86,10 @@ const G5mCell* world_find_cell(int gx, int gy);
 
 /* Free-fly mode for assets/streaming tests (worldonly.txt). */
 int world_run(const char* dir, int max_frames);
+
+/* Force .game collision loading on/off.  Free-fly keeps it off while
+ * streaming and turns it on only to snap the spawn onto the terrain. */
+void world_set_game_data(bool enabled);
 
 #ifdef __cplusplus
 }

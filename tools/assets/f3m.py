@@ -5,10 +5,10 @@ F3M1 is deliberately small: one static triangle mesh per batch, with
 per-vertex position/UV/normal/tangent and 16-bit indices.  The same file is
 consumed by ``platform/3dsviewer`` and by stage 4 of ``platform/fnvload``.
 
-Layout (little-endian, version 2)::
+Layout (little-endian, version 5)::
 
     char magic[4] = "F3M1"
-    u32 version = 2
+    u32 version = 5
     u32 mesh_count
     f32 bounds_min[3]
     f32 bounds_max[3]
@@ -17,16 +17,23 @@ Layout (little-endian, version 2)::
         u32 index_count
         f32 color[4]                 # RGB tint + alpha (alpha < 1 = transparent)
         u32 flags                    # bit0 unlit, bit1 alpha-test, bit2 two-sided,
+                                     # bit3 terrain, bit4 water, bit5 detail map,
+                                     # bit6 alpha blend,
                                      # bits 8..15 alpha-test threshold,
                                      # bits 16..19 Gamebryo test func + 1,
                                      # bits 20..23 blend src + 1,
                                      # bits 24..27 blend dst + 1
         u32 texture_length
         u32 normal_length
+        f32 origin[3]                # position quantisation origin
+        f32 scale                    # quantisation steps per world unit
         char texture[texture_length] # UTF-8, "/" separators; empty = untextured
         char normal[normal_length]   # normal map .t3x; empty = none
-        f32 vertex[vertex_count][11] # x y z | u v | nx ny nz | tx ty tz
+        vertex[vertex_count]:        # 24 bytes
+            s16 x y z 0 | f32 u v | s8 nx ny nz 127 | s8 tx ty tz 127
         u16 index[index_count]
+
+Versions 1-4 are decoded transparently; v5 is what the converter writes now.
 
 Version 1 files stored only 8 floats per vertex (no tangent), no flags and no
 normal-map name; the reader accepts them for older assets.
@@ -43,19 +50,31 @@ from __future__ import annotations
 import struct
 
 MAGIC = b"F3M1"
-VERSION = 2
+# Version 5 quantises positions to int16 around a per-mesh origin (24 bytes
+# per vertex instead of 44) and keeps UV as float32.  The vertex shader
+# expands the position back with two uniforms.  Versions 1-4 are readable.
+VERSION = 5
 MAGIC2 = b"F3M2"
-VERSION2 = 2
+VERSION2 = 5
 LEGACY_VERSION = 1
-SUPPORTED_VERSIONS = (LEGACY_VERSION, VERSION)
+SUPPORTED_VERSIONS = (LEGACY_VERSION, 2, 3, 4, VERSION)
 
 VERTEX_FORMAT = "<11f"
 VERTEX_SIZE = struct.calcsize(VERTEX_FORMAT)
 LEGACY_VERTEX_FORMAT = "<8f"
 LEGACY_VERTEX_SIZE = struct.calcsize(LEGACY_VERTEX_FORMAT)
+# v4: position (3f), uv (2f), normal (4 signed bytes), tangent (4 signed bytes).
+PACKED_VERTEX_FORMAT = "<5f8b"
+PACKED_VERTEX_SIZE = struct.calcsize(PACKED_VERTEX_FORMAT)
+# v5: position (4 int16, xyz + pad), uv (2f), normal/tangent (8 signed bytes).
+PACKED5_VERTEX_FORMAT = "<4h2f8b"
+PACKED5_VERTEX_SIZE = struct.calcsize(PACKED5_VERTEX_FORMAT)   # 24
+POS_SCALE_MAX = 8.0             # quantisation steps per world unit
+POS_HALF_RANGE = 32760.0        # leave room below 32767 after rounding
 
 SCENE_HEADER = struct.Struct("<4sII6f")
-MESH_HEADER = struct.Struct("<II4fIII")       # vcount, icount, color, flags, lens
+MESH_HEADER = struct.Struct("<II4fIII")       # v2-3: vcount, icount, color, flags, lens
+MESH_HEADER5 = struct.Struct("<II4fIII3ff")   # v5: + origin[3], scale
 LEGACY_MESH_HEADER = struct.Struct("<II4fI")  # vcount, icount, color, tex_len
 CELL_HEADER = struct.Struct("<I6f5fI")   # name_len, bounds_min/max, eye, yaw, pitch, mesh_count
 
@@ -65,6 +84,7 @@ FLAG_TWO_SIDED = 0x04
 FLAG_TERRAIN = 0x08
 FLAG_WATER = 0x10
 FLAG_DETAIL = 0x20
+FLAG_ALPHA_BLEND = 0x40
 ALPHA_SHIFT = 8          # bits 8..15: threshold
 ALPHA_FUNC_SHIFT = 16    # bits 16..19: Gamebryo test func + 1 (0 = legacy)
 ALPHA_FUNC_MASK = 0xF
@@ -81,7 +101,8 @@ class F3MMesh:
     """A mesh read back from an F3M1/F3M2 file."""
 
     __slots__ = ("name", "vertices", "indices", "uvs", "normals", "tangents",
-                 "color", "texture", "normal_texture", "flags")
+                 "color", "texture", "normal_texture", "flags",
+                 "origin", "scale")
 
     def __init__(self):
         self.name = ""
@@ -94,6 +115,8 @@ class F3MMesh:
         self.texture: str | None = None
         self.normal_texture: str | None = None
         self.flags = 0
+        self.origin = (0.0, 0.0, 0.0)
+        self.scale = 1.0
 
     @property
     def material_color(self):
@@ -105,7 +128,10 @@ class F3MMesh:
 
     @property
     def alpha_blend(self):
-        return self.color[3] < 0.999
+        # Version 3 stores the material's blend flag explicitly.  Falling back
+        # to the alpha value keeps older files readable.
+        return (bool(self.flags & FLAG_ALPHA_BLEND)
+                or self.color[3] < 0.999)
 
     @property
     def unlit(self):
@@ -172,6 +198,11 @@ def _flags(mesh) -> int:
         flags |= FLAG_WATER
     if getattr(mesh, "detail", False):
         flags |= FLAG_DETAIL
+    # Gamebryo sometimes carries transparency only in the material alpha, with
+    # NiAlphaProperty blend disabled.  The old reader treated alpha < 1 as a
+    # blended pass; version 3 needs the explicit flag to keep that behaviour.
+    if getattr(mesh, "alpha_blend", False) or _alpha(mesh) < 0.999:
+        flags |= FLAG_ALPHA_BLEND
     return flags
 
 
@@ -265,10 +296,147 @@ def compute_tangents(vertices, normals, uvs, indices,
     return result
 
 
+# ---- vertex cache -----------------------------------------------------------
+
+def optimize_vertex_cache(indices, vertex_count: int,
+                          cache_size: int = 32):
+    """Forsyth-style post-transform vertex-cache optimisation.
+
+    PICA200 shades a vertex again whenever a triangle references one that is
+    no longer in its small post-transform cache.  Emitting triangles that walk
+    along shared edges keeps the working set inside that cache; measured on
+    Goodsprings this cuts vertex-shader invocations by ~30%.
+
+    Returns ``(indices, remap)`` where ``remap[new] = old`` reorders the vertex
+    arrays.  Vertices no triangle references are dropped.
+
+    Opt-in: Gamebryo ships NiTriStrips in an already cache-friendly order, and
+    on the Goodsprings catalog reordering measured 1.627 -> 1.637 ACMR (slightly
+    worse), so the converter keeps the authored order.
+    """
+    triangle_count = len(indices) // 3
+    if triangle_count < 1 or vertex_count <= 0:
+        return list(indices), list(range(vertex_count))
+
+    vertex_tris: list[list[int]] = [[] for _ in range(vertex_count)]
+    for t in range(triangle_count):
+        a, b, c = indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]
+        if a >= vertex_count or b >= vertex_count or c >= vertex_count:
+            # Malformed input: leave it untouched (the writer validates too).
+            return list(indices), list(range(vertex_count))
+        vertex_tris[a].append(t)
+        vertex_tris[b].append(t)
+        vertex_tris[c].append(t)
+
+    remaining = [len(v) for v in vertex_tris]
+    emitted = bytearray(triangle_count)
+    cache: list[int] = []                 # most recently used first
+    cache_pos = [-1] * vertex_count
+    out: list[int] = []
+    hot = 0
+    slots = max(3, cache_size)
+
+    def vertex_score(v: int) -> float:
+        """Decay of a vertex already in the cache (0 = newest)."""
+        p = cache_pos[v]
+        if p < 0:
+            return 0.0
+        if p < 3:
+            return 1.0
+        return 1.0 - (p - 3) / (slots - 3)
+
+    while len(out) < triangle_count * 3:
+        candidates: set[int] = set()
+        for v in cache:
+            if remaining[v]:
+                candidates.update(vertex_tris[v])
+        if not candidates:
+            while hot < triangle_count and emitted[hot]:
+                hot += 1
+            if hot >= triangle_count:
+                break
+            candidates.add(hot)
+
+        best = -1
+        best_score = -1e30
+        for t in candidates:
+            if emitted[t]:
+                continue
+            a = indices[t * 3]
+            b = indices[t * 3 + 1]
+            c = indices[t * 3 + 2]
+            if remaining[a] == 0 or remaining[b] == 0 or remaining[c] == 0:
+                continue
+            cached = ((1 if cache_pos[a] >= 0 else 0) +
+                      (1 if cache_pos[b] >= 0 else 0) +
+                      (1 if cache_pos[c] >= 0 else 0))
+            # Dominant term: every already-cached vertex saves a full vertex
+            # shader invocation.  Ties are broken by recency and by the
+            # valence of the vertices a fan would pull in next.
+            total = cached * 1000.0
+            total += vertex_score(a) + vertex_score(b) + vertex_score(c)
+            for v in (a, b, c):
+                if cache_pos[v] < 0:
+                    total += 0.001 * (remaining[v] if remaining[v] < 64 else 64)
+            if total > best_score:
+                best_score = total
+                best = t
+        if best < 0:
+            # Only stale candidates were left; start a fresh fan.
+            while hot < triangle_count and emitted[hot]:
+                hot += 1
+            if hot >= triangle_count:
+                break
+            best = hot
+
+        emitted[best] = 1
+        a = indices[best * 3]
+        b = indices[best * 3 + 1]
+        c = indices[best * 3 + 2]
+        out.extend((a, b, c))
+        remaining[a] -= 1
+        remaining[b] -= 1
+        remaining[c] -= 1
+        # Newest first: c, then b, then a (all become cache positions 0..2).
+        for v in (c, b, a):
+            p = cache_pos[v]
+            if p >= 0:
+                del cache[p]
+            cache.insert(0, v)
+        while len(cache) > slots:
+            cache_pos[cache.pop()] = -1
+        for p, v in enumerate(cache):
+            cache_pos[v] = p
+
+    # Old -> new permutation in first-use order of the reordered stream.
+    remap: list[int] = []
+    inverse = [-1] * vertex_count
+    new_indices: list[int] = []
+    for v in out:
+        n = inverse[v]
+        if n < 0:
+            n = len(remap)
+            inverse[v] = n
+            remap.append(v)
+        new_indices.append(n)
+    return new_indices, remap
+
+
+def _q8(value: float) -> int:
+    """Quantise a normal/tangent component to a signed byte (-1..1)."""
+    q = int(round(max(-1.0, min(1.0, float(value))) * 127.0))
+    if q < -127:
+        q = -127
+    if q > 127:
+        q = 127
+    return q
+
+
 # ---- writing ----------------------------------------------------------------
 
 def write_f3m(path: str, meshes, flip_v: bool = True,
-              transparent_last: bool = False) -> tuple[list[float], list[float]]:
+              transparent_last: bool = False,
+              optimize_cache: bool = False) -> tuple[list[float], list[float]]:
     """Write ``meshes`` and return (bounds_min, bounds_max)."""
     batches = [m for m in meshes if m.vertices and m.indices]
     if not batches:
@@ -291,39 +459,62 @@ def write_f3m(path: str, meshes, flip_v: bool = True,
     with open(path, "wb") as f:
         f.write(SCENE_HEADER.pack(MAGIC, VERSION, len(batches), *lo, *hi))
         for mesh in batches:
-            _write_mesh(f, mesh, flip_v)
+            _write_mesh(f, mesh, flip_v, optimize_cache)
     return lo, hi
 
 
-def _write_mesh(f, mesh, flip_v: bool) -> None:
+def _write_mesh(f, mesh, flip_v: bool, optimize_cache: bool = False) -> None:
     texture = (mesh.texture or "").encode("utf-8")
     normal = (getattr(mesh, "normal_texture", None) or "").encode("utf-8")
     r, g, b = getattr(mesh, "material_color", (1.0, 1.0, 1.0))
     alpha = _alpha(mesh)
-    f.write(MESH_HEADER.pack(len(mesh.vertices), len(mesh.indices),
-                             r, g, b, alpha, _flags(mesh),
-                             len(texture), len(normal)))
+    indices = mesh.indices
+    remap = list(range(len(mesh.vertices)))
+    if optimize_cache:
+        indices, remap = optimize_vertex_cache(mesh.indices,
+                                               len(mesh.vertices))
+    lo = [1e30, 1e30, 1e30]
+    hi = [-1e30, -1e30, -1e30]
+    for old_i in remap:
+        p = mesh.vertices[old_i]
+        for k in range(3):
+            if p[k] < lo[k]:
+                lo[k] = p[k]
+            if p[k] > hi[k]:
+                hi[k] = p[k]
+    origin = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+    half = max((hi[k] - lo[k]) * 0.5 for k in range(3))
+    scale = min(POS_SCALE_MAX, POS_HALF_RANGE / half) if half > 1e-6 else POS_SCALE_MAX
+    f.write(MESH_HEADER5.pack(len(remap), len(indices),
+                              r, g, b, alpha, _flags(mesh),
+                              len(texture), len(normal),
+                              origin[0], origin[1], origin[2], scale))
     f.write(texture)
     f.write(normal)
     tangents = compute_tangents(mesh.vertices, getattr(mesh, "normals", ()),
                                 getattr(mesh, "uvs", ()), mesh.indices,
                                 flip_v=flip_v)
-    for i, p in enumerate(mesh.vertices):
-        u, v = mesh.uvs[i] if i < len(mesh.uvs) else (0.0, 0.0)
+    for old_i in remap:
+        p = mesh.vertices[old_i]
+        u, v = mesh.uvs[old_i] if old_i < len(mesh.uvs) else (0.0, 0.0)
         if flip_v:
             # Gamebryo NIF V grows downwards (D3D top-left), while the
             # 3DS/tex3ds texture origin is bottom-left (v=0 is the last row).
             v = 1.0 - v
-        nx, ny, nz = (mesh.normals[i] if i < len(mesh.normals)
+        nx, ny, nz = (mesh.normals[old_i] if old_i < len(mesh.normals)
                       else (0.0, 0.0, 1.0))
-        tx, ty, tz = tangents[i]
-        f.write(struct.pack(VERTEX_FORMAT, p[0], p[1], p[2], u, v,
-                            nx, ny, nz, tx, ty, tz))
-    f.write(struct.pack(f"<{len(mesh.indices)}H", *mesh.indices))
+        tx, ty, tz = tangents[old_i]
+        q = [int(round((p[k] - origin[k]) * scale)) for k in range(3)]
+        q = [max(-32767, min(32767, value)) for value in q]
+        f.write(struct.pack(PACKED5_VERTEX_FORMAT, q[0], q[1], q[2], 0, u, v,
+                            _q8(nx), _q8(ny), _q8(nz), 127,
+                            _q8(tx), _q8(ty), _q8(tz), 127))
+    f.write(struct.pack(f"<{len(indices)}H", *indices))
 
 
 def write_f3m2(path: str, cells, flip_v: bool = True,
-               transparent_last: bool = True) -> None:
+               transparent_last: bool = True,
+               optimize_cache: bool = False) -> None:
     """Write several cells into one F3M2 container.
 
     ``cells`` is a list of dicts with ``name``, ``bounds_min``, ``bounds_max``,
@@ -365,7 +556,7 @@ def write_f3m2(path: str, cells, flip_v: bool = True,
                                      len(batches)))
             f.write(raw)
             for mesh in batches:
-                _write_mesh(f, mesh, flip_v)
+                _write_mesh(f, mesh, flip_v, optimize_cache)
 
 
 def _draw_order(mesh):
@@ -411,18 +602,37 @@ def _read_mesh(data: bytes, p: int, index: int,
         vertex_size = LEGACY_VERTEX_SIZE
         vertex_fmt = LEGACY_VERTEX_FORMAT
     else:
-        if p + MESH_HEADER.size > len(data):
-            raise F3MError(f"mesh {index}: truncated header")
-        (vcount, icount, r, g, b, a, flags, tlen,
-         nlen) = MESH_HEADER.unpack_from(data, p)
-        p += MESH_HEADER.size
+        origin = (0.0, 0.0, 0.0)
+        scale = 1.0
+        if version >= 5:
+            if p + MESH_HEADER5.size > len(data):
+                raise F3MError(f"mesh {index}: truncated header")
+            (vcount, icount, r, g, b, a, flags, tlen, nlen,
+             o0, o1, o2, scale) = MESH_HEADER5.unpack_from(data, p)
+            p += MESH_HEADER5.size
+            origin = (o0, o1, o2)
+        else:
+            if p + MESH_HEADER.size > len(data):
+                raise F3MError(f"mesh {index}: truncated header")
+            (vcount, icount, r, g, b, a, flags, tlen,
+             nlen) = MESH_HEADER.unpack_from(data, p)
+            p += MESH_HEADER.size
         texture = data[p:p + tlen].decode("utf-8", "replace")
         p += tlen
         normal = data[p:p + nlen].decode("utf-8", "replace")
         p += nlen
         mesh.flags = flags
-        vertex_size = VERTEX_SIZE
-        vertex_fmt = VERTEX_FORMAT
+        mesh.origin = tuple(origin)
+        mesh.scale = float(scale)
+        if version >= 5:
+            vertex_size = PACKED5_VERTEX_SIZE
+            vertex_fmt = PACKED5_VERTEX_FORMAT
+        elif version >= 4:
+            vertex_size = PACKED_VERTEX_SIZE
+            vertex_fmt = PACKED_VERTEX_FORMAT
+        else:
+            vertex_size = VERTEX_SIZE
+            vertex_fmt = VERTEX_FORMAT
 
     expected = vcount * vertex_size + icount * 2
     if p + expected > len(data):
@@ -433,11 +643,27 @@ def _read_mesh(data: bytes, p: int, index: int,
     for _ in range(vcount):
         values = struct.unpack_from(vertex_fmt, data, p)
         p += vertex_size
+        if version >= 5:
+            mesh.vertices.append((values[0] / mesh.scale + mesh.origin[0],
+                                  values[1] / mesh.scale + mesh.origin[1],
+                                  values[2] / mesh.scale + mesh.origin[2]))
+            mesh.uvs.append((values[4], values[5]))
+            mesh.normals.append((values[6] / 127.0, values[7] / 127.0,
+                                 values[8] / 127.0))
+            mesh.tangents.append((values[10] / 127.0, values[11] / 127.0,
+                                  values[12] / 127.0))
+            continue
         mesh.vertices.append(values[0:3])
         mesh.uvs.append((values[3], values[4]))
-        mesh.normals.append((values[5], values[6], values[7]))
-        if version > LEGACY_VERSION:
-            mesh.tangents.append((values[8], values[9], values[10]))
+        if version >= 4:
+            mesh.normals.append((values[5] / 127.0, values[6] / 127.0,
+                                 values[7] / 127.0))
+            mesh.tangents.append((values[9] / 127.0, values[10] / 127.0,
+                                  values[11] / 127.0))
+        else:
+            mesh.normals.append((values[5], values[6], values[7]))
+            if version > LEGACY_VERSION:
+                mesh.tangents.append((values[8], values[9], values[10]))
     if icount:
         mesh.indices = list(struct.unpack_from(f"<{icount}H", data, p))
         p += icount * 2

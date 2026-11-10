@@ -32,8 +32,10 @@ import io
 import json
 import math
 import os
+import shutil
 import struct
 import sys
+import traceback
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -101,6 +103,10 @@ def cell_key(gx: int, gy: int) -> str:
 def cell_paths(out: str, gx: int, gy: int):
     base = os.path.join(out, "cells", cell_key(gx, gy))
     return base + ".f3m", base + ".game", base + ".json"
+
+
+def lod_cell_path(out: str, gx: int, gy: int) -> str:
+    return os.path.join(out, "cells", cell_key(gx, gy) + ".lod.f3m")
 
 
 def lod_path(out: str, bx: int, by: int) -> str:
@@ -171,6 +177,8 @@ class TerrainEdges:
                     continue
                 z = sum(values) / len(values)
                 old = mesh.vertices[iy * GRID + ix]
+                if abs(z - old[2]) <= 0.01:
+                    continue
                 mesh.vertices[iy * GRID + ix] = (old[0], old[1], z)
                 changed += 1
         if changed:
@@ -187,6 +195,10 @@ def base_options(args) -> SimpleNamespace:
         max_refs=args.max_refs,
         max_model_triangles=args.max_model_triangles,
         max_cell_triangles=args.max_cell_triangles,
+        mesh_bin=args.mesh_bin,
+        decimate=args.decimate,
+        use_lod=False,
+        lod_drop_size=getattr(args, "lod_drop_size", 96.0),
         include_ref=[],
         signatures=args.signatures,
         radius=0.0,
@@ -204,6 +216,7 @@ def base_options(args) -> SimpleNamespace:
         report_path=None,
         model_cache={},
         texture_cache={},
+        cutout_textures_seen=set(),
         mesh_filter=None,
         bake_terrain=args.bake_terrain,
         terrain_bake_size=args.terrain_bake_size,
@@ -238,6 +251,51 @@ def cell_options(args, base, out: str, gx: int, gy: int, edges: TerrainEdges):
 
     opts.mesh_filter = mesh_filter
     return opts
+
+
+def write_cell_lod(esm, game, cell, out: str, esm_path: str, args, base,
+                   opts, scene_path: str, lod_path: str) -> None:
+    """Write the ring-cell variant using the game's authored ``_lod.nif``.
+
+    The ring cells only need a distant silhouette; near geometry stays full.
+    Terrain and water from the full cell are appended unchanged (their edges
+    are already stitched), so only props are swapped for their LOD models.
+    """
+    lod_opts = SimpleNamespace(**vars(opts))
+    lod_opts.use_lod = True
+    lod_opts.include_land = False
+    lod_opts.include_water = False
+    lod_opts.bake_terrain = False
+    lod_opts.max_cell_triangles = 0
+    lod_opts.max_model_triangles = 0
+    lod_opts.decimate = 0
+    lod_opts.scene_path = lod_path
+    lod_opts.camera_path = None
+    lod_opts.report_path = None
+    lod_opts.mesh_filter = None
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            convert_cell.convert_cell_core(esm, game, cell, out, esm_path,
+                                           lod_opts)
+    except Exception as exc:
+        # No authored LOD / conversion failed: the full scene is still a
+        # correct (if heavier) fallback for the ring.
+        errors = buffer.getvalue()
+        print(f"    lod skipped: {type(exc).__name__}: {exc}")
+        if errors.strip():
+            print("      " + errors.strip().replace("\n", "\n      "))
+        shutil.copyfile(scene_path, lod_path)
+        return
+    try:
+        full = f3m.read_f3m(scene_path)["meshes"]
+        low = f3m.read_f3m(lod_path)["meshes"]
+        ground = [m for m in full if m.terrain or m.water]
+        f3m.write_f3m(lod_path, ground + low, flip_v=False,
+                      transparent_last=False)
+    except Exception as exc:
+        print(f"    lod merge failed: {type(exc).__name__}: {exc}")
+        shutil.copyfile(scene_path, lod_path)
 
 
 # ---- per-cell game data -----------------------------------------------------
@@ -362,7 +420,7 @@ def save_json(path: str, data) -> None:
 def conversion_signature(esm_path: str, args) -> str:
     st = os.stat(esm_path)
     return json.dumps({
-        "format": 6,
+        "format": 19,         # v5 F3M + authored cell LOD
         "esm": [os.path.abspath(esm_path), st.st_size, int(st.st_mtime)],
         "bake_terrain": args.bake_terrain,
         "terrain_bake_size": args.terrain_bake_size,
@@ -372,6 +430,10 @@ def conversion_signature(esm_path: str, args) -> str:
         "max_normal": args.max_normal,
         "max_model_triangles": args.max_model_triangles,
         "max_cell_triangles": args.max_cell_triangles,
+        "mesh_bin": getattr(args, "mesh_bin", 0.0),
+        "decimate": getattr(args, "decimate", 0.0),
+        "cell_lod": not getattr(args, "no_cell_lod", False),
+        "lod_drop_size": getattr(args, "lod_drop_size", 96.0),
         "signatures": args.signatures,
         "no_land": args.no_land,
         "no_water": args.no_water,
@@ -380,23 +442,33 @@ def conversion_signature(esm_path: str, args) -> str:
     }, sort_keys=True)
 
 
+def _texture_cache_key(attr: str, raw: str, opaque: bool,
+                       fill_padding: bool = False) -> str:
+    return (f"{attr}|{'o' if opaque else 'a'}"
+            f"{'p' if fill_padding else '-'}|{raw}")
+
+
 def load_texture_cache(path: str, settings: dict, out: str) -> dict:
     data = load_json(path)
     if not data or data.get("settings") != settings:
         return {}
     cache = {}
-    for attr, entries in data.get("textures", {}).items():
-        for raw, info in entries.items():
-            rel = info.get("output")
-            if rel and os.path.isfile(os.path.join(out, *rel.split("/"))):
-                cache[(attr, raw)] = info
+    for key, info in data.get("textures", {}).items():
+        parts = key.split("|", 2)
+        if len(parts) != 3:
+            continue
+        attr, mode, raw = parts
+        rel = info.get("output")
+        if rel and os.path.isfile(os.path.join(out, *rel.split("/"))):
+            cache[(attr, raw, mode.startswith("o"), mode.endswith("p"))] = info
     return cache
 
 
 def save_texture_cache(path: str, cache: dict, settings: dict) -> None:
-    textures = {"texture": {}, "normal_texture": {}}
-    for (attr, raw), info in cache.items():
-        textures.setdefault(attr, {})[raw] = info
+    textures = {}
+    for (attr, raw, opaque, fill_padding), info in cache.items():
+        textures[_texture_cache_key(attr, raw, bool(opaque),
+                                    bool(fill_padding))] = info
     save_json(path, {"settings": settings, "textures": textures})
 
 
@@ -505,7 +577,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lod-max-blocks", type=int, default=0,
                     help="at most this many LOD blocks (0 = all)")
     ap.add_argument("--lod-max-texture", type=int, default=64)
-    ap.add_argument("--lod-z-offset", type=float, default=16.0)
+    ap.add_argument("--mesh-bin", type=float, default=0.0,
+                    help="split merged props into bins of this many world "
+                         "units (0 = keep one batch per material)")
+    ap.add_argument("--decimate", type=float, default=0.0,
+                    help="keep this fraction of each prop's triangles "
+                         "(0 = off; 0.45 keeps 45%%)")
+    ap.add_argument("--no-cell-lod", action="store_true",
+                    help="do not write the authored *_lod.nif ring variant")
+    ap.add_argument("--lod-drop-size", type=float, default=96.0,
+                    help="ring LOD cells skip props smaller than this "
+                         "(world units; 0 keeps everything)")
+    ap.add_argument("--lod-z-offset", type=float, default=64.0,
+                    help="lower LOD by this much so resident high-res terrain "
+                         "always wins the depth test (default 64)")
+    ap.add_argument("--lod-clip-near", action="store_true",
+                    help="clip LOD under converted cells (old behaviour). "
+                         "Do not use with streaming: cells that are not "
+                         "resident yet would become holes in the terrain.")
     ap.add_argument("--cell-reports", action="store_true",
                     help="write cells/<gx>_<gy>.json as well")
     ap.add_argument("--model-cache", type=int, default=512,
@@ -606,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
         cache = {"signature": sig, "cells": {}}
     cell_cache = cache.setdefault("cells", {})
 
-    settings = {"format": 2,          # DXT3/DXT5 alpha fix invalidates t3x
+    settings = {"format": 9,          # opaque: ETC1 + no mips, cut-outs keep mips
                 "max_texture": args.max_texture,
                 "max_normal": args.max_normal,
                 "no_textures": args.no_textures}
@@ -649,12 +738,16 @@ def main(argv: list[str] | None = None) -> int:
     for number, (cell, refs) in enumerate(useful, 1):
         gx, gy = cell.grid_x, cell.grid_y
         scene_path, game_path, report_path = cell_paths(out, gx, gy)
+        lod_cell = lod_cell_path(out, gx, gy)
         key = cell_key(gx, gy)
         cell_sig = f"{sig}|0x{cell.form_id:08X}"
+        want_lod = not args.no_cell_lod
         entry = cell_cache.get(key)
         reuse = (not args.rebuild and entry is not None and
                  entry.get("signature") == cell_sig and
-                 os.path.isfile(scene_path) and os.path.isfile(game_path))
+                 os.path.isfile(scene_path) and os.path.isfile(game_path) and
+                 (not want_lod or (os.path.isfile(lod_cell) and
+                                   entry.get("lod_signature") == cell_sig)))
         print(f"[{number}/{len(useful)}] {gx:5d},{gy:5d} "
               f"0x{cell.form_id:08X} {cell.edid or ''}"
               f"{' (cached)' if reuse else ''}")
@@ -701,8 +794,13 @@ def main(argv: list[str] | None = None) -> int:
                 refs_by_grid.get((gx, gy), []), collision_cache, GAME,
                 args.no_collision, args.no_doors, shape_stats)
             game_data.write_g5m(game_path, [scene])
+            if want_lod:
+                write_cell_lod(esm, GAME, cell, out, esm_path, args, base,
+                               opts, scene_path, lod_cell)
             converted_cells.append((cell, lo, hi))
-            cell_cache[key] = {"signature": cell_sig, "bounds_min": lo,
+            cell_cache[key] = {"signature": cell_sig,
+                               "lod_signature": cell_sig if want_lod else None,
+                               "bounds_min": lo,
                                "bounds_max": hi,
                                "vertices": stats.get("vertices", 0),
                                "triangles": stats.get("triangles", 0)}
@@ -726,8 +824,16 @@ def main(argv: list[str] | None = None) -> int:
     lod_count = 0
     if not args.no_lod and converted_cells:
         lod_cells = [cell for cell, _lo, _hi in converted_cells]
-        covered = [cell for cell in lod_cells if esm.land(cell) is not None]
-        print(f"LOD: building around {len(lod_cells)} cells")
+        # Streaming keeps a moving ring of cells, so LOD cannot be clipped
+        # under "converted" cells: a diagonal or not-yet-loaded cell would
+        # have neither high-res geometry nor a LOD fallback.  By default the
+        # full LOD carpet stays and high-res terrain is drawn on top of it.
+        if args.lod_clip_near:
+            covered = [cell for cell in lod_cells if esm.land(cell) is not None]
+        else:
+            covered = []
+        print(f"LOD: building around {len(lod_cells)} cells"
+              f"{' (clipped under near cells)' if covered else ''}")
         lod_meshes, lod_report = convert_area.build_lod(
             esm, GAME, world_id, lod_cells, out,
             rings=args.lod_rings, max_blocks=args.lod_max_blocks,
@@ -741,7 +847,8 @@ def main(argv: list[str] | None = None) -> int:
                 lo, hi = f3m.write_f3m(lod_path(out, bx, by), meshes,
                                        flip_v=True, transparent_last=True)
             except Exception as exc:
-                errors.append(f"lod {bx},{by}: {type(exc).__name__}: {exc}")
+                errors.append(f"lod {bx},{by}: {type(exc).__name__}: {exc}\n"
+                              f"{traceback.format_exc()}")
                 continue
             index.lod.append(world_index.WorldLod(
                 bx, by, lo, hi, world_index.LOD_HAS_SCENE))

@@ -484,7 +484,231 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 - Тесты: 96, включая `test_terrain_bake.py`, `TREE`-билборд, DXT3-alpha и
   новые поля LAND в `test_esm.py`.
 
-## 5. Следующие шаги
+### Stage 5 M5g: стабильный стриминг и LOD-подложка (2026-11-10)
+
+- **Почему мир выглядел рваным.** `convert_world.py` вырезал LOD под *всеми*
+  сконвертированными ячейками, а runtime держит плюс из 5 ячеек. Диагонали
+  (и любая ещё не загруженная ячейка) не имели ни high-res меша, ни LOD.
+  Теперь LOD не режется по умолчанию (старое поведение —
+  `--lod-clip-near`), `--lod-z-offset` = 64, а runtime рисует LOD до
+  resident-ячеек. High-res всегда выигрывает depth test, LOD виден только
+  там, где ячейка ещё не готова.
+- **Отрицательные координаты.** `world.c` делил `gx / 4` с округлением к
+  нулю; для Goodsprings (gx −20…−15) выбирался не тот LOD-блок. Добавлен
+  `floor_div`. `WORLD_LOD_RADIUS=1` — 9 блоков, 12×12 ячеек.
+- **Пошаговая загрузка.** `f3m_cell_load_begin/step/abort`: F3M1 читается по
+  одному мешу за вызов, `world_update` ограничивает шаги 4 мс / 8 мешей.
+  Пока ячейка не догружена, её закрывает LOD. `WORLD_CELL_HYSTERESIS=512`
+  не даёт ring’у дёргаться на границе; порядок загрузки — по позиции камеры
+  через `WORLD_PREFETCH_SECONDS=3`.
+- **Refcount текстур.** `f3m_reload_cell_file` вызывает `f3m_unload_cell` на
+  нулевой `F3mCell`; `tex_slot` в нулевой памяти = 0, поэтому
+  `free_meshes` освобождал слот 0 для всех 160 мешей и ломал refcount.
+  Теперь цикл идёт до `mesh_count`. Это был крэш Azahar
+  `CalculateTileSize`/`pixel_format.h`. Плюс `C3D_FrameSync()` перед
+  освобождением текстур: `world_update` выполняется до `FrameBegin`.
+- **Чтение целиком.** Лог с New 3DS: `slow mesh` 50–150 мс на каждый меш,
+  `slow collision` 1,1–1,4 с — тысячи мелких `fread` по SD. Теперь F3M,
+  LOD и `.game` читаются одним проходом в память (`fmemopen`), текстуры —
+  в память перед `Tex3DS_TextureImport`. На Azahar: коллизия 67–93 мс,
+  ячейка 250–435 мс. Лог консоли обрывался на `mesh 2` не из-за крэша, а
+  из-за очередного медленного чтения.
+- **Детерминированная задержка SD:** `read_delay.c`,
+  `sdmc:/3ds/fnv/readdelay.txt` (`<мс> [<КиБ>]`, напр. `20 32`) и
+  `readchunk.txt`; `svcSleepThread` перед каждым чанком. Без файла — один
+  большой `fread` (быстрый путь). Задержка покрывает F3M/LOD/`.game`/t3x.
+- **Диагностика:** `nocollect.txt`, `texrefs.txt`, `loadtrace.txt`, логи
+  `slow mesh` / `slow collision` / `slow texture` (>40 мс), `fps/worst`
+  каждые 300 кадров.
+- **Замер (Azahar, 400 % CPU):** 1800 кадров, 5 resident + 9 LOD, ~26–35 FPS,
+  `worst` 42–46 мс; с `readdelay=20 32` чтение ячейки 1,5–1,7 с, текстур
+  50–250 мс, стриминг стабилен. Тесты: 103. Сборка
+  `2026-11-10T15:53:57Z-c1bac7194c8c`, SHA256
+  `756B843FA60C67D754AE5646FC9CFAA7BCD76721875306B14F8E576DD58BCADC`.
+- **Azahar:** профиль точности (100 % CPU, JIT off, Software, 1x, LLE,
+  deterministic async, exception/PICA debug) записан в `qt-config.ini`;
+  быстрый бэкап — `qt-config.ini.fast-backup`, отладочный с GDB —
+  `qt-config.ini.max-accuracy-debug`. Software-рендерер падает на сцене,
+  для прогонов использовать Vulkan (`graphics_api=2`).
+
+### Stage 5 M5h: PICA200 hang и план оптимизации (2026-11-10)
+
+- **Зависание на железе.** Первый кадр мира рисуется, затем
+  `C3D_FrameBegin` вечно ждёт GPU; пустой кадр работает. Причина — общий
+  вершинный шейдер `meshview.v.pica` писал texture output частично (`.xy`
+  без `.zw`); PICA200 виснет, Azahar терпит. Это класс **fix145** GothicN3DS.
+  Фикс: `outtc0/outtc1` строятся в `r3`, `.zw=0`, полный `mov xyzw`.
+  Правило: каждый выход vertex shader писать целиком.
+- **Небо:** облачная ETC1-текстура теперь грузится в VRAM (linear ETC1 на
+  PICA200 — плохой путь), fallback linear.
+- **`frametrace.txt`** синхронизирует GPU после каждого прохода; 5.8 FPS с
+  ним — артефакт (`C3D_FrameSync` ждёт 2 VBlank). Для замеров удалять.
+- **Выход/power-off:** `world_free → … → C3D_FrameSync` ждал VBlank,
+  которых в power-меню нет. Sync убран из collect/clear/gpu_shutdown,
+  текстурный free отложен до `f3m_draw_cell_pass`; `maxframes.txt = N`
+  для автотеста выхода. Логи `free begin/done`, `gpu shutdown begin/done`.
+- **Baseline без trace:** 31.6 FPS среднее, 50–60 на открытых участках,
+  3–4 resident + 9 LOD, `worst` 250 мс.
+- **План:** `docs/PLAN-optimization.md` — P0 free-fly без `.game`,
+  alpha-blend флаг, HUD, state cache, выход; P1 два shader-варианта, Forsyth
+  vertex cache, per-mesh culling, merge; P2 vertex packing, небо одним
+  draw, object LOD; P3 async prefetch, deferred collect, collision streaming.
+- Сборка `2026-11-10T17:03:32Z-e2429b32cae5`, SHA256
+  `C1FB34EB49FB0D1FD716D236093231E82D2B9D976DBEDD5B00A822F11DA6780F`.
+
+### Stage 5 M5f: мипы, чёрные точки и VRAM (2026-11-10)
+
+- **Чёрные точки = мипы.** Они пропадают при приближении (уровень 0 чистый)
+  и исчезают, если заставить GPU брать только уровень 0. Добавлен
+  отладочный файл `sdmc:/3ds/fnv/nomip.txt`: после импорта текстуры
+  выставляются `maxLevel = minLevel = 0`. С ним точки полностью уходят, с
+  прежними текстурами возвращаются → артефакт в цепочке мипов, а не в
+  базовом слое. Декодирование ETC1-мипов (собственный декодер t3x)
+  подтвердило: в базовом слое и в мипах нет «чёрных» текселей, поэтому
+  точный механизм на уровне GPU пока не доказан.
+- **Рабочее решение:** непрозрачные мировые текстуры пишутся **без мипов**
+  (`convert_cell`: `mipmaps = not force_opaque`). Cut-out-текстуры (деревья,
+  вывески, заборы) и terrain сохраняют мипы. Мир пересобран,
+  `conversion_signature.format = 15`, кэш текстур `settings.format = 9`.
+- **Единый формат на путь.** `convert_world` передаёт общий набор
+  `cutout_textures_seen`: если текстура где-то используется как cut-out, она
+  кодируется с alpha во всех ячейках (общий `.t3x`-путь), и обратно в ETC1 не
+  понижается. Иначе `mobilehome02nv`/`metalworkquad01` получали разный формат
+  в разных ячейках.
+- **ETC1 для непрозрачных.** `tex3ds -f auto-etc1` смотрит на раскладку TGA
+  (32-битный TGA всегда ETC1A4), поэтому `select_format` теперь явно
+  выбирает `etc1` для изображений без альфы и `etc1a4` с альфой. Это вдвое
+  меньше тексельной VRAM и требует меньше места на SD.
+- **Заполнение padding.** `dilate_rgb` перед ресайзом/кодированием
+  размножает RGB в alpha=0-тексели, а для DXT1-атласов (alpha нет) — в
+  чистый чёрный padding; текстура, где чёрного >35 %, считается реально
+  тёмной и не трогается. Оставшиеся мипы (cut-out, terrain) формируются уже
+  из чистых краёв.
+- **VRAM.** Текстуры импортируются в отдельный 6 МиБ VRAM-пул
+  (`Tex3DS_TextureImportStdio(..., vram=true)`) с откатом в linear при
+  нехватке/фрагментации. `f3m_texture_cache_collect()` освобождает
+  текстуры, на которые больше не ссылается ни одна resident-ячейка
+  (вызывается из `f3m_unload_cell`). Раньше они висели до заполнения кэша.
+- **Результат (Azahar, 400 % CPU, Goodsprings):** 5 resident-ячеек вместо
+  2–3, `defer` больше нет; 51 текстура, linear free ~0,94 МиБ,
+  VRAM free ~2,3 МиБ. FPS ~40 в статичной сцене.
+- Тесты: 103 (`dilate_rgb`, padding, выбор формата).
+- **Сборка:** `2026-11-10T14:32:03Z-0e76456eb18a`; `fnvload.3dsx` SHA256
+  `1528978054F3120E8AA55BF2AE1F7583C7809C36EA8DC3B164A61C8CC2E02145`.
+  Артефакты: `%LOCALAPPDATA%\Temp\opencode\fnv-m5f-2026-11-10T14-32-03Z-0e76456eb18a\`.
+  Готовые ассеты: `D:\fnv-world-goodsprings` (копия в `sdmc:/3ds/fnvviewer/world`).
+- Открыто: если мипы понадобятся обратно, нужно понять, почему сэмплирование
+  грубых уровней даёт чёрные точки, и либо чинить цепочку, либо использовать
+  alpha-aware/coverage-aware генерацию.
+
+### Stage 5 M5e: alpha-щели атласов и «чёрные дыры» (2026-11-10)
+
+- Причина чёрных полос на стенах: DXT5-атласы имеют alpha=0 в щелях между
+  UV-островами; ETC1A4 делает такие тексели чёрными, билинейная фильтрация
+  затягивает их на поверхность. Проверено magenta-текстурой и alpha=255.
+  `convert_one(force_opaque=True)` ставит alpha=255 текстурам, не
+  используемым alpha-test/blend (`cutout_textures` в `convert_cell`); кэш
+  текстур `format: 3`, мир `format: 9`.
+- Наблюдение vasya: **мелкие чёрные точки пропадают вблизи** → мипы.
+  У cutout-текстур `-m box` усредняет RGBA, в верхних мипах RGB чернеет.
+  План: alpha-weighted мипы или дилатация RGB в alpha=0 (padding) перед
+  кодированием; временно — без мипов для cutout. (Реализовано в M5f:
+  padding-дилатация + непрозрачные текстуры без мипов.)
+- Память: ~977 КиБ свободно, ячейки `defer`; для `force_opaque` можно писать
+  ETC1 (4 бита) вместо ETC1A4 (8 бит). (Сделано в M5f.)
+
+### Stage 5 M5d: чёрные точки и strip-дегенераты (2026-11-10)
+
+- `NiTriStrips` содержат вырожденные треугольники-сшивки (повторяющиеся
+  индексы). `nif.py` теперь их выкидывает в `NiTriStripsData` и
+  `NiTriShapeData` (у `SCOLgsDocHouse02` было 4361 из 6559; у архитектуры
+  −30 % треугольников). Чёрные точки это полностью **не** вылечило: они
+  остаются с белыми текстурами и при отключённых свете/alpha/depth/culling/
+  fog/clear; пропадают только в flat-color debug. Принадлежат батчу
+  `craftsmansiding`. Причина всё ещё открыта.
+- Debug-переключатели (файлы в `sdmc:/3ds/fnv/`): `batchcolors.txt`,
+  `notex.txt`, `noalpha.txt`, `notrans.txt`. Матрица: длинные тёмные полосы —
+  это текстура (выветренная краска), мелкие точки остаются и с белыми
+  текстурами — отдельный артефакт.
+- Отладка: `sdmc:/3ds/fnv/batchcolors.txt` → каждый батч плоским уникальным
+  цветом (seed = ячейка + mesh index), лог `render: batchcell <cell> mesh N
+  colour XXXXXXXX`. Так найдено, что точки принадлежат `craftsmansiding`.
+- `NiMaterialProperty` (FNV): `Ambient, Diffuse, Gloss, Alpha, EmitMultiplier`;
+  старый парсер читал со сдвигом. Исправлено. `NiVertexColorProperty` и
+  минимум vertex-цветов читаются для диагностики.
+- `conversion_signature` = `format: 8`.
+
+### Stage 5 M5c: масштаб VHGT (2026-11-10)
+
+- `decode_vhgt` умножал на `LAND_DELTA_SCALE` (8) только offset, а дельты
+  прибавлял сырыми. Из-за этого рельеф был в 8 раз площе, а общие кромки
+  соседних ячеек расходились на 28…434 юнита. Усреднение кромок в
+  `TerrainEdges`/`blend_terrain_edges` превращало этот перепад в узкий вал
+  вдоль каждой границы (визуально «кубики», прямые обрывы по сетке).
+- Теперь `value += deltas[p] * LAND_DELTA_SCALE`. На Goodsprings (25 ячеек,
+  50 пар соседей) несовпадение кромок 0.000; `REFR.z - terrain` (2227 ссылок)
+  медиана 0, p10 −26, p90 +32. Нормали VNML сохраняются: blend не двигает
+  вершины, если |Δz| ≤ 0.01, и не пересчитывает нормали без сдвига.
+- `conversion_signature` = `format: 7`, поэтому мир пересобирается сам; готовые
+  ассеты всё равно нужно переконвертировать (`convert_world.py --rebuild`).
+- Тесты: 97 (`test_decode_vhgt_scales_deltas`, обновлённые ожидания в
+  `test_esm.py`).
+
+### Stage 5 M5i: полный мир, авторский LOD и 24-байтная вершина (2026-11-10)
+
+- **Все объекты.** Бюджеты `--max-cell-triangles`/`--max-model-triangles`
+  отключены (`0`): 30 ячеек Goodsprings — **1,71 млн треугольников**,
+  1,76 млн вершин (раньше с бюджетом 25k было 757 тыс.).
+- **F3M v5, 24 байта/вершина** (`f3m.py`, `render_f3m`): позиция `int16`
+  вокруг центра меша (`origin`, `scale` в заголовке), UV float32, нормаль
+  и тангент `s8`. 44 → 24 байта. Runtime читает v1–v5.
+- **PICA не нормализует integer-атрибуты.** Первый вариант шейдера умножал
+  позицию на `32767/scale` (как нормализованный short) — весь мир уезжал за
+  фрустум, на экране были только небо и обрывки. В шейдер приходит **сырое
+  целое** (проверено по исходникам Citra/Azahar: `f24::FromFloat32(data[comp])`),
+  поэтому правильный множитель — `1/scale`; нормали/тангенты шейдер
+  нормализует сам. После фикса город рисуется корректно.
+- **Авторский LOD.** `cells/<gx>_<gy>.lod.f3m` — ring-ячейки с игровыми
+  `*_lod.nif` (Goodsprings: дома, салун, general store, школа, old-west),
+  мелкий декор < `--lod-drop-size 96` не пишется, terrain/water копируются
+  из полной ячейки. Runtime: full только для центра, ring — `.lod.f3m`;
+  при смене центра роль перезагружается (`WorldCellSlot.lod_file`).
+- **Decimation отклонён.** `--decimate` (fast_simplification) даёт «месиво»:
+  QEM без UV-швов рвёт атласы. Оставлен opt-in.
+- **Per-mesh culling + spatial split.** `--mesh-bin 2048`, AABB в `F3mMesh`,
+  отсечение по 4 боковым плоскостям, near/far, мелкий дальний декор.
+  37 % мешей без split, 48 % со split; `nocull.txt`/`nodist.txt` — A/B.
+- **Кэш состояния GPU** в `f3m_draw_cell_pass`: TEV, blend, cull, alpha,
+  texbind, tex1Scale, posScale/origin. `nostate.txt` — A/B.
+- **Память:** newlib 72 МиБ + linear **20 МиБ** (было 12). Полный мир в v5
+  ~50 МБ на 30 ячеек; в городе 5 ячеек ~17,6 МБ.
+- **Мипы:** по умолчанию только уровень 0 (`mips.txt` включает обратно) —
+  выборка мипов cut-out текстур вешала GPU; `nomip`-прогон дошёл до 1200+
+  кадров.
+- **Fog** по умолчанию выключен (`fog.txt` — opt-in), LOD-радиус 2
+  (20×20 ячеек), дальность 60000.
+- **Диагностика:** средние draws/tris/meshes/culled/tev/texbind, CPU/GPU
+  времена, `C3D_GetCmdBufUsage()`; `drawtrace.txt` — последний меш перед
+  зависанием.
+- **Тесты:** 110. Новые: `test_alpha_blend_flag_is_explicit`,
+  vertex-cache reorder, `test_split_batches_by_world_bin`,
+  `test_decimate_*`, 24-байтная раскладка F3M.
+- **Финальный прогон `D:\fnv-world-lod`** (Azahar, 100 % CPU, JIT off,
+  Vulkan, pan, 1800 кадров): 5 resident + 25 LOD, **124.4 draw / 139.4k tris /
+  57 % culled**, FPS 22–26, `worst` 48–59 мс, `linear free` 5.7 МиБ,
+  `vram free` ~104 КиБ, `cmd` 8–12 %, без падений. Прозрачные меши в
+  ring-ячейках (`.lod.f3m`) **не рисуются**: их transparent-проход вешал
+  GPU (центр рисует все прозрачные объекты). Причина не доказана;
+  `fix_packed_vectors` чинит zero-normal/tangent, но зависание осталось.
+- **Сборка:** `2026-11-10T20:11:21Z-73e182e9c93f`, `fnvload.3dsx` SHA256
+  `86CE4E9C11287A098B143101800E7C76AE962675710DD1E7F94769C55483CB71`.
+  Артефакты: `%LOCALAPPDATA%\Temp\opencode\fnv-m5i-2026-11-10T20-11-21Z-73e182e9c93f\`.
+  Готовый мир: `D:\fnv-world-lod` (30 ячеек full + 30 `.lod.f3m`, 36 LOD-блоков).
+- **Открыто:** attribute-aware QEM для моделей без `_lod.nif`; пересчёт
+  старых лимитов `MAX_F3M_BYTES`/`MAX_TOTAL_BYTES`; object/texture LOD;
+  причина transparent-hang на authored LOD; дальнейшее снижение ring
+  (1,0 млн tris) до бюджета 30 FPS.
+
 
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий
    прогон на железе должен пройти `LoadDataFiles` (проверено на эмуляторе с ESM-only корнем):

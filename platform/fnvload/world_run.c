@@ -15,6 +15,18 @@
 #define WORLD_LOOK_SPEED 1.7f
 #define WORLD_MOVE_SPEED 600.0f
 
+/* Optional frame cap for automated shutdown/perf runs:
+ * sdmc:/3ds/fnv/maxframes.txt = N. */
+static int read_max_frames(void)
+{
+    FILE* f = fopen("sdmc:/3ds/fnv/maxframes.txt", "rb");
+    if (!f) return 0;
+    int n = 0;
+    int got = fscanf(f, "%d", &n);
+    fclose(f);
+    return got == 1 && n > 0 ? n : 0;
+}
+
 static bool autoplay(void)
 {
     static int v = -1;
@@ -68,6 +80,27 @@ static bool autoplay_look(void)
         {
             char buf[32] = {0};
             if (fgets(buf, sizeof buf, f) && strstr(buf, "look"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
+/* "pan": stay put and turn slowly.  Gives every 300-frame window the same
+ * representative mix of near architecture, trees and open terrain instead of
+ * a camera that happens to face a wall. */
+static bool autoplay_pan(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "pan"))
                 v = 1;
             fclose(f);
         }
@@ -163,14 +196,22 @@ int world_run(const char* dir, int max_frames)
         pitch = custom_pitch;
     }
     float eye[3] = { pos[0], pos[1], pos[2] };
+    bool player_mode = world_game_enabled();
+    /* Free-fly streams cells without their .game collision data, but the
+     * spawn still needs the terrain height once.  Force .game on while the
+     * spawn cell arrives, then switch it off for the rest of the run.  In
+     * player mode collision stays on. */
+    if (!player_mode) world_set_game_data(true);
     /* Warm the ring until the spawn cell is resident, then put the camera on
-     * the terrain.  The index spawn is a hint; LAND is the authority. */
-    for (int i = 0; i < 16 && world_resident_count() == 0; ++i)
+     * the terrain.  The index spawn is a hint; LAND is the authority.
+     * Cells stream mesh-by-mesh now, so give the loader enough frames to
+     * finish the spawn cell instead of assuming one call loads it. */
+    for (int i = 0; i < 300 && world_resident_count() == 0; ++i)
         world_update(eye);
     {
         int gx = (int)floorf(eye[0] / 4096.0f);
         int gy = (int)floorf(eye[1] / 4096.0f);
-        for (int i = 0; i < 16 && !world_find_cell(gx, gy); ++i)
+        for (int i = 0; i < 300 && !world_find_cell(gx, gy); ++i)
             world_update(eye);
         float ground = 0.0f;
         if (collision_terrain_height(eye[0], eye[1], &ground) &&
@@ -181,9 +222,9 @@ int world_run(const char* dir, int max_frames)
             plat_log("world: spawn snapped to terrain %.1f\n", ground);
         }
     }
+    if (!player_mode) world_set_game_data(false);
     world_update(eye);
 
-    bool player_mode = world_game_enabled();
     Player player;
     if (player_mode)
     {
@@ -206,15 +247,29 @@ int world_run(const char* dir, int max_frames)
     bool auto_play = autoplay();
     bool auto_turn = autoplay_turn();
     bool auto_look = autoplay_look();
+    bool auto_pan = autoplay_pan();
     if (auto_play && max_frames <= 0) max_frames = 1800;
-    if (auto_play)
+    if (max_frames <= 0) max_frames = read_max_frames();
+    if (auto_play || max_frames > 0)
         plat_log("world: autoplay: %s (max %d frames)\n",
-                 auto_look ? "looking around" : "flying forward",
+                 auto_play ? (auto_pan ? "panning"
+                            : auto_look ? "looking around"
+                                        : "flying forward")
+                           : "manual",
                  max_frames);
     unsigned long long freq = os_tick_freq();
     unsigned long long last = os_ticks();
     float fps = 0.0f;
+    /* Worst frame in the current 300-frame window: a streaming hitch shows
+     * up here even when the average FPS looks fine. */
+    float worst_dt = 0.0f;
     int frames = 0;
+    float update_ms_sum = 0.0f, draw_ms_sum = 0.0f;
+    int timing_frames = 0;
+    long long win_draws = 0, win_tris = 0, win_meshes = 0, win_culled = 0;
+    long long win_tev = 0, win_texbind = 0, win_stat_frames = 0;
+    long long all_draws = 0, all_tris = 0, all_meshes = 0, all_culled = 0;
+    long long all_tev = 0, all_texbind = 0, all_stat_frames = 0;
 
     while (aptMainLoop())
     {
@@ -228,10 +283,15 @@ int world_run(const char* dir, int max_frames)
         float dt = freq ? (float)((double)(now - last) / (double)freq) : 0.0f;
         last = now;
         if (dt > 0.25f) dt = 0.25f;
+        if (dt > worst_dt) worst_dt = dt;
 
         if (auto_play)
         {
-            if (auto_look)
+            if (auto_pan)
+            {
+                /* stationary slow pan; movement handled below */
+            }
+            else if (auto_look)
                 held |= KEY_CSTICK_RIGHT;
             else
             {
@@ -263,6 +323,11 @@ int world_run(const char* dir, int max_frames)
         }
         else
         {
+            if (auto_pan)
+            {
+                yaw += 0.20f * dt;      /* ~16 s per half turn */
+                mx = my = 0.0f;
+            }
             float look = WORLD_LOOK_SPEED * dt;
             if (held & KEY_DLEFT) yaw -= look;
             if (held & KEY_DRIGHT) yaw += look;
@@ -286,20 +351,68 @@ int world_run(const char* dir, int max_frames)
             eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2];
         }
 
+        unsigned long long update_start = os_ticks();
         world_update(eye);
+        unsigned long long update_end = os_ticks();
 
+        bool trace = world_trace_enabled();
+        if (trace) plat_log("world: frame %d begin\n", frames);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        unsigned long long draw_start = os_ticks();
         C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
         C3D_FrameDrawOn(target);
         world_draw(target, eye, yaw * (180.0f / 3.14159265f),
                    pitch * (180.0f / 3.14159265f));
-        f3m_draw_crosshair();
+        unsigned long long draw_end = os_ticks();
+        {
+            const F3mStats* fs = f3m_stats();
+            win_draws += fs->draws; win_tris += fs->triangles;
+            win_meshes += fs->meshes; win_culled += fs->culled;
+            win_tev += fs->tev_updates; win_texbind += fs->tex_binds;
+            all_draws += fs->draws; all_tris += fs->triangles;
+            all_meshes += fs->meshes; all_culled += fs->culled;
+            all_tev += fs->tev_updates; all_texbind += fs->tex_binds;
+            ++win_stat_frames; ++all_stat_frames;
+        }
+        /* The crosshair is optional: it is drawn after the last trace point,
+         * and was never verified on PICA200 hardware.  Enable it with
+         * sdmc:/3ds/fnv/crosshair.txt once the world itself is stable. */
+        static int crosshair = -1;
+        if (crosshair < 0)
+        {
+            FILE* cf = fopen("sdmc:/3ds/fnv/crosshair.txt", "rb");
+            crosshair = cf != NULL;
+            if (cf) fclose(cf);
+        }
+        if (crosshair)
+        {
+            f3m_draw_crosshair();
+            if (trace)
+            {
+                C3D_FrameSync();
+                plat_log("world: trace crosshair\n");
+            }
+        }
         C3D_FrameEnd(0);
+        if (trace)
+        {
+            plat_log("world: frame %d end\n", frames);
+            C3D_FrameSync();
+            plat_log("world: trace posted\n");
+        }
         ++frames;
 
         if (dt > 0.0f)
             fps = fps * 0.9f + (1.0f / dt) * 0.1f;
-        if ((frames % 15) == 0)
+        if (freq && timing_frames < 1000000)
+        {
+            update_ms_sum += (float)((double)(update_end - update_start) *
+                                     1000.0 / (double)freq);
+            draw_ms_sum += (float)((double)(draw_end - draw_start) *
+                                   1000.0 / (double)freq);
+            ++timing_frames;
+        }
+        if ((frames % 60) == 0)
             hud_update(pos, yaw * (180.0f / 3.14159265f),
                        player_mode ? player.grounded : true,
                        player_mode ? player.crouched : false,
@@ -307,18 +420,54 @@ int world_run(const char* dir, int max_frames)
                        world_resident_count(), frames, fps,
                        (unsigned)linearSpaceFree(), NULL);
         if ((frames % 300) == 0)
+        {
+            float avg_update = timing_frames ? update_ms_sum / timing_frames : 0.0f;
+            float avg_draw = timing_frames ? draw_ms_sum / timing_frames : 0.0f;
             plat_log("world: frame %d pos %.1f %.1f %.1f, cell %d,%d, "
-                     "resident %d, lod %d, textures %d, linear free %u\n",
+                     "resident %d, lod %d, textures %d, linear free %u, "
+                     "vram free %u, fps %.1f, worst %.1f ms\n",
                      frames, pos[0], pos[1], pos[2], world_center_gx(),
                      world_center_gy(), world_resident_count(),
                      world_resident_lod_count(), f3m_texture_cache_count(),
-                     (unsigned)linearSpaceFree());
+                     (unsigned)linearSpaceFree(),
+                     (unsigned)vramSpaceFree(), fps, worst_dt * 1000.0f);
+            plat_log("world: submit avg %.1f draws, %.0f tris, %.1f meshes, "
+                     "%.1f culled, %.1f tev, %.1f texbind; cpu update %.2f "
+                     "draw %.2f ms; gpu %.2f ms proc %.2f ms; cmd %.0f%%\n",
+                     win_stat_frames ? (double)win_draws / win_stat_frames : 0.0,
+                     win_stat_frames ? (double)win_tris / win_stat_frames : 0.0,
+                     win_stat_frames ? (double)win_meshes / win_stat_frames : 0.0,
+                     win_stat_frames ? (double)win_culled / win_stat_frames : 0.0,
+                     win_stat_frames ? (double)win_tev / win_stat_frames : 0.0,
+                     win_stat_frames ? (double)win_texbind / win_stat_frames : 0.0,
+                     avg_update, avg_draw,
+                     C3D_GetDrawingTime(),
+                     C3D_GetProcessingTime(),
+                     C3D_GetCmdBufUsage() * 100.0f);
+            worst_dt = 0.0f;
+            update_ms_sum = draw_ms_sum = 0.0f;
+            timing_frames = 0;
+            win_draws = win_tris = win_meshes = win_culled = 0;
+            win_tev = win_texbind = win_stat_frames = 0;
+        }
     }
 
     plat_log("world: %d frames, pos %.1f %.1f %.1f, resident %d, "
-             "linear free %u -> %u\n", frames, pos[0], pos[1], pos[2],
+             "linear free %u -> %u, vram free %u, fps %.1f, "
+             "worst %.1f ms\n", frames, pos[0], pos[1], pos[2],
              world_resident_count(), (unsigned)linear_before,
-             (unsigned)linearSpaceFree());
+             (unsigned)linearSpaceFree(), (unsigned)vramSpaceFree(),
+             fps, worst_dt * 1000.0f);
+    if (all_stat_frames)
+        plat_log("world: totals avg %.1f draws, %.0f tris, %.1f meshes, "
+                 "%.1f culled (%.0f%%), %.1f tev, %.1f texbind\n",
+                 (double)all_draws / all_stat_frames,
+                 (double)all_tris / all_stat_frames,
+                 (double)all_meshes / all_stat_frames,
+                 (double)all_culled / all_stat_frames,
+                 100.0 * (double)all_culled / (double)all_meshes,
+                 (double)all_tev / all_stat_frames,
+                 (double)all_texbind / all_stat_frames);
     world_free();
     f3m_gpu_shutdown(target);
     return frames;

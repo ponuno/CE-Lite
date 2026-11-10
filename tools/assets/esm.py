@@ -330,8 +330,14 @@ def decode_vhgt(payload: bytes) -> list[float]:
     the first vertex of every row is relative to the **first** vertex of the
     previous row (not its last one).  Accumulating the bytes as one flat
     array warps every row and makes neighbouring cells disagree wildly.
-    Verified against placed REFR Z coordinates and the shared edges of
-    adjacent cells in WastelandNV.
+
+    Every delta is in units of ``LAND_DELTA_SCALE`` (8): the same factor as
+    the float offset.  Forgetting it (adding the raw bytes) compresses the
+    relief eightfold and leaves each cell on its own vertical anchor, so
+    shared edges of adjacent cells disagree by hundreds of units.  Verified
+    against placed REFR Z coordinates (median error 0 instead of ~90..190)
+    and against the shared edges of four neighbouring cells in WastelandNV
+    (exactly 0 difference with the scale applied).
     """
     if len(payload) < 4 + LAND_GRID * LAND_GRID:
         raise EsmError("VHGT is shorter than 33x33 deltas")
@@ -343,7 +349,7 @@ def decode_vhgt(payload: bytes) -> list[float]:
     for iy in range(LAND_GRID):
         value = previous_row_first
         for _ix in range(LAND_GRID):
-            value += deltas[p]
+            value += deltas[p] * LAND_DELTA_SCALE
             heights[p] = value
             p += 1
         previous_row_first = heights[iy * LAND_GRID]

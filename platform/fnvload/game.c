@@ -364,7 +364,7 @@ int game_run(const char* scene_path, const char* game_path,
         if (!interior)
         {
             f3m_draw_sky(eye, yaw_deg, pitch_deg, 60000.0f);
-            f3m_fog_begin(1.0f, 60000.0f, 0.00009f, 1.4f, 0xB9B4A6);
+            f3m_fog_begin(1.0f, 60000.0f, 0.00006f, 1.4f, 0xB9B4A6FF);
         }
         else
             f3m_fog_end();

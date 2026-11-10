@@ -180,12 +180,13 @@ class ExteriorTests(unittest.TestCase):
         land = self.esm.land(cell)
         self.assertIsNotNone(land)
         self.assertEqual(len(land.heights), 33 * 33)
-        # Row deltas are relative to the first vertex of the previous row:
-        # row 0 is 8001..8033, row 1 starts at 8002, ..., last row ends at 8065.
-        self.assertAlmostEqual(land.heights[0], 8001.0)
-        self.assertAlmostEqual(land.heights[32], 8033.0)
-        self.assertAlmostEqual(land.heights[33], 8002.0)
-        self.assertAlmostEqual(land.heights[-1], 8065.0)
+        # Row deltas are relative to the first vertex of the previous row and
+        # both the offset and every delta are in units of 8: row 0 is
+        # 8008..8264, row 1 starts at 8016, ..., last row ends at 8520.
+        self.assertAlmostEqual(land.heights[0], 8008.0)
+        self.assertAlmostEqual(land.heights[32], 8264.0)
+        self.assertAlmostEqual(land.heights[33], 8016.0)
+        self.assertAlmostEqual(land.heights[-1], 8520.0)
         self.assertEqual(land.base_texture_id, 0x00038A28)
         self.assertEqual(land.texture_set_id, 0x00038A27)
         self.assertEqual(land.texture, "Landscape\\TestGround.dds")
@@ -204,15 +205,25 @@ class ExteriorTests(unittest.TestCase):
 
     def test_decode_vhgt_anchors_each_row_at_previous_first(self):
         # First row: 1,2,3; second row: 10,20,30; the rest zeros.
+        # Every delta is scaled by LAND_DELTA_SCALE (8), like the offset.
         deltas = [0] * (33 * 33)
         deltas[0:3] = [1, 2, 3]
         deltas[33:36] = [10, 20, 30]
         payload = struct.pack("<f", 0.0) + bytes(
             (d + 256) % 256 for d in deltas)
         heights = esm.decode_vhgt(payload)
-        self.assertEqual(heights[0:4], [1.0, 3.0, 6.0, 6.0])
-        # Row 1 starts from row 0's first height (1), not its last (6).
-        self.assertEqual(heights[33:36], [11.0, 31.0, 61.0])
+        self.assertEqual(heights[0:4], [8.0, 24.0, 48.0, 48.0])
+        # Row 1 starts from row 0's first height (8), not its last (48).
+        self.assertEqual(heights[33:36], [88.0, 248.0, 488.0])
+
+    def test_decode_vhgt_scales_deltas(self):
+        # The offset and the deltas share the same 8-unit scale.  With the
+        # deltas added raw the relief is eight times too shallow and cells do
+        # not line up at their shared edges.
+        payload = struct.pack("<f", 100.0) + bytes([2]) * (33 * 33)
+        heights = esm.decode_vhgt(payload)
+        self.assertEqual(heights[0], 100.0 * 8 + 2 * 8)
+        self.assertEqual(heights[1] - heights[0], 2 * 8)
 
     def test_water_type_and_height(self):
         cell = self.esm.cell_by_edid("Goodsprings")

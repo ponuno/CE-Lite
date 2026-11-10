@@ -275,6 +275,8 @@ def write_t3x(rgba: bytes, width: int, height: int, path: str,
     """TGA -> tex3ds for an in-memory RGBA image."""
     if tex3ds is None:
         tex3ds = convert_textures.find_tex3ds()
+    has_alpha = convert_textures.image_has_alpha(rgba)
+    fmt = convert_textures.select_format(fmt, has_alpha)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="fnvland-") as td:
         tga = os.path.join(td, "land.tga")
@@ -294,8 +296,10 @@ def write_t3x(rgba: bytes, width: int, height: int, path: str,
     return {
         "output": path.replace("\\", "/"),
         "output_size": os.path.getsize(path),
+        "format": fmt,
+        "has_alpha": has_alpha,
         "gpu_bytes": convert_textures._gpu_size(
-            width, height, fmt, mipmaps, has_alpha=False),
+            width, height, fmt, mipmaps, has_alpha=has_alpha),
         "width": width,
         "height": height,
     }
@@ -356,7 +360,8 @@ def bake_land_texture(esm, game, land, cell, out_dir: str,
             "texture": rel,
             "output_size": os.path.getsize(full),
             "gpu_bytes": convert_textures._gpu_size(
-                size, size, fmt, True, has_alpha=False),
+                size, size, convert_textures.select_format(fmt, False), True,
+                has_alpha=False),
             "cached": True,
         })
         return info

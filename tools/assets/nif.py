@@ -120,6 +120,31 @@ class Reader:
         return self.raw(n).split(b"\0", 1)[0].decode("cp1252", "replace")
 
 
+class GeometryData:
+    """Decoded NiTriShapeData / NiTriStripsData arrays."""
+
+    __slots__ = ("vertices", "normals", "uv_sets", "indices", "num_triangles",
+                 "colors", "tangents", "bitangents", "bs_flags",
+                 "consistency", "additional", "sphere_center", "sphere_radius")
+
+    def __init__(self, vertices, normals, uv_sets, indices, num_triangles,
+                 colors, tangents, bitangents, bs_flags, consistency,
+                 additional, sphere_center, sphere_radius):
+        self.vertices = vertices
+        self.normals = normals
+        self.uv_sets = uv_sets
+        self.indices = indices
+        self.num_triangles = num_triangles
+        self.colors = colors
+        self.tangents = tangents
+        self.bitangents = bitangents
+        self.bs_flags = bs_flags
+        self.consistency = consistency
+        self.additional = additional
+        self.sphere_center = sphere_center
+        self.sphere_radius = sphere_radius
+
+
 class Block:
     __slots__ = ("type", "offset", "size")
 
@@ -139,6 +164,19 @@ class Mesh:
         self.normals: list[tuple[float, float, float]] = []
         self.uvs: list[tuple[float, float]] = []
         self.indices: list[int] = []
+        # Local-space geometry and the source data block are kept for the
+        # LOD tool, which rewrites NiTriShapeData/NiTriStripsData in place.
+        self.local_vertices: list[tuple[float, float, float]] = []
+        self.local_normals: list[tuple[float, float, float]] = []
+        self.colors: list[tuple[float, float, float, float]] = []
+        self.tangents: list[tuple[float, float, float]] = []
+        self.bitangents: list[tuple[float, float, float]] = []
+        self.data_index = -1
+        self.data_type = ""
+        self.node_path = ""
+        self.bs_flags = 0
+        self.uv_sets = 0
+        self.has_vertex_colors = False
         self.texture: str | None = None
         self.normal_texture: str | None = None
         self.material_alpha = 1.0
@@ -246,6 +284,8 @@ class NifFile:
         self.strings: list[str] = []
         self.blocks: list[Block] = []
         self.unsupported_properties: dict[str, int] = {}
+        self.vertex_color_props: list[tuple[int, int]] = []
+        self.vertex_color_min = 1.0
         self._parse_header()
 
     @classmethod
@@ -287,6 +327,7 @@ class NifFile:
         for _ in range(num_types):
             types.append(r.sized_string())
         type_index = [r.u16() for _ in range(num_blocks)]
+        self.size_table_offset = r.p
         sizes = [r.u32() for _ in range(num_blocks)]
         num_strings = r.u32()
         r.u32()                      # max string length
@@ -359,21 +400,28 @@ class NifFile:
         bs_flags = r.u16()           # BSGeometryDataFlags (20.2.0.7 BS stream)
         has_normals = r.u8() != 0
         normals = [r.vec3() for _ in range(num_vertices)] if has_normals else []
+        tangents = []
+        bitangents = []
         if bs_flags & 0x1000:        # tangents + bitangents
-            for _ in range(2 * num_vertices):
-                r.vec3()
-        r.vec3()                     # bounding sphere center
-        r.f32()                      # radius
+            tangents = [r.vec3() for _ in range(num_vertices)]
+            bitangents = [r.vec3() for _ in range(num_vertices)]
+        sphere_center = r.vec3()     # bounding sphere center
+        sphere_radius = r.f32()      # radius
         has_colors = r.u8() != 0
+        colors = []
         if has_colors:
             for _ in range(num_vertices):
-                r.f32(); r.f32(); r.f32(); r.f32()
+                colors.append((r.f32(), r.f32(), r.f32(), r.f32()))
+            if colors:
+                lum = min((c[0] + c[1] + c[2]) / 3.0 for c in colors)
+                if lum < self.vertex_color_min:
+                    self.vertex_color_min = lum
         uv_sets = bs_flags & 1
         uvs = []
         for _ in range(uv_sets):
             uvs.append([(r.f32(), r.f32()) for _ in range(num_vertices)])
-        r.u16()                      # consistency flags
-        r.i32()                      # additional data
+        consistency = r.u16()
+        additional = r.i32()
         num_triangles = r.u16()
 
         if block.type == "NiTriShapeData":
@@ -382,7 +430,10 @@ class NifFile:
             if has_triangles:
                 indices = []
                 for _ in range(num_points // 3):
-                    indices.extend((r.u16(), r.u16(), r.u16()))
+                    tri = (r.u16(), r.u16(), r.u16())
+                    if tri[0] == tri[1] or tri[1] == tri[2] or tri[0] == tri[2]:
+                        continue
+                    indices.extend(tri)
             else:
                 indices = []
         elif block.type == "NiTriStripsData":
@@ -397,13 +448,24 @@ class NifFile:
                 pos += n
                 for i in range(2, len(strip)):
                     if i & 1:
-                        indices.extend((strip[i - 1], strip[i - 2], strip[i]))
+                        tri = (strip[i - 1], strip[i - 2], strip[i])
                     else:
-                        indices.extend((strip[i - 2], strip[i - 1], strip[i]))
+                        tri = (strip[i - 2], strip[i - 1], strip[i])
+                    # Triangle strips use degenerate triangles to stitch
+                    # strips together.  They are zero-area on the GPU and
+                    # engines skip them; PICA200 still shades the stray
+                    # pixels they cover (with an undefined normal), which
+                    # showed up as black specks on the house walls.
+                    if tri[0] == tri[1] or tri[1] == tri[2] or tri[0] == tri[2]:
+                        continue
+                    indices.extend(tri)
         else:
             raise NifError(f"unsupported geometry data {block.type}")
 
-        return vertices, normals, uvs[0] if uvs else [], indices, num_triangles
+        return GeometryData(vertices, normals, uvs, indices, num_triangles,
+                            colors, tangents, bitangents, bs_flags,
+                            consistency, additional, sphere_center,
+                            sphere_radius)
 
     # ---- materials ----
 
@@ -484,14 +546,30 @@ class NifFile:
                 continue
             block = self.blocks[prop]
             if block.type == "NiMaterialProperty":
+                # Bethesda (20.2.0.7) stores the stripped material:
+                #   Ambient(3), Diffuse(3), Glossiness, Alpha, EmitMultiplier
+                # (the full Gamebryo NIF also has Specular/Emissive colours,
+                # which Bethesda omits).  Reading the fields in the nif.xml
+                # order shifts everything after Diffuse.
                 r = block.reader(self.data)
                 self._net(r)
-                spec = r.vec3()
-                emissive = tuple(min(1.0, max(0.0, c)) for c in r.vec3())
+                ambient = r.vec3()
+                diffuse = r.vec3()
                 r.f32()              # glossiness
                 alpha = r.f32()
-                color = (tuple(min(1.0, max(0.0, c)) for c in spec)
-                         if any(spec) else (1.0, 1.0, 1.0))
+                r.f32()              # emit multiplier
+                color = (diffuse if any(diffuse) else (1.0, 1.0, 1.0))
+                # Unlit materials (BSShaderNoLightingProperty) use the
+                # material diffuse as their glow/tint, like the old parser
+                # did by accident.
+                emissive = tuple(min(1.0, max(0.0, c)) for c in diffuse)
+            elif block.type == "NiVertexColorProperty":
+                # Present on some meshes; OpenMW applies vertex colours when
+                # this says so.  Keep the flags for diagnostics (F3M has no
+                # vertex colour channel yet).
+                r = block.reader(self.data)
+                self._net(r)
+                self.vertex_color_props.append((r.u16(), r.u16()))
             elif block.type == "NiAlphaProperty":
                 r = block.reader(self.data)
                 self._net(r)
@@ -638,7 +716,9 @@ class NifFile:
                 pb = self.blocks[part]
                 if pb.type not in ("NiTriStripsData", "NiTriShapeData"):
                     continue
-                verts, _normals, _uvs, indices, _ = self._geometry_data(pb)
+                geo = self._geometry_data(pb)
+                verts = geo.vertices
+                indices = geo.indices
                 if sx != 1.0 or sy != 1.0 or sz != 1.0:
                     verts = [(x * sx, y * sy, z * sz) for x, y, z in verts]
                 verts = [(x * HAVOK_SCALE, y * HAVOK_SCALE, z * HAVOK_SCALE)
@@ -788,7 +868,7 @@ class NifFile:
         scene = Scene()
         visited = set()
 
-        def walk(index: int, parent):
+        def walk(index: int, parent, path: str = ""):
             if index < 0 or index >= len(self.blocks) or index in visited:
                 return
             visited.add(index)
@@ -799,13 +879,14 @@ class NifFile:
                 name, _ = self._net(r)
                 translation, rotation, scale, props, _coll = self._av(r)
                 local = mat_mul(parent, local_transform(translation, rotation, scale))
+                node_path = f"{path}/{name}" if path else name
                 num_children = r.u32()
                 children = [r.i32() for _ in range(num_children)]
                 num_effects = r.u32()
                 for _ in range(num_effects):
                     r.i32()
                 for child in children:
-                    walk(child, local)
+                    walk(child, local, node_path)
                 return
 
             if block.type in ("NiTriShape", "NiTriStrips"):
@@ -815,11 +896,15 @@ class NifFile:
                 data_block = self.blocks[data_index]
                 if data_block.type not in ("NiTriShapeData", "NiTriStripsData"):
                     return
-                vertices, normals, uvs, indices, _ = self._geometry_data(data_block)
+                geo = self._geometry_data(data_block)
+                vertices, normals, indices = (geo.vertices, geo.normals,
+                                              geo.indices)
                 if not vertices or not indices:
                     return
+                uvs = geo.uv_sets[0] if geo.uv_sets else []
                 mesh = Mesh()
                 mesh.name = name or block.type
+                mesh.node_path = f"{path}/{mesh.name}" if path else mesh.name
                 mesh.transform = mat_mul(parent, local)
                 mesh.texture, mesh.normal_texture = \
                     self._textures_for_shape(props)
@@ -828,11 +913,24 @@ class NifFile:
                  mesh.alpha_test, mesh.alpha_threshold, mesh.alpha_func,
                  mesh.blend_src, mesh.blend_dst,
                  mesh.two_sided, mesh.unlit) = self._material(props)
+                mesh.data_index = data_index
+                mesh.data_type = data_block.type
+                mesh.bs_flags = geo.bs_flags
+                mesh.uv_sets = len(geo.uv_sets)
+                mesh.has_vertex_colors = bool(geo.colors)
                 for i, v in enumerate(vertices):
+                    mesh.local_vertices.append(v)
                     mesh.vertices.append(transform_point(mesh.transform, v))
                     n = normals[i] if i < len(normals) else (0.0, 0.0, 1.0)
+                    mesh.local_normals.append(normalize(n))
                     mesh.normals.append(normalize(transform_normal(mesh.transform, n)))
                     mesh.uvs.append(uvs[i] if i < len(uvs) else (0.0, 0.0))
+                mesh.colors = list(geo.colors)
+                if geo.tangents:
+                    mesh.tangents = [normalize(transform_normal(mesh.transform, t))
+                                     for t in geo.tangents]
+                    mesh.bitangents = [normalize(transform_normal(mesh.transform, b))
+                                       for b in geo.bitangents]
                 mesh.indices = indices
                 scene.meshes.append(mesh)
                 if mesh.texture and mesh.texture not in scene.textures:

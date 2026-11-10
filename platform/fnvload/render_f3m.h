@@ -22,6 +22,27 @@ typedef struct
     float tangent[3];
 } F3mVertex;
 
+/* F3M v4 on-disk vertex: position/UV stay float so the vertex shader needs no
+ * change; normals/tangents are signed bytes and PICA expands them to floats.
+ * 28 bytes instead of 44. */
+typedef struct
+{
+    float position[3];
+    float uv[2];
+    s8 normal[4];
+    s8 tangent[4];
+} F3mPackedVertex;
+
+/* F3M v5: positions are int16 around a per-mesh origin, expanded by the
+ * vertex shader (posScale/meshOrigin uniforms).  24 bytes. */
+typedef struct
+{
+    s16 position[4];
+    float uv[2];
+    s8 normal[4];
+    s8 tangent[4];
+} F3mPacked5Vertex;
+
 /* F3M material flags (see tools/assets/f3m.py). */
 #define F3M_FLAG_UNLIT       0x01
 #define F3M_FLAG_ALPHA_TEST  0x02
@@ -29,6 +50,7 @@ typedef struct
 #define F3M_FLAG_TERRAIN     0x08
 #define F3M_FLAG_WATER       0x10
 #define F3M_FLAG_DETAIL      0x20   /* normal_tex is a tiled detail map */
+#define F3M_FLAG_ALPHA_BLEND 0x40   /* material wants the blended pass */
 #define F3M_ALPHA_SHIFT      8
 #define F3M_ALPHA_FUNC_SHIFT 16
 #define F3M_ALPHA_FUNC_MASK  0xF
@@ -40,7 +62,13 @@ typedef struct
 {
     u32 vertex_count;
     u32 index_count;
-    F3mVertex* vertices;
+    void* vertices;            /* F3mVertex (v1-3), F3mPackedVertex (v4)
+                                  or F3mPacked5Vertex (v5) */
+    u32 vertex_stride;         /* sizeof of the matching vertex struct */
+    bool packed;               /* v4/v5: byte normals/tangents */
+    bool quantized;            /* v5: int16 positions + origin/pos_scale */
+    float origin[3];
+    float pos_scale;           /* 32767 / file scale, shader multiplier */
     u16* indices;
     C3D_Tex* tex;
     bool has_texture;
@@ -59,6 +87,10 @@ typedef struct
     u8 blend_src, blend_dst;   /* Gamebryo AlphaFunction */
     float alpha;
     u32 tint;                  /* material colour for untextured geometry */
+    /* World-space bounds, computed once while the vertices are read.  Used
+     * for per-mesh frustum culling inside a cell. */
+    float min[3];
+    float max[3];
     Tex3DS_Texture tex3ds;
     Tex3DS_Texture normal_tex3ds;
 } F3mMesh;
@@ -87,6 +119,22 @@ typedef struct
     bool failed;
 } F3mCell;
 
+/* Per-frame renderer counters (draw submission and per-mesh culling). */
+typedef struct
+{
+    int meshes;        /* meshes considered in draw passes */
+    int draws;         /* C3D_DrawElements calls */
+    int triangles;     /* triangles submitted */
+    int culled;        /* meshes rejected by the per-mesh frustum test */
+    int textured;      /* draws with a diffuse texture */
+    int blended;       /* draws in the transparent pass */
+    int tev_updates;   /* TEV stage reconfigurations actually emitted */
+    int tex_binds;     /* C3D_TexBind calls actually emitted */
+} F3mStats;
+
+void f3m_stats_reset(void);
+const F3mStats* f3m_stats(void);
+
 /* GPU lifetime.  f3m_gpu_init creates citro3d, the top render target and the
  * mesh shader; f3m_gpu_shutdown releases them. */
 bool f3m_gpu_init(C3D_RenderTarget** target);
@@ -111,8 +159,26 @@ void f3m_unload_cell(F3mCell* dst);
 bool f3m_load_cell_file(const char* path, const char* asset_root,
                         F3mCell* meta);
 bool f3m_reload_cell_file(const F3mCell* meta, F3mCell* dst);
+
+/* Incremental cell loading.  A whole cell no longer has to be read in one
+ * frame: begin() rewinds to the metadata offset, step() loads at most one
+ * mesh and returns 1 when the cell is complete, 0 while work remains, or -1
+ * on error (the partial cell is released).  Only one incremental load is
+ * active at a time; abort() releases it.  This bounds the frame hit on the
+ * streaming boundary to one mesh instead of a full cell. */
+bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst);
+int f3m_cell_load_step(F3mCell* dst);
+void f3m_cell_load_abort(F3mCell* dst);
+bool f3m_cell_load_active(const F3mCell* dst);
+
 int f3m_texture_cache_count(void);
 void f3m_texture_cache_clear(void);
+/* Drop every cached texture no resident cell references any more.  Called by
+ * f3m_unload_cell(); returns the number of freed entries. */
+int f3m_texture_cache_collect(void);
+/* Free textures whose last user was unloaded, at a safe point inside a
+ * frame (after C3D_FrameBegin(SYNCDRAW)); f3m_unload_cell only marks them. */
+void f3m_texture_cache_flush(void);
 
 /* Camera setup shared by the streaming ring and the player.  Angles are in
  * degrees, matching camera.txt and the F3M2 cell metadata. */

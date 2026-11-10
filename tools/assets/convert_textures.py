@@ -3,8 +3,9 @@
 
 Pipeline per texture:
 
-    BSA entry (or loose file) -> DDS decode -> area downscale to fit
-    --max-size (aspect preserved) -> uncompressed TGA -> tex3ds -> .t3x
+    BSA entry (or loose file) -> DDS decode -> RGB dilation into alpha=0 gaps
+    -> area downscale to fit --max-size (aspect preserved) -> uncompressed
+    TGA -> tex3ds -> .t3x
 
 tex3ds pads to a power of two and stores the used sub-rectangle, so the
 converter never distorts an image to make its dimensions a power of two.
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from array import array
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -160,6 +162,101 @@ def resize_rgba(src: bytearray, w: int, h: int,
     return out
 
 
+def dilate_rgb(rgba: bytearray, width: int, height: int,
+               visible: bytearray | None = None,
+               fill_black: bool = False) -> int:
+    """Give unused texels the colour of their nearest visible one.
+
+    Texture atlases keep arbitrary (often dark) RGB in the gaps between UV
+    islands; cut-outs have black or unrelated RGB behind their alpha mask.
+    Bilinear filtering and mipmap generation average that RGB into the visible
+    texels, which shows up as dark seams and single dark specks on walls.
+
+    DXT1 atlases have no alpha channel, so their padding is pure black
+    instead (``fill_black``).  A texture that is mostly black is left alone:
+    it is a genuine black texture, not an atlas with padding.  Alpha is never
+    changed, so the silhouette of cut-outs stays the same.
+
+    Returns the number of filled texels (0 when the image has no gaps).
+    """
+    n = width * height
+    if n == 0:
+        return 0
+    if visible is None:
+        has_alpha = image_has_alpha(rgba)
+        if has_alpha:
+            visible = bytearray(1 if rgba[i * 4 + 3] else 0 for i in range(n))
+        elif fill_black:
+            visible = bytearray(n)
+            black = 0
+            for i in range(n):
+                o = i * 4
+                if (rgba[o] < 8 and rgba[o + 1] < 8 and rgba[o + 2] < 8):
+                    black += 1
+                else:
+                    visible[i] = 1
+            # >35% black: a dark texture, not an atlas with padding.
+            if black == 0 or black * 20 > n * 7:
+                return 0
+        else:
+            return 0
+    filled_state = bytearray(n)
+    queue = array("i")
+    for i in range(n):
+        if visible[i]:
+            filled_state[i] = 1
+            queue.append(i)
+    if not queue or len(queue) == n:
+        return 0
+
+    head = 0
+    filled = 0
+    while head < len(queue):
+        i = queue[head]
+        head += 1
+        o = i * 4
+        r, g, b = rgba[o], rgba[o + 1], rgba[o + 2]
+        x = i % width
+        if x > 0 and not filled_state[i - 1]:
+            filled_state[i - 1] = 1
+            rgba[(i - 1) * 4:(i - 1) * 4 + 3] = bytes((r, g, b))
+            queue.append(i - 1)
+            filled += 1
+        if x + 1 < width and not filled_state[i + 1]:
+            filled_state[i + 1] = 1
+            rgba[(i + 1) * 4:(i + 1) * 4 + 3] = bytes((r, g, b))
+            queue.append(i + 1)
+            filled += 1
+        if i >= width and not filled_state[i - width]:
+            filled_state[i - width] = 1
+            rgba[(i - width) * 4:(i - width) * 4 + 3] = bytes((r, g, b))
+            queue.append(i - width)
+            filled += 1
+        if i + width < n and not filled_state[i + width]:
+            filled_state[i + width] = 1
+            rgba[(i + width) * 4:(i + width) * 4 + 3] = bytes((r, g, b))
+            queue.append(i + width)
+            filled += 1
+    return filled
+
+
+def image_has_alpha(rgba: bytes) -> bool:
+    return any(rgba[i] < 255 for i in range(3, len(rgba), 4))
+
+
+def select_format(fmt: str, has_alpha: bool) -> str:
+    """Resolve tex3ds ``auto-etc1`` explicitly.
+
+    ``auto-etc1`` looks at the TGA's channel layout, not at the values: a
+    32-bit TGA is encoded as ETC1A4 (8 bpp) even when every alpha byte is
+    255.  Opaque textures therefore need ``etc1`` (4 bpp), which halves the
+    VRAM they occupy on the 3DS.
+    """
+    if (fmt or "").lower() == "auto-etc1":
+        return "etc1a4" if has_alpha else "etc1"
+    return fmt
+
+
 def write_tga(path: str, rgba: bytes, w: int, h: int) -> None:
     header = bytearray(18)
     header[2] = 2                     # uncompressed true colour
@@ -229,11 +326,31 @@ def is_normal_map(path: str) -> bool:
 
 def convert_one(src: Source, out_root: str, max_size: int, fmt: str,
                 mipmaps: bool, keep_tga: bool, tex3ds: str,
-                extra_args: list[str]) -> dict:
+                extra_args: list[str], force_opaque: bool = False,
+                dilate: bool = True, fill_padding: bool = False) -> dict:
     raw = src.read()
     img = dds.decode_bytes(raw, src.path)
+    pixels = img.rgba
+    if dilate:
+        # Do this before downscaling: the resize already averages RGBA, so
+        # gap colours must be gone by then (otherwise they darken the whole
+        # mip chain, not just its top levels).  DXT1 atlases have no alpha,
+        # so their padding has to be recognised as pure black.
+        dilate_rgb(pixels, img.width, img.height, fill_black=fill_padding)
     tw, th = target_size(img.width, img.height, max_size)
-    pixels = resize_rgba(img.rgba, img.width, img.height, tw, th)
+    if (tw, th) != (img.width, img.height):
+        pixels = resize_rgba(pixels, img.width, img.height, tw, th)
+    if force_opaque:
+        # Materials without alpha test/blend ignore the alpha channel.  The
+        # texture atlases still carry alpha=0 in the gaps between UV islands,
+        # and the ETC1 encoder/GPU turns those texels black; bilinear
+        # filtering at island edges then draws black seams.  Flattening the
+        # alpha keeps the RGB the model is supposed to sample.
+        for i in range(3, len(pixels), 4):
+            pixels[i] = 255
+
+    has_alpha = image_has_alpha(pixels)
+    fmt = select_format(fmt, has_alpha)
 
     out_rel = os.path.splitext(src.path.replace("\\", "/"))[0] + ".t3x"
     out_path = os.path.join(out_root, *out_rel.split("/"))
@@ -265,9 +382,10 @@ def convert_one(src: Source, out_root: str, max_size: int, fmt: str,
         "height": th,
         "output": out_rel,
         "output_size": os.path.getsize(out_path),
-        "gpu_bytes": _gpu_size(
-            tw, th, fmt, mipmaps,
-            has_alpha=any(pixels[i] < 255 for i in range(3, len(pixels), 4))),
+        "format": fmt,
+        "has_alpha": has_alpha,
+        "fill_padding": fill_padding,
+        "gpu_bytes": _gpu_size(tw, th, fmt, mipmaps, has_alpha=has_alpha),
     }
 
 
@@ -285,10 +403,15 @@ def _gpu_size(width: int, height: int, fmt: str, mipmaps: bool,
     elif fmt in ("rgba5551", "rgb565", "rgba4", "rgba444", "la", "la8", "la88",
                  "hilo", "hilo8", "hilo88"):
         bpp = 2.0
-    elif fmt in ("auto-etc1", "etc1"):
-        bpp = 1.0 if has_alpha else 0.5
-    elif fmt == "etc1a4":
-        bpp = 1.0
+    elif fmt in ("auto-etc1", "etc1", "etc1a4"):
+        # auto-etc1 was already resolved by select_format(); an unresolved
+        # auto-etc1 still follows tex3ds and picks ETC1A4 for alpha input.
+        if fmt == "etc1":
+            bpp = 0.5
+        elif fmt == "etc1a4":
+            bpp = 1.0
+        else:
+            bpp = 1.0 if has_alpha else 0.5
     else:
         bpp = 1.0
     size = pow2(width) * pow2(height) * bpp
@@ -315,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--format", default="auto-etc1",
                     help="tex3ds -f value (default: auto-etc1)")
     ap.add_argument("--no-mipmaps", action="store_true")
+    ap.add_argument("--no-dilate", action="store_true",
+                    help="keep the RGB stored behind alpha=0 texels "
+                         "(mipmaps then bleed the atlas gap colour)")
     ap.add_argument("--include-normals", action="store_true",
                     help="also convert *_n.dds (block compression damages them)")
     ap.add_argument("--keep-tga", action="store_true",
@@ -359,7 +485,8 @@ def main(argv: list[str] | None = None) -> int:
             info = convert_one(
                 s, args.out, args.max_size, args.format,
                 not args.no_mipmaps, args.keep_tga, tex3ds,
-                args.tex3ds_args.split() if args.tex3ds_args else [])
+                args.tex3ds_args.split() if args.tex3ds_args else [],
+                dilate=not args.no_dilate)
             entries.append(info)
             print(f"[{i}/{len(work)}] {s.path}  "
                   f"{info['source_width']}x{info['source_height']} -> "

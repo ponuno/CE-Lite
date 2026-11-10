@@ -38,6 +38,17 @@ import nif as nif_mod
 import terrain_bake
 from gamefs import GameFiles
 
+try:
+    import numpy as np
+    import fast_simplification
+    from scipy.spatial import cKDTree
+    HAVE_DECIMATOR = True
+except Exception:      # converter still works without the optional packages
+    np = None
+    fast_simplification = None
+    cKDTree = None
+    HAVE_DECIMATOR = False
+
 MAX_F3M_BYTES = int(2.5 * 1024 * 1024)
 MAX_TEXTURE_BYTES = 4 * 1024 * 1024      # diffuse + normal maps together
 MAX_TOTAL_BYTES = 6 * 1024 * 1024        # 8 MiB linear heap, leave headroom
@@ -386,6 +397,142 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
     return result
 
 
+def split_batches(meshes, bin_size: float) -> list[nif_mod.Mesh]:
+    """Split merged material batches into spatial bins.
+
+    Merging by material makes a batch's AABB span the whole cell, so the
+    runtime's per-mesh frustum test can never reject it.  Cut each large
+    batch into ``bin_size`` squares (triangles assigned by centroid) and
+    rebuild only the vertices each bin references.  Terrain and water are
+    left alone: the ground is wanted everywhere and its edges must stay
+    welded to the neighbouring cells.
+    """
+    if bin_size <= 0.0:
+        return meshes
+    out: list[nif_mod.Mesh] = []
+    for mesh in meshes:
+        if (getattr(mesh, "terrain", False) or getattr(mesh, "water", False)
+                or len(mesh.indices) < 3 * 32):
+            out.append(mesh)
+            continue
+        tris = len(mesh.indices) // 3
+        buckets: dict[tuple[int, int], list[int]] = {}
+        for t in range(tris):
+            i0, i1, i2 = mesh.indices[t * 3:t * 3 + 3]
+            cx = (mesh.vertices[i0][0] + mesh.vertices[i1][0] +
+                  mesh.vertices[i2][0]) / 3.0
+            cy = (mesh.vertices[i0][1] + mesh.vertices[i1][1] +
+                  mesh.vertices[i2][1]) / 3.0
+            key = (int(cx // bin_size), int(cy // bin_size))
+            buckets.setdefault(key, []).append(t)
+        if len(buckets) <= 1:
+            out.append(mesh)
+            continue
+        for key in sorted(buckets):
+            sub = nif_mod.Mesh()
+            sub.name = f"{mesh.name}#{key[0]}_{key[1]}"
+            sub.texture = mesh.texture
+            sub.normal_texture = mesh.normal_texture
+            sub.detail_texture = getattr(mesh, "detail_texture", None)
+            sub.detail = getattr(mesh, "detail", False)
+            sub.material_alpha = mesh.material_alpha
+            sub.material_color = mesh.material_color
+            sub.alpha_blend = mesh.alpha_blend
+            sub.alpha_test = mesh.alpha_test
+            sub.alpha_threshold = mesh.alpha_threshold
+            sub.alpha_func = mesh.alpha_func
+            sub.blend_src = mesh.blend_src
+            sub.blend_dst = mesh.blend_dst
+            sub.two_sided = mesh.two_sided
+            sub.unlit = mesh.unlit
+            sub.terrain = False
+            sub.water = False
+            sub.lod = getattr(mesh, "lod", False)
+            remap: dict[int, int] = {}
+            for t in buckets[key]:
+                for old in mesh.indices[t * 3:t * 3 + 3]:
+                    new = remap.get(old)
+                    if new is None:
+                        new = len(remap)
+                        remap[old] = new
+                        sub.vertices.append(mesh.vertices[old])
+                        sub.normals.append(
+                            mesh.normals[old] if old < len(mesh.normals)
+                            else (0.0, 0.0, 1.0))
+                        sub.uvs.append(mesh.uvs[old] if old < len(mesh.uvs)
+                                       else (0.0, 0.0))
+                    sub.indices.append(new)
+            out.append(sub)
+    return out
+
+
+def decimate_batches(meshes, keep: float) -> list[nif_mod.Mesh]:
+    """Quadric-decimate each material batch to ``keep`` of its triangles.
+
+    The 3DS is triangle-bound: the full Goodsprings catalog has 1.7M triangles
+    region-wide.  The game's own NIFs carry no usable secondary LOD for most
+    statics, so simplify offline with fast_simplification (a quadric edge
+    collapse).  New vertices inherit UV/normal from the nearest original
+    vertex; at 240p this keeps texture islands and hard edges intact.
+    Terrain/water are left alone (their edges are stitched to neighbours).
+    """
+    if not keep or keep >= 0.999 or not HAVE_DECIMATOR:
+        return meshes
+    keep = max(0.1, min(0.99, float(keep)))
+    out: list[nif_mod.Mesh] = []
+    for mesh in meshes:
+        triangles = len(mesh.indices) // 3
+        if (triangles < 64 or getattr(mesh, "terrain", False)
+                or getattr(mesh, "water", False)):
+            out.append(mesh)
+            continue
+        try:
+            points = np.asarray(mesh.vertices, dtype=np.float64)
+            faces = np.asarray(mesh.indices, dtype=np.int64).reshape(-1, 3)
+            new_points, new_faces = fast_simplification.simplify(
+                points, faces, target_reduction=1.0 - keep)
+            if len(new_points) < 3 or len(new_faces) < 1:
+                out.append(mesh)
+                continue
+            # fast_simplification only carries geometry; attach the closest
+            # original vertex's texture/normal to every new vertex.
+            _, nearest = cKDTree(points).query(new_points)
+            sub = nif_mod.Mesh()
+            sub.name = mesh.name
+            sub.texture = mesh.texture
+            sub.normal_texture = mesh.normal_texture
+            sub.detail_texture = getattr(mesh, "detail_texture", None)
+            sub.detail = getattr(mesh, "detail", False)
+            sub.material_alpha = mesh.material_alpha
+            sub.material_color = mesh.material_color
+            sub.material_emissive = getattr(mesh, "material_emissive",
+                                             (0.0, 0.0, 0.0))
+            sub.alpha_blend = mesh.alpha_blend
+            sub.alpha_test = mesh.alpha_test
+            sub.alpha_threshold = mesh.alpha_threshold
+            sub.alpha_func = mesh.alpha_func
+            sub.blend_src = mesh.blend_src
+            sub.blend_dst = mesh.blend_dst
+            sub.two_sided = mesh.two_sided
+            sub.unlit = mesh.unlit
+            sub.terrain = getattr(mesh, "terrain", False)
+            sub.water = getattr(mesh, "water", False)
+            sub.lod = getattr(mesh, "lod", False)
+            sub.vertices = [tuple(float(v) for v in p) for p in new_points]
+            sub.normals = [
+                mesh.normals[int(i)] if int(i) < len(mesh.normals)
+                else (0.0, 0.0, 1.0) for i in nearest]
+            sub.uvs = [
+                mesh.uvs[int(i)] if int(i) < len(mesh.uvs) else (0.0, 0.0)
+                for i in nearest]
+            sub.indices = [int(i) for i in new_faces.reshape(-1)]
+            out.append(sub)
+        except Exception:
+            # Never fail a cell because one mesh could not be simplified.
+            out.append(mesh)
+    return out
+
+
 def scene_stats(meshes) -> dict:
     return {
         "batches": len(meshes),
@@ -479,6 +626,15 @@ def main(argv: list[str] | None = None) -> int:
                     help="add the exterior LAND heightmap as a terrain mesh")
     ap.add_argument("--land-uv", type=float, default=16.0,
                     help="terrain texture repeats per cell (default 16)")
+    ap.add_argument("--mesh-bin", type=float, default=0.0,
+                    help="split merged props into this many world units per "
+                         "bin so per-mesh culling can reject them (0 = off)")
+    ap.add_argument("--decimate", type=float, default=0.0,
+                    help="keep this fraction of each prop's triangles "
+                         "(0 = off, 0.45 = 55%% reduction)")
+    ap.add_argument("--lod-drop-size", type=float, default=96.0,
+                    help="skip props smaller than this (world units) when "
+                         "converting an authored LOD cell")
     ap.add_argument("--bake-terrain", dest="bake_terrain",
                     action="store_true", default=True,
                     help="composite LAND base/alpha layers into one per-cell "
@@ -574,6 +730,8 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     by ``convert_world.py``: ``write_scene``, ``scene_path``, ``camera_path``,
     ``report_path``, ``model_cache`` and ``texture_cache``.
     """
+    use_lod = bool(getattr(args, "use_lod", False))
+    lod_drop_size = float(getattr(args, "lod_drop_size", 0.0) or 0.0)
     signatures = None
     if getattr(args, "signatures", None):
         signatures = {s.strip().upper() for s in args.signatures.split(",")
@@ -582,7 +740,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     refs = esm.refs(cell)
     skipped = {"missing form": 0, "actor": 0, "marker": 0, "no model": 0,
                "outside radius": 0, "limit": 0, "signature": 0,
-               "model budget": 0, "cell budget": 0}
+               "model budget": 0, "cell budget": 0, "lod small": 0}
     candidates = []
     for ref in refs:
         form = esm.form(ref.base_id)
@@ -602,6 +760,15 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         if not form.model:
             skipped["no model"] += 1
             continue
+        if (use_lod and lod_drop_size > 0 and
+                not (form.model or "").lower().endswith(".spt") and
+                form.bounds):
+            x0, y0, z0, x1, y1, z1 = form.bounds
+            size = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 +
+                             (z1 - z0) ** 2)
+            if size < lod_drop_size:
+                skipped["lod small"] += 1
+                continue
         candidates.append((ref, form))
 
     center = None
@@ -671,10 +838,20 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     model_cache = getattr(args, "model_cache", None)
     if model_cache is None:
         model_cache = {}
+
+    def model_for(form) -> str:
+        """Authored ``_lod.nif`` variant for far-cell conversion."""
+        raw = form.model or ""
+        if use_lod and not raw.lower().endswith(".spt"):
+            lod = game.lod_model(raw)
+            if lod:
+                return lod
+        return raw
+
     errors: list[str] = []
     unsupported: dict[str, int] = {}
     for _ref, form in candidates:
-        key = form.model.replace("\\", "/").lower()
+        key = model_for(form).replace("\\", "/").lower()
         if key.endswith(".spt"):
             # SpeedTree: a crossed billboard is built from OBND and the
             # pre-rendered billboard texture at REFR time.
@@ -682,7 +859,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         if key in model_cache:
             continue
         try:
-            data, archive, resolved = game.read_model(form.model)
+            data, archive, resolved = game.read_model(model_for(form))
             niche = nif_mod.NifFile(data).scene()
             model_cache[key] = {"scene": niche, "archive": archive,
                                 "resolved": resolved}
@@ -690,12 +867,12 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                 unsupported[name] = unsupported.get(name, 0) + count
         except Exception as exc:
             model_cache[key] = {"error": f"{type(exc).__name__}: {exc}"}
-            errors.append(f"{form.model}: {model_cache[key]['error']}")
+            errors.append(f"{model_for(form)}: {model_cache[key]['error']}")
 
     def model_triangles(form) -> int:
         if (form.model or "").lower().endswith(".spt"):
             return 4            # two crossed quads
-        info = model_cache.get(form.model.replace("\\", "/").lower())
+        info = model_cache.get(model_for(form).replace("\\", "/").lower())
         scene = (info or {}).get("scene")
         if scene is None:
             return 0
@@ -718,7 +895,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         # sorting by triangle count alone would erase every house from a dense
         # cell once the budget runs out.
         def ref_priority(form) -> tuple[int, int]:
-            model = (form.model or "").lower()
+            model = model_for(form).lower()
             if form.signature == "SCOL" or "architecture" in model:
                 # Largest first: a town's houses matter more than its road
                 # segments, and the model cap already removed giant corn/fence
@@ -775,7 +952,8 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             item["meshes"] += 1
             item["triangles"] += 4
             continue
-        info = model_cache.get(form.model.replace("\\", "/").lower())
+        resolved_model = model_for(form)
+        info = model_cache.get(resolved_model.replace("\\", "/").lower())
         if not info or "scene" not in info:
             continue
         used = 0
@@ -805,8 +983,8 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         if used:
             used_refs += 1
             item = model_counts.setdefault(
-                form.model, {"model": form.model, "refs": 0, "meshes": 0,
-                             "triangles": 0})
+                resolved_model, {"model": resolved_model, "refs": 0,
+                                 "meshes": 0, "triangles": 0})
             item["refs"] += 1
             item["meshes"] += used
             item["triangles"] += sum(len(m.indices) // 3
@@ -901,6 +1079,12 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         raise CellConversionError("no geometry after filtering")
 
     batches = group_meshes(transformed)
+    # Triangle budget: simplify merged material batches before the spatial
+    # split, so bins share identical simplified vertices at their borders.
+    batches = decimate_batches(batches, float(getattr(args, "decimate", 0) or 0))
+    # Merged batches span the cell; spatial bins let the runtime reject
+    # meshes outside the camera frustum (per-mesh culling).
+    batches = split_batches(batches, float(getattr(args, "mesh_bin", 0) or 0))
     hook = getattr(args, "mesh_filter", None)
     if hook is not None:
         hook(batches)
@@ -938,6 +1122,30 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
 
     texture_cache = getattr(args, "texture_cache", None)
 
+    # Textures used by an alpha-tested/blended mesh must keep their alpha;
+    # everything else is encoded opaque (see convert_textures.convert_one:
+    # ETC1 turns alpha=0 atlas gaps black and bilinear filtering smears them
+    # into the visible surface).
+    cutout_textures: set[str] = set()
+    for batch in batches:
+        if (getattr(batch, "alpha_test", False) or
+                getattr(batch, "alpha_blend", False) or
+                getattr(batch, "material_alpha", 1.0) < 0.999):
+            raw = (getattr(batch, "texture", "") or "").replace("\\", "/").lower()
+            if raw:
+                cutout_textures.add(raw)
+
+    # convert_world reuses one args object across cells; a texture that is a
+    # cut-out in *any* cell must be encoded with alpha everywhere, because the
+    # .t3x path is shared.  Never downgrade it back to opaque ETC1 later (that
+    # would make the cut-out cells render solid).
+    seen_cutouts = getattr(args, "cutout_textures_seen", None)
+    if seen_cutouts is None:
+        seen_cutouts = set()
+        args.cutout_textures_seen = seen_cutouts
+    seen_cutouts.update(cutout_textures)
+    cutout_textures = seen_cutouts
+
     def texture_output_exists(info: dict) -> bool:
         rel = info.get("output")
         return bool(rel and os.path.isfile(
@@ -960,8 +1168,13 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                 total += external.get("output_size", 0)
                 gpu_total += external.get("gpu_bytes", 0)
                 continue
+            force_opaque = not (attr == "texture" and raw in cutout_textures)
+            # Diffuse atlases (DXT1) mark unused space as pure black; dilate
+            # it before downscaling so the generated mip chain stays clean.
+            fill_padding = (attr == "texture")
             if texture_cache is not None:
-                cached = texture_cache.get((attr, raw))
+                cached = texture_cache.get(
+                    (attr, raw, force_opaque, fill_padding))
                 if cached is not None and texture_output_exists(cached):
                     report[raw] = cached
                     total += cached["output_size"]
@@ -973,11 +1186,17 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                 missing.append(raw)
                 continue
             try:
+                # Opaque world textures are encoded without mips: the GPU's
+                # filtered mip levels of these atlases are what turned into
+                # the black specks seen on distant walls (level 0 is clean,
+                # which is why they vanished up close).  Cut-outs keep mips.
+                mipmaps = not (attr == "texture" and force_opaque)
                 info = convert_textures.convert_one(
-                    source, out_dir, max_side, fmt, True, False, tex3ds, [])
+                    source, out_dir, max_side, fmt, mipmaps, False, tex3ds, [],
+                    force_opaque=force_opaque, fill_padding=fill_padding)
                 report[raw] = info
                 if texture_cache is not None:
-                    texture_cache[(attr, raw)] = info
+                    texture_cache[(attr, raw, force_opaque, fill_padding)] = info
                 total += info["output_size"]
                 gpu_total += info.get("gpu_bytes", info["output_size"])
                 print(f"  {label} {raw}: {info['width']}x{info['height']} -> "

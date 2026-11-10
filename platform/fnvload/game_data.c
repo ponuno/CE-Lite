@@ -7,11 +7,36 @@
 #include <math.h>
 
 #include "plat.h"
+#include "read_delay.h"
 #include "game_data.h"
 
 static G5mScene* s_scenes;
 static int s_scene_count;
 static bool s_loaded;
+
+/* Read a sidecar in one sequential pass and parse it from memory.  A G5M is
+ * only ~250 KiB but the parser issues one fread per shape/field; on the 3DS
+ * SD that turned into 1.1-1.4 s per cell.  The caller owns *buffer. */
+static FILE* open_buffered(const char* path, void** buffer)
+{
+    *buffer = NULL;
+    size_t size = 0;
+    if (!read_file_delayed(path, buffer, &size) ||
+        size == 0 || size > 64u * 1024u * 1024u)
+    {
+        free(*buffer);
+        *buffer = NULL;
+        return NULL;
+    }
+    FILE* f = fmemopen(*buffer, size, "rb");
+    if (!f)
+    {
+        free(*buffer);
+        *buffer = NULL;
+        return NULL;
+    }
+    return f;
+}
 
 typedef struct
 {
@@ -90,18 +115,20 @@ void game_data_free(void)
 bool game_data_load(const char* path)
 {
     game_data_free();
-    FILE* f = fopen(path, "rb");
+    void* buffer = NULL;
+    FILE* f = open_buffered(path, &buffer);
     if (!f)
     {
         plat_log("game: cannot open %s\n", path);
         return false;
     }
+#define G5M_CLOSE() do { fclose(f); free(buffer); } while (0)
     G5mReader r = { f, path, false };
     char magic[4];
     if (!rd_bytes(&r, magic, 4) || memcmp(magic, "G5M1", 4) != 0)
     {
         plat_log("game: %s is not a G5M1 file\n", path);
-        fclose(f);
+        G5M_CLOSE();
         return false;
     }
     u32 version = rd_u32(&r);
@@ -109,21 +136,21 @@ bool game_data_load(const char* path)
     {
         plat_log("game: %s: unsupported G5M version %u\n", path,
                  (unsigned)version);
-        fclose(f);
+        G5M_CLOSE();
         return false;
     }
     u32 scene_count = rd_u32(&r);
     if (r.error || scene_count == 0 || scene_count > G5M_MAX_SCENES)
     {
         plat_log("game: %s: bad scene count %u\n", path, (unsigned)scene_count);
-        fclose(f);
+        G5M_CLOSE();
         return false;
     }
     s_scenes = (G5mScene*)calloc(scene_count, sizeof(G5mScene));
     if (!s_scenes)
     {
         plat_log("game: out of memory for scenes\n");
-        fclose(f);
+        G5M_CLOSE();
         return false;
     }
     s_scene_count = (int)scene_count;
@@ -261,7 +288,8 @@ bool game_data_load(const char* path)
             r.error = true;
         }
     }
-    fclose(f);
+    G5M_CLOSE();
+#undef G5M_CLOSE
     if (r.error)
     {
         game_data_free();

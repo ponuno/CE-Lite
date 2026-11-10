@@ -23,6 +23,17 @@
 #define WORLD_INDEX_VERSION 1
 #define WORLD_CELL_SIZE 4096.0f
 #define WORLD_LOD_CELLS 4
+/* Keep the current ring until the camera is this far inside the next cell.
+ * Without it a player standing on a grid line swaps 2 cells back and forth
+ * every frame. */
+#define WORLD_CELL_HYSTERESIS 512.0f
+/* Mesh loads are spread over frames: stay under this much main-thread time
+ * per world_update(), but always make progress on at least one mesh. */
+#define WORLD_LOAD_BUDGET_US 4000
+#define WORLD_LOAD_MAX_STEPS 8
+/* How far ahead of the camera the next cells are prioritised, in seconds of
+ * current motion. */
+#define WORLD_PREFETCH_SECONDS 3.0f
 
 static WorldIndexCell* s_cells;
 static int s_cell_count;
@@ -35,9 +46,81 @@ static char s_texture_root[512];
 static char s_tex_root_full[640];
 static char s_cell_dir[256];
 static char s_lod_dir[256];
+/* Isolate a hardware GPU hang: frametrace.txt logs every draw pass and
+ * syncs after it; nosky/nolod/nocells skip one part of the world. */
+static bool s_dbg_ready;
+static bool s_dbg_trace;
+static bool s_dbg_no_sky;
+static bool s_dbg_no_lod;
+static bool s_dbg_no_cells;
+static bool s_dbg_no_fog;
+/* Fog is off by default: New Vegas uses a very light aerial haze, not a
+ * fog wall.  sdmc:/3ds/fnv/fog.txt opts in (nofog.txt still forces it off). */
+static bool s_dbg_fog;
+/* Free-fly only needs collision data when worldgame.txt is present; reading
+ * every cell's .game costs ~80 ms and hundreds of KiB that the fly camera
+ * never uses. */
+static bool s_want_game;
+static int s_game_override = -1;   /* -1 = worldgame.txt, 0/1 = forced */
+
+static bool world_debug_file(const char* name)
+{
+    char path[128];
+    snprintf(path, sizeof path, "sdmc:/3ds/fnv/%s", name);
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static void world_debug_flags(void)
+{
+    if (s_dbg_ready) return;
+    s_dbg_ready = true;
+    s_dbg_trace = world_debug_file("frametrace.txt");
+    s_dbg_no_sky = world_debug_file("nosky.txt");
+    s_dbg_no_lod = world_debug_file("nolod.txt");
+    s_dbg_no_cells = world_debug_file("nocells.txt");
+    s_dbg_no_fog = world_debug_file("nofog.txt");
+    s_dbg_fog = world_debug_file("fog.txt");
+    s_want_game = s_game_override >= 0 ? (s_game_override != 0)
+                                      : world_debug_file("worldgame.txt");
+    if (s_dbg_trace || s_dbg_no_sky || s_dbg_no_lod || s_dbg_no_cells ||
+        s_dbg_no_fog || s_dbg_fog || s_want_game)
+        plat_log("world: debug sky=%d lod=%d cells=%d fog=%d trace=%d "
+                 "game=%d\n", !s_dbg_no_sky, !s_dbg_no_lod, !s_dbg_no_cells,
+                 s_dbg_fog && !s_dbg_no_fog, s_dbg_trace, s_want_game);
+}
+
+bool world_trace_enabled(void)
+{
+    world_debug_flags();
+    return s_dbg_trace;
+}
+
+/* Free-fly keeps .game loading off while streaming, but the spawn needs the
+ * terrain height once to place the camera above ground.  Forced on during the
+ * warm-up frames, then off again. */
+void world_set_game_data(bool enabled)
+{
+    s_game_override = enabled ? 1 : 0;
+    s_want_game = enabled;
+}
+
+static void trace_sync(const char* label)
+{
+    if (!s_dbg_trace) return;
+    C3D_FrameSync();
+    plat_log("world: trace %s\n", label);
+}
+
 static float s_spawn[3];
 static float s_spawn_yaw;
 static int s_center_gx, s_center_gy;
+static bool s_center_valid;
+static float s_prev_eye[3];
+static bool s_prev_eye_valid;
+static float s_vel[2];
 static bool s_loaded;
 
 typedef struct
@@ -101,11 +184,12 @@ static void join_path(char* out, size_t size, const char* dir,
     snprintf(out, size, "%s%s%s", dir, slash ? "" : "/", rel);
 }
 
-static void cell_paths(int gx, int gy, char* scene, size_t scene_size,
+static void cell_paths(int gx, int gy, bool lod, char* scene, size_t scene_size,
                        char* game, size_t game_size)
 {
     char rel[512];
-    snprintf(rel, sizeof rel, "%s%d_%d.f3m", s_cell_dir, gx, gy);
+    snprintf(rel, sizeof rel, "%s%d_%d%s.f3m", s_cell_dir, gx, gy,
+             lod ? ".lod" : "");
     join_path(scene, scene_size, s_dir, rel);
     snprintf(rel, sizeof rel, "%s%d_%d.game", s_cell_dir, gx, gy);
     join_path(game, game_size, s_dir, rel);
@@ -121,16 +205,25 @@ static void lod_path(int bx, int by, char* out, size_t size)
 static WorldCellSlot* find_slot(int gx, int gy)
 {
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if ((s_resident[i].loaded || s_resident[i].failed) &&
+        if ((s_resident[i].loaded || s_resident[i].failed ||
+             s_resident[i].loading) &&
             s_resident[i].gx == gx && s_resident[i].gy == gy)
             return &s_resident[i];
+    return NULL;
+}
+
+static WorldCellSlot* find_loading_slot(void)
+{
+    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+        if (s_resident[i].loading) return &s_resident[i];
     return NULL;
 }
 
 static WorldCellSlot* free_slot(void)
 {
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (!s_resident[i].loaded && !s_resident[i].failed)
+        if (!s_resident[i].loaded && !s_resident[i].failed &&
+            !s_resident[i].loading)
             return &s_resident[i];
     return NULL;
 }
@@ -138,7 +231,13 @@ static WorldCellSlot* free_slot(void)
 static void unload_slot(WorldCellSlot* slot)
 {
     if (!slot) return;
-    if (slot->loaded)
+    if (slot->loading)
+    {
+        plat_log("world: abort load %d,%d (linear free %u)\n",
+                 slot->gx, slot->gy, (unsigned)linearSpaceFree());
+        f3m_cell_load_abort(&slot->render);
+    }
+    else if (slot->loaded)
     {
         plat_log("world: unload %d,%d (linear free %u)\n", slot->gx, slot->gy,
                  (unsigned)linearSpaceFree());
@@ -172,17 +271,37 @@ static void unload_lod_slot(WorldLodSlot* slot)
     memset(slot, 0, sizeof *slot);
 }
 
-static bool load_slot(WorldCellSlot* slot, int gx, int gy)
+/* Begin streaming one cell.  Only the F3M header (and its bounds) is read
+ * here; meshes arrive in step_load_slot() over the next frames, so a boundary
+ * crossing does not stall the render thread for a whole cell. */
+static bool start_load_slot(WorldCellSlot* slot, int gx, int gy, bool lod)
 {
     char scene_path[640], game_path[640];
-    cell_paths(gx, gy, scene_path, sizeof scene_path,
+    cell_paths(gx, gy, lod, scene_path, sizeof scene_path,
                game_path, sizeof game_path);
     slot->gx = gx;
     slot->gy = gy;
+    slot->loading = false;
+    slot->lod_file = lod;
     if (!f3m_load_cell_file(scene_path, s_dir, &slot->meta))
     {
-        slot->failed = true;
-        return false;
+        if (lod)
+        {
+            /* Authored LOD missing: fall back to the full cell, but keep the
+             * ring role flag so world_update does not reload it every frame. */
+            cell_paths(gx, gy, false, scene_path, sizeof scene_path,
+                       game_path, sizeof game_path);
+            if (!f3m_load_cell_file(scene_path, s_dir, &slot->meta))
+            {
+                slot->failed = true;
+                return false;
+            }
+        }
+        else
+        {
+            slot->failed = true;
+            return false;
+        }
     }
     if (linearSpaceFree() < (size_t)slot->meta.size + 512 * 1024)
     {
@@ -192,15 +311,51 @@ static bool load_slot(WorldCellSlot* slot, int gx, int gy)
                      gx, gy, slot->meta.size, (unsigned)linearSpaceFree());
         return false;
     }
-    if (!f3m_reload_cell_file(&slot->meta, &slot->render))
+    if (!f3m_cell_load_begin(&slot->meta, &slot->render))
     {
         slot->failed = true;
         return false;
     }
-    slot->scene = game_data_read_scene(game_path);
+    slot->loading = true;
+    plat_log("world: stream %d,%d: %d meshes, resident %d, linear free %u\n",
+             gx, gy, slot->render.mesh_count, world_resident_count(),
+             (unsigned)linearSpaceFree());
+    return true;
+}
+
+/* Advance the active load by one mesh, or finish it.  Returns false while
+ * more meshes remain. */
+static bool step_load_slot(WorldCellSlot* slot)
+{
+    int result = f3m_cell_load_step(&slot->render);
+    if (result < 0)
+    {
+        slot->loading = false;
+        slot->failed = true;
+        return false;
+    }
+    if (result == 0) return false;
+    slot->loading = false;
+    char scene_path[640], game_path[640];
+    cell_paths(slot->gx, slot->gy, slot->lod_file, scene_path,
+               sizeof scene_path, game_path, sizeof game_path);
+    if (s_want_game)
+    {
+        unsigned long long scene_start = os_ticks();
+        slot->scene = game_data_read_scene(game_path);
+        unsigned long long freq = os_tick_freq();
+        if (freq)
+        {
+            float ms = (float)((double)(os_ticks() - scene_start) * 1000.0 /
+                               (double)freq);
+            if (ms >= 40.0f)
+                plat_log("world: slow collision %d,%d: %.0f ms\n",
+                         slot->gx, slot->gy, ms);
+        }
+    }
     slot->loaded = true;
     plat_log("world: load %d,%d: %d meshes%s, resident %d, linear free %u\n",
-             gx, gy, slot->render.mesh_count,
+             slot->gx, slot->gy, slot->render.mesh_count,
              slot->scene ? ", collision" : ", no game data",
              world_resident_count(), (unsigned)linearSpaceFree());
     return true;
@@ -354,6 +509,9 @@ bool world_load(const char* dir)
 
 void world_free(void)
 {
+    plat_log("world: free begin (resident %d, lod %d, textures %d)\n",
+             world_resident_count(), world_resident_lod_count(),
+             f3m_texture_cache_count());
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
         unload_slot(&s_resident[i]);
     for (int i = 0; i < WORLD_MAX_LOD; ++i)
@@ -364,9 +522,13 @@ void world_free(void)
     s_lods = NULL;
     s_cell_count = 0;
     s_lod_count = 0;
+    s_center_valid = false;
+    s_prev_eye_valid = false;
+    s_vel[0] = s_vel[1] = 0.0f;
     s_loaded = false;
     f3m_texture_cache_clear();
     collision_set_cell_source(NULL);
+    plat_log("world: free done\n");
 }
 
 bool world_loaded(void)
@@ -425,41 +587,161 @@ const G5mCell* world_find_cell(int gx, int gy)
     return NULL;
 }
 
+/* Floor division: C truncates toward zero, which maps -17/4 to -4 but the
+ * LOD block containing cell -17 starts at -20.  The whole Goodsprings region
+ * is at negative grid coordinates, so this used to select the wrong block. */
+static int floor_div(int value, int divisor)
+{
+    int q = value / divisor;
+    if ((value % divisor) != 0 && ((value < 0) != (divisor < 0))) --q;
+    return q;
+}
+
+/* Keep the current cell until the camera is clearly inside the next one.
+ * Standing on a grid line otherwise swaps cells (and two full loads) every
+ * frame. */
+static void update_center(const float eye[3])
+{
+    int gx = (int)floorf(eye[0] / WORLD_CELL_SIZE);
+    int gy = (int)floorf(eye[1] / WORLD_CELL_SIZE);
+    if (!s_center_valid)
+    {
+        s_center_gx = gx;
+        s_center_gy = gy;
+        s_center_valid = true;
+        return;
+    }
+    if (gx != s_center_gx)
+    {
+        float edge = (gx > s_center_gx)
+                   ? (float)(s_center_gx + 1) * WORLD_CELL_SIZE
+                   : (float)s_center_gx * WORLD_CELL_SIZE;
+        if (fabsf(eye[0] - edge) >= WORLD_CELL_HYSTERESIS)
+            s_center_gx = gx;
+    }
+    if (gy != s_center_gy)
+    {
+        float edge = (gy > s_center_gy)
+                   ? (float)(s_center_gy + 1) * WORLD_CELL_SIZE
+                   : (float)s_center_gy * WORLD_CELL_SIZE;
+        if (fabsf(eye[1] - edge) >= WORLD_CELL_HYSTERESIS)
+            s_center_gy = gy;
+    }
+}
+
+/* Smoothed camera velocity, used only to order cell prefetch. */
+static void update_velocity(const float eye[3])
+{
+    static unsigned long long last_tick;
+    unsigned long long now = os_ticks();
+    unsigned long long freq = os_tick_freq();
+    if (!s_prev_eye_valid)
+    {
+        s_prev_eye[0] = eye[0];
+        s_prev_eye[1] = eye[1];
+        s_prev_eye_valid = true;
+        last_tick = now;
+        return;
+    }
+    float dt = freq ? (float)((double)(now - last_tick) / (double)freq) : 0.0f;
+    last_tick = now;
+    if (dt > 1e-3f)
+    {
+        float vx = (eye[0] - s_prev_eye[0]) / dt;
+        float vy = (eye[1] - s_prev_eye[1]) / dt;
+        /* Blend so a single long frame does not slam the prefetch direction. */
+        s_vel[0] = s_vel[0] * 0.75f + vx * 0.25f;
+        s_vel[1] = s_vel[1] * 0.75f + vy * 0.25f;
+    }
+    s_prev_eye[0] = eye[0];
+    s_prev_eye[1] = eye[1];
+}
+
 void world_update(const float eye[3])
 {
     if (!s_loaded) return;
-    s_center_gx = (int)floorf(eye[0] / WORLD_CELL_SIZE);
-    s_center_gy = (int)floorf(eye[1] / WORLD_CELL_SIZE);
+    update_center(eye);
+    update_velocity(eye);
+
+    /* Where the camera will be in a few seconds: prefetch that cell first so
+     * it is resident before the boundary is crossed. */
+    float ahead[2] = {
+        eye[0] + s_vel[0] * WORLD_PREFETCH_SECONDS,
+        eye[1] + s_vel[1] * WORLD_PREFETCH_SECONDS,
+    };
+    float ahead_len = sqrtf((ahead[0] - eye[0]) * (ahead[0] - eye[0]) +
+                            (ahead[1] - eye[1]) * (ahead[1] - eye[1]));
+    if (ahead_len > WORLD_CELL_SIZE)
+    {
+        ahead[0] = eye[0] + (ahead[0] - eye[0]) *
+                   (WORLD_CELL_SIZE / ahead_len);
+        ahead[1] = eye[1] + (ahead[1] - eye[1]) *
+                   (WORLD_CELL_SIZE / ahead_len);
+    }
 
     /* Unload far cells first; this keeps a ring swap under the heap limit. */
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
     {
         WorldCellSlot* slot = &s_resident[i];
-        if (!slot->loaded && !slot->failed) continue;
+        if (!slot->loaded && !slot->failed && !slot->loading) continue;
         int dx = slot->gx - s_center_gx;
         int dy = slot->gy - s_center_gy;
         if (dx < 0) dx = -dx;
         if (dy < 0) dy = -dy;
-        if (dx + dy > WORLD_NEAR_RADIUS)
+        bool want_lod = slot->gx != s_center_gx || slot->gy != s_center_gy;
+        if (dx + dy > WORLD_NEAR_RADIUS ||
+            (slot->loaded && slot->lod_file != want_lod))
             unload_slot(slot);
     }
+    int center_bx = floor_div(s_center_gx, WORLD_LOD_CELLS) * WORLD_LOD_CELLS;
+    int center_by = floor_div(s_center_gy, WORLD_LOD_CELLS) * WORLD_LOD_CELLS;
     for (int i = 0; i < WORLD_MAX_LOD; ++i)
     {
         WorldLodSlot* slot = &s_lod_resident[i];
         if (!slot->loaded && !slot->failed) continue;
-        int dx = (slot->bx / WORLD_LOD_CELLS) -
-                 (s_center_gx / WORLD_LOD_CELLS);
-        int dy = (slot->by / WORLD_LOD_CELLS) -
-                 (s_center_gy / WORLD_LOD_CELLS);
+        int dx = floor_div(slot->bx, WORLD_LOD_CELLS) -
+                 floor_div(center_bx, WORLD_LOD_CELLS);
+        int dy = floor_div(slot->by, WORLD_LOD_CELLS) -
+                 floor_div(center_by, WORLD_LOD_CELLS);
         if (dx < 0) dx = -dx;
         if (dy < 0) dy = -dy;
         if (dx > WORLD_LOD_RADIUS || dy > WORLD_LOD_RADIUS)
             unload_lod_slot(slot);
     }
 
-    /* Load at most one near cell and one LOD block per update. */
+    /* Finish the cell already streaming before starting another one.  Each
+     * step loads one mesh, so the frame cost is bounded by the largest mesh
+     * instead of the whole cell. */
+    WorldCellSlot* loading = find_loading_slot();
+    if (loading)
+    {
+        unsigned long long freq = os_tick_freq();
+        unsigned long long budget =
+            (freq * WORLD_LOAD_BUDGET_US) / 1000000ULL;
+        if (!budget) budget = 1;
+        unsigned long long start = os_ticks();
+        int steps = 0;
+        while (loading->loading)
+        {
+            unsigned long long mesh_start = os_ticks();
+            step_load_slot(loading);
+            if (freq)
+            {
+                float ms = (float)((double)(os_ticks() - mesh_start) *
+                                   1000.0 / (double)freq);
+                if (ms >= 40.0f)
+                    plat_log("world: slow mesh %d,%d: %.0f ms\n",
+                             loading->gx, loading->gy, ms);
+            }
+            if (++steps >= WORLD_LOAD_MAX_STEPS) break;
+            if (os_ticks() - start >= budget) break;
+        }
+        if (loading->loading) return;
+    }
+
+    /* Pick the nearest missing cell, biased toward where the camera is going. */
     const WorldIndexCell* best = NULL;
-    int best_distance = 0;
+    float best_distance = 0.0f;
     for (int i = 0; i < s_cell_count; ++i)
     {
         const WorldIndexCell* cell = &s_cells[i];
@@ -470,7 +752,11 @@ void world_update(const float eye[3])
         if (dy < 0) dy = -dy;
         if (dx + dy > WORLD_NEAR_RADIUS) continue;
         if (find_slot(cell->gx, cell->gy)) continue;
-        int distance = dx * dx + dy * dy;
+        float cx = ((float)cell->gx + 0.5f) * WORLD_CELL_SIZE;
+        float cy = ((float)cell->gy + 0.5f) * WORLD_CELL_SIZE;
+        float ddx = cx - ahead[0];
+        float ddy = cy - ahead[1];
+        float distance = ddx * ddx + ddy * ddy;
         if (!best || distance < best_distance)
         {
             best = cell;
@@ -480,36 +766,46 @@ void world_update(const float eye[3])
     if (best)
     {
         WorldCellSlot* slot = free_slot();
-        if (slot) load_slot(slot, best->gx, best->gy);
-    }
-
-    const WorldIndexLod* best_lod = NULL;
-    int best_lod_distance = 0;
-    int center_bx = (s_center_gx / WORLD_LOD_CELLS) * WORLD_LOD_CELLS;
-    int center_by = (s_center_gy / WORLD_LOD_CELLS) * WORLD_LOD_CELLS;
-    for (int i = 0; i < s_lod_count; ++i)
-    {
-        const WorldIndexLod* lod = &s_lods[i];
-        if (!(lod->flags & WORLD_LOD_SCENE)) continue;
-        int dx = lod->bx - center_bx;
-        int dy = lod->by - center_by;
-        if (dx < 0) dx = -dx;
-        if (dy < 0) dy = -dy;
-        if (dx > WORLD_LOD_RADIUS * WORLD_LOD_CELLS ||
-            dy > WORLD_LOD_RADIUS * WORLD_LOD_CELLS)
-            continue;
-        if (find_lod_slot(lod->bx, lod->by)) continue;
-        int distance = dx * dx + dy * dy;
-        if (!best_lod || distance < best_lod_distance)
+        if (slot)
         {
-            best_lod = lod;
-            best_lod_distance = distance;
+            bool lod = best->gx != s_center_gx || best->gy != s_center_gy;
+            start_load_slot(slot, best->gx, best->gy, lod);
         }
     }
-    if (best_lod)
+
+    /* LOD carpet: blocks are small (~50 KiB), so fill two per update until
+     * the whole ring is present. */
+    for (int lod_loads = 0; lod_loads < 2; ++lod_loads)
     {
+        const WorldIndexLod* best_lod = NULL;
+        int best_lod_distance = 0;
+        for (int i = 0; i < s_lod_count; ++i)
+        {
+            const WorldIndexLod* lod = &s_lods[i];
+            if (!(lod->flags & WORLD_LOD_SCENE)) continue;
+            int dx = lod->bx - center_bx;
+            int dy = lod->by - center_by;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            if (dx > WORLD_LOD_RADIUS * WORLD_LOD_CELLS ||
+                dy > WORLD_LOD_RADIUS * WORLD_LOD_CELLS)
+                continue;
+            if (find_lod_slot(lod->bx, lod->by)) continue;
+            int distance = dx * dx + dy * dy;
+            if (!best_lod || distance < best_lod_distance)
+            {
+                best_lod = lod;
+                best_lod_distance = distance;
+            }
+        }
+        if (!best_lod) break;
         WorldLodSlot* slot = free_lod_slot();
-        if (slot) load_lod_slot(slot, best_lod->bx, best_lod->by);
+        if (!slot) break;
+        if (!load_lod_slot(slot, best_lod->bx, best_lod->by))
+        {
+            /* Deferred (memory) or failed; do not spin on it this frame. */
+            break;
+        }
     }
 }
 
@@ -517,33 +813,64 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
                 float yaw_deg, float pitch_deg)
 {
     (void)target;
-    f3m_draw_sky(eye, yaw_deg, pitch_deg, 60000.0f);
-    f3m_fog_begin(1.0f, 60000.0f, 0.00009f, 1.4f, 0xB9B4A6);
+    world_debug_flags();
+    f3m_stats_reset();
+    if (s_dbg_trace) plat_log("world: trace begin\n");
+    /* Looking more than a vertical half-FOV below the horizon puts the whole
+     * dome outside the frustum; skipping it saves a full-screen blended pass. */
+    if (!s_dbg_no_sky && pitch_deg > -32.0f)
+    {
+        f3m_draw_sky(eye, yaw_deg, pitch_deg, 60000.0f);
+        trace_sync("sky");
+    }
+    if (s_dbg_fog && !s_dbg_no_fog)
+        f3m_fog_begin(1.0f, 60000.0f, 0.00006f, 1.4f, 0xB9B4A6FF);
     f3m_camera_begin(eye, yaw_deg, pitch_deg, 60000.0f);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
-    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (s_resident[i].loaded &&
-            f3m_cell_visible(&s_resident[i].render, eye, yaw_deg, pitch_deg))
-            f3m_draw_cell_pass(&s_resident[i].render, false, -1);
-    for (int i = 0; i < WORLD_MAX_LOD; ++i)
-        if (s_lod_resident[i].loaded &&
-            f3m_cell_visible(&s_lod_resident[i].render, eye, yaw_deg, pitch_deg))
-            f3m_draw_cell_pass(&s_lod_resident[i].render, false, -1);
+    /* Resident cells first: they write depth for their whole footprint, so
+     * the LOD carpet below them fails the depth test instead of shading the
+     * same pixels twice.  Where no cell is resident (diagonals, cells still
+     * streaming) the LOD is still drawn and covers the horizon. */
+    if (!s_dbg_no_cells)
+    {
+        for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+            if (s_resident[i].loaded &&
+                f3m_cell_visible(&s_resident[i].render, eye, yaw_deg,
+                                 pitch_deg))
+                f3m_draw_cell_pass(&s_resident[i].render, false, -1);
+        trace_sync("cells opaque");
+    }
+    if (!s_dbg_no_lod)
+    {
+        for (int i = 0; i < WORLD_MAX_LOD; ++i)
+            if (s_lod_resident[i].loaded &&
+                f3m_cell_visible(&s_lod_resident[i].render, eye, yaw_deg,
+                                 pitch_deg))
+                f3m_draw_cell_pass(&s_lod_resident[i].render, false, -1);
+        trace_sync("lod");
+    }
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
-    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (s_resident[i].loaded &&
-            f3m_cell_visible(&s_resident[i].render, eye, yaw_deg, pitch_deg))
-            f3m_draw_cell_pass(&s_resident[i].render, true, 1);
-    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (s_resident[i].loaded &&
-            f3m_cell_visible(&s_resident[i].render, eye, yaw_deg, pitch_deg))
-            f3m_draw_cell_pass(&s_resident[i].render, true, 0);
-    f3m_fog_end();
+    if (!s_dbg_no_cells)
+    {
+        for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+            if (s_resident[i].loaded && !s_resident[i].lod_file &&
+                f3m_cell_visible(&s_resident[i].render, eye, yaw_deg,
+                                 pitch_deg))
+                f3m_draw_cell_pass(&s_resident[i].render, true, 1);
+        for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+            if (s_resident[i].loaded && !s_resident[i].lod_file &&
+                f3m_cell_visible(&s_resident[i].render, eye, yaw_deg,
+                                 pitch_deg))
+                f3m_draw_cell_pass(&s_resident[i].render, true, 0);
+        trace_sync("cells transparent");
+    }
+    if (s_dbg_fog && !s_dbg_no_fog) f3m_fog_end();
+    trace_sync("end");
 }

@@ -132,6 +132,7 @@ def blend_terrain_edges(converted):
 
     span = GRID - 1
     shared: dict[tuple[int, int], list[tuple[object, int]]] = {}
+    moved: set[int] = set()
     for cell, mesh in terrains:
         for iy in range(GRID):
             for ix in range(GRID):
@@ -145,10 +146,14 @@ def blend_terrain_edges(converted):
             continue
         z = sum(mesh.vertices[index][2] for mesh, index in items) / len(items)
         for mesh, index in items:
-            x, y, _old = mesh.vertices[index]
+            x, y, old_z = mesh.vertices[index]
+            if abs(z - old_z) <= 0.01:
+                continue
             mesh.vertices[index] = (x, y, z)
+            moved.add(id(mesh))
     for _cell, mesh in terrains:
-        _terrain_normals(mesh)
+        if id(mesh) in moved:
+            _terrain_normals(mesh)
 
 
 # ---- pre-baked terrain LOD ---------------------------------------------------

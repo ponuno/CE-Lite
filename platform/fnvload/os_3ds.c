@@ -16,7 +16,10 @@
  * newlib heap, so this is the budget that LoadDataFiles has to fit in. libctru maps both heaps in the
  * 96 MiB heap area (0x08000000..0x0E000000); VM_BEGIN is where the VirtualAlloc address space starts. */
 #define CTRU_HEAP_SIZE   (72u << 20)   /* newlib malloc: CRT, libctru, our handles, the game */
-#define CTRU_LINEAR_SIZE (12u << 20)  /* GPU buffers: streamed cells, textures, sky, HUD */
+/* 20 MiB for streamed geometry: with every Goodsprings object (1.7M tris
+ * region-wide) the 5-cell ring needs ~15-16 MiB at 24 bytes/vertex.  The
+ * remaining 4 MiB of the 96 MiB area stay as VirtualAlloc address space. */
+#define CTRU_LINEAR_SIZE (20u << 20)  /* GPU buffers: streamed cells, textures, sky, HUD */
 u32 __ctru_heap_size = CTRU_HEAP_SIZE;
 u32 __ctru_linear_heap_size = CTRU_LINEAR_SIZE;
 

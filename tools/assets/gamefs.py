@@ -78,6 +78,31 @@ class GameFiles:
         host = os.path.join(self.data_dir, *rel.split("/"))
         return host if os.path.isfile(host) else None
 
+    def has_model(self, inner: str) -> bool:
+        for candidate in self.model_candidates(inner):
+            if self.loose_path(candidate):
+                return True
+            if bsa_mod.normalize(candidate) in self.index:
+                return True
+        return False
+
+    def lod_model(self, model: str) -> str | None:
+        """Return the game's authored ``_lod.nif`` for a model, if present.
+
+        Fallout ships lower-detail statics next to the full ones
+        (``nv_goodspr_home01_lod.nif``).  Using them avoids decimating the
+        full mesh and keeps the authored UVs/normals at distance.
+        """
+        inner = (model or "").replace("\\", "/")
+        if not inner.lower().endswith(".nif"):
+            return None
+        stem = inner[:-4]
+        for suffix in ("_lod", "_lod01", "_lod1", "_lod02", "_lod2"):
+            candidate = stem + suffix + ".nif"
+            if self.has_model(candidate):
+                return candidate
+        return None
+
     # ---- reading --------------------------------------------------------
 
     def read(self, inner: str) -> tuple[bytes, str | None]:

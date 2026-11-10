@@ -9,6 +9,10 @@
 .fvec projection[4], modelView[4]
 ; Texture-unit 1 UV multiplier: 1 for normal maps, >1 for terrain detail.
 .fvec tex1Scale
+; F3M v5 position quantisation: world = int16 * posScale + meshOrigin.
+; Float paths use posScale=1, meshOrigin=0.
+.fvec posScale
+.fvec meshOrigin
 
 ; Constants
 .constf myconst(0.0, 1.0, 2.0, 0.5)
@@ -32,8 +36,12 @@
 .alias intng v3
 
 .proc main
-	; Force the w component of inpos to be 1.0
-	mov r0.xyz, inpos
+	; Force the w component of inpos to be 1.0.  v5 positions arrive as
+	; normalised int16; floats arrive unchanged because posScale is 1.
+	mov r2, posScale
+	mul r0.xyz, inpos, r2.xxx
+	mov r2, meshOrigin
+	add r0.xyz, r0, r2
 	mov r0.w,   ones
 
 	; r1 = modelView * inpos
@@ -51,10 +59,14 @@
 	dp4 outpos.z, projection[2], r1
 	dp4 outpos.w, projection[3], r1
 
-	; outtex = intex
-	mov outtc0, intex
+	; PICA200 hangs if a declared texture output is only partially written
+	; (the GothicN3DS fix145 class of bug).  Build the coordinate in r3,
+	; explicitly zero .zw and write both outputs as full xyzw moves.
+	mov r3.xy, intex
+	mov r3.zw, zeros
+	mov outtc0, r3
 	mov r2, tex1Scale
-	mul outtc1, intex, r2.x
+	mul outtc1, r3, r2.x
 
 	; Transform the normal and tangent vector with the modelView matrix
 	; TODO: use a separate normal matrix that is the transpose of the inverse of modelView

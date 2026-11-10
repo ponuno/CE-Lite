@@ -178,6 +178,29 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(out[0].alpha_threshold, 32)
         self.assertEqual(out[0].material_alpha, 0.99)
 
+    def test_decimate_reduces_triangles_and_keeps_attributes(self):
+        if not convert_cell.HAVE_DECIMATOR:
+            self.skipTest("fast_simplification/scipy not installed")
+        n = 12
+        mesh = make_mesh("grid", vertices=1)
+        mesh.vertices = [(float(x), float(y), 0.0)
+                         for y in range(n) for x in range(n)]
+        mesh.normals = [(0.0, 0.0, 1.0)] * len(mesh.vertices)
+        mesh.uvs = [(x / n, y / n)
+                    for y in range(n) for x in range(n)]
+        idx = []
+        for y in range(n - 1):
+            for x in range(n - 1):
+                i = y * n + x
+                idx += [i, i + 1, i + n, i + 1, i + n + 1, i + n]
+        mesh.indices = idx
+        out = convert_cell.decimate_batches([mesh], 0.5)
+        self.assertEqual(len(out), 1)
+        self.assertLess(len(out[0].indices), len(idx))
+        self.assertEqual(len(out[0].vertices), len(out[0].uvs))
+        self.assertEqual(len(out[0].vertices), len(out[0].normals))
+        self.assertLessEqual(max(out[0].indices), len(out[0].vertices) - 1)
+
     def test_stats(self):
         out = convert_cell.group_meshes([make_mesh("a"), make_mesh("b")])
         stats = convert_cell.scene_stats(out)
@@ -186,6 +209,38 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(stats["triangles"], 2)
         self.assertEqual(stats["normal_maps"], 0)
         self.assertEqual(stats["unlit"], 0)
+
+    def test_split_batches_by_world_bin(self):
+        mesh = make_mesh("props", vertices=1)
+        mesh.vertices = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0),
+                         (5000.0, 0.0, 0.0), (5010.0, 0.0, 0.0),
+                         (5000.0, 10.0, 0.0)]
+        mesh.normals = [(0.0, 0.0, 1.0)] * 6
+        mesh.uvs = [(0.0, 0.0)] * 6
+        mesh.indices = [0, 1, 2] * 18 + [3, 4, 5] * 18
+        out = convert_cell.split_batches([mesh], 2048.0)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(sum(len(m.indices) // 3 for m in out), 36)
+        for part in out:
+            self.assertEqual(len(part.vertices), 3)
+            self.assertEqual(part.texture, mesh.texture)
+            self.assertTrue(all(i < len(part.vertices) for i in part.indices))
+            self.assertLess(
+                max(v[0] for v in part.vertices) -
+                min(v[0] for v in part.vertices), 2048.0)
+
+    def test_split_leaves_terrain_and_small_batches(self):
+        terrain = make_mesh("land", vertices=1)
+        terrain.terrain = True
+        terrain.vertices = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0),
+                            (0.0, 10.0, 0.0), (5000.0, 0.0, 0.0),
+                            (5010.0, 0.0, 0.0), (5000.0, 10.0, 0.0)]
+        terrain.normals = [(0.0, 0.0, 1.0)] * 6
+        terrain.uvs = [(0.0, 0.0)] * 6
+        terrain.indices = [0, 1, 2] * 18 + [3, 4, 5] * 18
+        small = make_mesh("small")
+        out = convert_cell.split_batches([terrain, small], 2048.0)
+        self.assertEqual(len(out), 2)
 
 
 class AreaTests(unittest.TestCase):

@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
 import dds
 import f3m
 import nif
-from convert_textures import resize_rgba, target_size, write_tga
+from convert_textures import (dilate_rgb, image_has_alpha, resize_rgba,
+                               select_format, target_size, write_tga)
 
 
 def make_dds(width: int, height: int, fourcc: bytes, payload: bytes) -> bytes:
@@ -139,6 +140,58 @@ class ResizeTests(unittest.TestCase):
         self.assertEqual(target_size(100, 50, 100), (100, 50))
 
 
+class TextureGapTests(unittest.TestCase):
+    def test_dilate_fills_transparent_rgb_only(self):
+        # A bright 1-texel island inside a dark 3x3 atlas gap.  The gap RGB
+        # must become the island colour (otherwise mipmaps darken the edge),
+        # while alpha stays 0 so the cut-out silhouette does not change.
+        pixels = bytearray([5, 6, 7, 0] * 9)
+        pixels[4 * 4:4 * 4 + 4] = bytes((200, 100, 50, 255))
+        filled = dilate_rgb(pixels, 3, 3)
+        self.assertEqual(filled, 8)
+        for i in range(9):
+            self.assertEqual(tuple(pixels[i * 4:i * 4 + 3]),
+                             (200, 100, 50))
+        self.assertEqual(pixels[4 * 4 + 3], 255)
+        for i in (0, 1, 2, 3, 5, 6, 7, 8):
+            self.assertEqual(pixels[i * 4 + 3], 0)
+
+    def test_dilate_noop_for_opaque(self):
+        pixels = bytearray([10, 20, 30, 255]) * 4
+        self.assertEqual(dilate_rgb(pixels, 2, 2), 0)
+        self.assertEqual(tuple(pixels[0:4]), (10, 20, 30, 255))
+
+    def test_dilate_fills_dxt1_black_padding(self):
+        # DXT1 atlases have alpha=255 everywhere and mark unused space with
+        # pure black.  Without the fill the mip chain averages that black into
+        # the islands (distant walls break out in dark specks).
+        pixels = bytearray([90, 60, 30, 255] * 16)
+        pixels[5 * 4:5 * 4 + 4] = bytes((0, 0, 0, 255))
+        self.assertEqual(dilate_rgb(pixels, 4, 4), 0)
+        self.assertEqual(dilate_rgb(pixels, 4, 4, fill_black=True), 1)
+        self.assertEqual(tuple(pixels[5 * 4:5 * 4 + 3]), (90, 60, 30))
+
+    def test_dilate_skips_mostly_black_texture(self):
+        # A genuinely black texture must not be repainted from its few
+        # non-black texels (e.g. tyres or dark cloth).
+        pixels = bytearray([0, 0, 0, 255] * 16)
+        pixels[0:4] = bytes((200, 200, 200, 255))
+        self.assertEqual(dilate_rgb(pixels, 4, 4, fill_black=True), 0)
+
+    def test_image_has_alpha(self):
+        self.assertFalse(image_has_alpha(bytes((1, 2, 3, 255) * 2)))
+        self.assertTrue(image_has_alpha(bytes((1, 2, 3, 255, 1, 2, 3, 254))))
+
+    def test_select_format_uses_etc1_for_opaque(self):
+        # tex3ds' auto-etc1 looks at the TGA layout, so a 32-bit fully opaque
+        # image would otherwise become ETC1A4 (twice the VRAM).
+        self.assertEqual(select_format("auto-etc1", False), "etc1")
+        self.assertEqual(select_format("auto-etc1", True), "etc1a4")
+        self.assertEqual(select_format("auto-etc1".upper(), False), "etc1")
+        self.assertEqual(select_format("rgba", False), "rgba")
+        self.assertEqual(select_format("etc1a4", False), "etc1a4")
+
+
 class TgaTests(unittest.TestCase):
     def test_bgra_order(self):
         with tempfile.TemporaryDirectory() as td:
@@ -149,6 +202,24 @@ class TgaTests(unittest.TestCase):
         self.assertEqual(len(data), 18 + 4)
         self.assertEqual(data[18:22], bytes((30, 20, 10, 40)))
         self.assertEqual(struct.unpack_from("<HH", data, 12), (1, 1))
+
+
+def _acmr(indices, cache_size=32):
+    """Average cache miss ratio: vertex-shader invocations per triangle."""
+    order = []
+    seen = set()
+    misses = 0
+    for i in range(0, len(indices), 3):
+        for v in indices[i:i + 3]:
+            if v in seen:
+                order.remove(v)
+            else:
+                misses += 1
+            order.insert(0, v)
+            seen.add(v)
+            if len(order) > cache_size:
+                seen.discard(order.pop())
+    return misses / max(1, len(indices) // 3)
 
 
 class F3mTests(unittest.TestCase):
@@ -168,7 +239,7 @@ class F3mTests(unittest.TestCase):
             path = os.path.join(td, "x.f3m")
             lo, hi = f3m.write_f3m(path, [self._mesh()])
             data = f3m.read_f3m(path)
-        self.assertEqual(data["version"], 2)
+        self.assertEqual(data["version"], f3m.VERSION)
         self.assertEqual(data["bounds_min"], lo)
         self.assertEqual(data["bounds_max"], hi)
         self.assertEqual(len(data["meshes"]), 1)
@@ -245,6 +316,64 @@ class F3mTests(unittest.TestCase):
         self.assertTrue(out.two_sided)
         self.assertAlmostEqual(out.color[3], 0.5)
 
+    def test_alpha_blend_flag_is_explicit(self):
+        # Alpha test alone must stay in the opaque pass even when a Gamebryo
+        # material also carries a (mostly opaque) alpha value.
+        cutout = self._mesh()          # alpha 1.0 + alpha test: opaque pass
+        cutout.alpha_test = True
+        blend = self._mesh(alpha=0.99)
+        blend.alpha_blend = True
+        material_only = self._mesh(alpha=0.5)
+        material_only.alpha_blend = False
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [cutout, blend, material_only])
+            data = f3m.read_f3m(path)
+        flags = [m.flags for m in data["meshes"]]
+        self.assertFalse(flags[0] & f3m.FLAG_ALPHA_BLEND)
+        self.assertTrue(flags[1] & f3m.FLAG_ALPHA_BLEND)
+        self.assertTrue(flags[2] & f3m.FLAG_ALPHA_BLEND)
+        self.assertAlmostEqual(data["meshes"][2].color[3], 0.5)
+
+    def test_vertex_cache_order_keeps_triangles(self):
+        # A 32x32 grid whose triangles are emitted in an interleaved order
+        # (front half / back half), which thrashes a 32-entry vertex cache.
+        n = 32
+        verts = [(float(x), float(y), 0.0)
+                 for y in range(n) for x in range(n)]
+        tris = []
+        for y in range(n - 1):
+            for x in range(n - 1):
+                i = y * n + x
+                tris.append((i, i + 1, i + n))
+                tris.append((i + 1, i + n + 1, i + n))
+        indices = []
+        # 16-way interleave: consecutive triangles are far apart on the grid.
+        for phase in range(16):
+            for t in range(phase, len(tris), 16):
+                indices.extend(tris[t])
+        self.assertGreater(_acmr(indices), 2.0)
+        ordered, remap = f3m.optimize_vertex_cache(indices, len(verts))
+        self.assertEqual(len(remap), len(set(remap)))
+        before = {tuple(sorted(indices[i:i + 3]))
+                  for i in range(0, len(indices), 3)}
+        after = {tuple(sorted(remap[ordered[i]] for i in range(i0, i0 + 3)))
+                 for i0 in range(0, len(ordered), 3)}
+        self.assertEqual(before, after)
+        self.assertLess(_acmr(ordered), _acmr(indices))
+
+    def test_vertex_cache_drops_unused_vertices(self):
+        mesh = self._mesh()
+        mesh.vertices.append((5.0, 5.0, 5.0))
+        mesh.normals.append((0.0, 0.0, 1.0))
+        mesh.uvs.append((0.5, 0.5))
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [mesh], optimize_cache=True)
+            out = f3m.read_f3m(path)["meshes"][0]
+        self.assertEqual(len(out.vertices), 3)
+        self.assertEqual(len(out.uvs), 3)
+
     def test_tangent_follows_u_direction(self):
         mesh = self._mesh()
         mesh.vertices = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
@@ -260,6 +389,24 @@ class F3mTests(unittest.TestCase):
                 self.assertAlmostEqual(tangent[0], 1.0)
                 self.assertAlmostEqual(tangent[1], 0.0)
                 self.assertAlmostEqual(tangent[2], 0.0)
+
+    def test_packed_vertex_layout_is_24_bytes(self):
+        self.assertEqual(f3m.PACKED5_VERTEX_SIZE, 24)
+        mesh = self._mesh()
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [mesh])
+            with open(path, "rb") as f:
+                data = f.read()
+            out = f3m.read_f3m(path)["meshes"][0]
+        expected = (f3m.SCENE_HEADER.size + f3m.MESH_HEADER5.size +
+                    len(mesh.texture.encode()) + 3 * f3m.PACKED5_VERTEX_SIZE +
+                    3 * 2)
+        self.assertEqual(len(data), expected)
+        self.assertAlmostEqual(out.normals[0][2], 1.0)
+        self.assertAlmostEqual(out.tangents[0][0], 1.0)
+        self.assertAlmostEqual(out.vertices[1][0], 1.0, delta=0.13)
+        self.assertAlmostEqual(out.uvs[1][0], 1.0)
 
     def test_reads_legacy_version_1(self):
         vertices = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
