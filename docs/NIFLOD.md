@@ -145,13 +145,13 @@ python -B -m unittest discover -s tools/assets
 1. **Oblivion NIF `20.0.0.5`** — текущий reader поддерживает только
    FNV/FO3 `20.2.0.7` (BSVER 34). Нужен отдельный reader или надёжный
    конвертер; сейчас инструмент явно сообщает о неподдерживаемой версии.
-2. **UV rewrite для атласов** — atlas mapping уже выдаётся JSON-ом, но
-   `exporter.py` пока не переписывает UV в NIF. Следующий шаг — операция
-   `atlas_uv` в рецепте модели.
+2. **Атласы** — операция `atlas_uv` переписывает UV и
+   `BSShaderTextureSet`-ссылки; сам атлас собирает texture-tool, а
+   совместимость материалов проверяет `material_analysis.atlas_groups`.
 3. **Скрытая геометрия** — camera-sampling pass есть; PVS/occlusion и
    alpha-cutout учёт не реализованы.
-4. **HLOD** — материальные батчи + standalone NIF/OBJ; BSA/world links и
-   texture atlas UV rewrite не выполняются.
+4. **HLOD** — материальные батчи + standalone NIF/OBJ; BSA/world links не
+   выполняются, но `atlas_uv`/`merge_materials` можно применять до HLOD.
 5. **Impostors** — crossed/single quads; octahedral atlas — следующий шаг.
 6. **Character LOD** — только policy (кости/partitions/анимация); skinning-
    aware decimation не включён.

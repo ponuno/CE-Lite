@@ -115,6 +115,22 @@ def _apply_operations(model: Model, operations: list[dict]) -> tuple[Model, list
                 current, int(settings.get("cache_size", 16)))
             log.append({"type": kind, "settings": settings,
                         "status": "applied", "stats": stats})
+        elif kind == "atlas_uv":
+            from .atlas_uv import apply_atlas_uv
+            params = dict(settings)
+            params.update({k: v for k, v in op.items()
+                           if k not in ("type", "settings", "status")})
+            current, stats = apply_atlas_uv(current, params)
+            log.append({"type": kind, "settings": params,
+                        "status": "applied", "stats": stats})
+        elif kind == "merge_materials":
+            from .atlas_uv import merge_materials
+            params = dict(settings)
+            params.update({k: v for k, v in op.items()
+                           if k not in ("type", "settings", "status")})
+            current, stats = merge_materials(current, params)
+            log.append({"type": kind, "settings": params,
+                        "status": "applied", "stats": stats})
         elif kind == "remove_hidden_geometry":
             log.append({"type": kind, "settings": settings,
                         "status": "skipped",

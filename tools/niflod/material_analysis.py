@@ -52,6 +52,38 @@ def analyze_materials(model: Model) -> dict:
         "materials": ids,
         "note": "same diffuse, different normal/alpha/flags; verify before merging",
     } for texture, ids in same_diffuse.items() if len(ids) > 1]
+    atlas_groups = []
+    by_state: dict[tuple, list] = defaultdict(list)
+    for material in model.materials:
+        if not material.texture:
+            continue
+        state = (material.normal_texture or "",
+                 bool(material.alpha_blend), bool(material.alpha_test),
+                 material.alpha_threshold, material.blend_src,
+                 material.blend_dst, bool(material.two_sided),
+                 bool(material.unlit))
+        by_state[state].append(material)
+    for state, members in sorted(by_state.items(), key=lambda item:
+                                 str(item[0])):
+        textures = sorted({(m.texture or "").lower() for m in members})
+        if len(textures) < 2:
+            continue
+        atlas_groups.append({
+            "textures": textures,
+            "materials": [m.index for m in members],
+            "state": {
+                "normal": state[0],
+                "alpha_blend": state[1],
+                "alpha_test": state[2],
+                "alpha_threshold": state[3],
+                "blend_src": state[4],
+                "blend_dst": state[5],
+                "two_sided": state[6],
+                "unlit": state[7],
+            },
+            "note": ("compatible material state; atlas_uv can merge these "
+                     "draw calls with one texture"),
+        })
     return {
         "material_count": len(materials),
         "draw_calls": len(materials),
@@ -59,17 +91,21 @@ def analyze_materials(model: Model) -> dict:
         "batches": len(set(m["batch_key"] for m in materials)),
         "duplicate_batches": duplicate_groups,
         "near_duplicate_materials": near_duplicates,
+        "atlas_groups": atlas_groups,
         "alpha_modes": dict(alpha_modes),
         "normal_maps": sum(1 for m in materials if m["normal"]),
         "unlit": sum(1 for m in materials if m["unlit"]),
         "two_sided": sum(1 for m in materials if m["two_sided"]),
         "materials": materials,
         "recommendations": _recommendations(materials, duplicate_groups,
-                                            near_duplicates, model),
+                                            near_duplicates, model,
+                                            atlas_groups),
     }
 
 
-def _recommendations(materials, duplicate_groups, near_duplicates, model):
+def _recommendations(materials, duplicate_groups, near_duplicates, model,
+                     atlas_groups=None):
+    atlas_groups = atlas_groups or []
     out = []
     if duplicate_groups:
         out.append(f"{len(duplicate_groups)} duplicate material batch(es): "
@@ -77,6 +113,9 @@ def _recommendations(materials, duplicate_groups, near_duplicates, model):
     if near_duplicates:
         out.append(f"{len(near_duplicates)} diffuse texture(s) reused with "
                    f"different material state; verify atlas/merge safety")
+    if atlas_groups:
+        out.append(f"{len(atlas_groups)} atlas-compatible material group(s): "
+                   f"run texture atlas + atlas_uv to cut draw calls")
     if len(materials) > 4:
         out.append(f"{len(materials)} material batches; draw-call reduction "
                    f"may be more valuable than more triangle cuts")

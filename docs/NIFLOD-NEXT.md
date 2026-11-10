@@ -17,7 +17,11 @@ remote `git@github.com:ponuno/CE-Lite.git`.
   `--jobs N` с детерминированным порядком, `asset-tool pipeline`,
   `manual_review` по hash mismatch/import error/validation fail, stale recipes,
   отчёт экономии bytes/triangles/draw calls/VRAM.
-- **Следующий milestone — M2** (material batching, atlas и UV rewrite), если не
+- **M2 — частично**: добавлены `atlas_uv` (UV rewrite + clamp policy + UV-seam
+  check), запись новых `BSShaderTextureSet`-ссылок в NIF, `merge_materials`,
+  `material_analysis.atlas_groups`; осталось автоматическое планирование
+  атласа на наборе объектов и отчёт draw calls до/после на 3–5 моделях.
+- **Следующий milestone — завершить M2**, затем M3 (collision LOD), если не
   решено иначе.
 
 ## 1. Где мы сейчас
@@ -44,7 +48,7 @@ remote `git@github.com:ponuno/CE-Lite.git`.
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     36 OK
+tools/niflod/tests                     41 OK
 tools/niflod/texture/tests             17 OK
 ```
 
@@ -100,7 +104,7 @@ tools/niflod/texture/tests             17 OK
 Приёмка: папка/`Data` сканируется; отчёт воспроизводим; повторный scan из кэша
 быстрее; ни один ассет не оптимизируется при несовпадении hash.
 
-### M2. Material batching, atlas и UV rewrite (5–7 дней)
+### M2. Material batching, atlas и UV rewrite (5–7 дней) — частично
 
 Самое ценное после LOD: уменьшить draw calls.
 
@@ -206,11 +210,14 @@ skin partitions валидны; LOD-политика применяется де
 
 ### Atlas и UV
 
-`texture/atlas.py` уже отдаёт `uv_scale`/`uv_offset`. В NIF UV rewrite должен:
-- применяться только к мешам, чьи материалы вошли в atlas;
-- сохранять V-flip/конвенции FNV;
-- не трогать UV за пределами [0,1] без clamp policy;
-- проверять UV seams после операции.
+`texture/atlas.py` отдаёт `uv_scale`/`uv_offset`. Реализовано в
+`atlas_uv.py`: операция рецепта `atlas_uv` применяет mapping только к
+материалам, чьи diffuse-текстуры вошли в атлас, поддерживает `clamp`
+(`error`/`clamp`/`allow`), проверяет UV seams и меняет
+`BSShaderTextureSet`-ссылки в копии NIF. Ограничения: переписывается только
+первый UV set; normal/glow-каналы нужно включать в атлас отдельно или
+оставлять без изменений; `merge_materials` меняет только нормализованную
+модель, а не блоки NIF.
 
 ### Skinning
 

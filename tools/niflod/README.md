@@ -317,8 +317,9 @@ Implemented semantics:
 - **DDS** — BC1/BC2/BC3/BC5 encoders and uncompressed RGBA, full mip chain;
 - **metrics** — pixel error, PSNR, SSIM, alpha coverage, normal angle,
   luminance, VRAM estimate, file savings;
-- **atlas** — shelf packer returns `uv_scale`/`uv_offset` JSON for the mesh
-  module (UV rewrite is intentionally left to the NIF side);
+- **atlas** — shelf packer returns `uv_scale`/`uv_offset` JSON; the model
+  recipe applies it with `atlas_uv` and the exporter rewrites
+  `BSShaderTextureSet` references;
 - **duplicates/unused** — byte-hash duplicate groups and unused-file scan;
 - **recipes** — `texture_recipe.json`, exact source-hash enforcement:
   `Source texture does not match recipe.\nManual review or AI re-analysis required.`
@@ -362,6 +363,32 @@ hashes and validation result for one asset.
   from the recipe's simplify operation at each ratio.
 - Tool/recipe version mismatches produce a revalidation warning, not silent
   acceptance.
+
+### Atlas UV operation
+
+`texture-tool atlas` already returns packer entries with `uv_scale`/`uv_offset`.
+The model recipe can apply them explicitly:
+
+```json
+{"type": "atlas_uv",
+ "atlas": "textures/atlas/props_atlas.dds",
+ "clamp": "error",
+ "mapping": [
+   {"source": "textures/wood.dds",
+    "uv_scale": [0.5, 0.5], "uv_offset": [0.0, 0.0]},
+   {"source": "textures/metal.dds",
+    "uv_scale": [0.5, 0.5], "uv_offset": [0.5, 0.0]}
+ ]}
+```
+
+`atlas_uv` rewrites UVs of every mesh whose material uses a mapped diffuse
+texture, changes the material reference to the atlas, and makes the exporter
+patch the matching `BSShaderTextureSet` blocks in the NIF copy. `clamp` is
+`error` (reject UVs outside `[0,1]`), `clamp` (clip) or `allow`; UV seam counts
+are checked after the rewrite. `merge_materials` collapses materials with an
+identical full state (it is a bookkeeping/HLOD step, not a texture edit).
+`material_analysis.atlas_groups` lists compatible textures before building an
+atlas.
 
 ## Layout
 

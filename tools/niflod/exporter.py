@@ -109,6 +109,51 @@ def _serialize_data(original_block, mesh: MeshData) -> bytes:
     return b"".join(parts)
 
 
+def _serialize_texture_set(strings: list[str]) -> bytes:
+    out = bytearray(struct.pack("<I", len(strings)))
+    for value in strings:
+        raw = value.encode("cp1252", "replace")
+        out += struct.pack("<I", len(raw)) + raw
+    return bytes(out)
+
+
+def _texture_set_strings(block, source_bytes: bytes) -> list[str]:
+    reader = block.reader(source_bytes)
+    count = reader.u32()
+    if count > 64:
+        raise ExportError(f"implausible texture slot count {count}")
+    return [reader.sized_string() for _ in range(count)]
+
+
+def _texture_rewrite_patches(nif, source_bytes: bytes,
+                             rewrites: dict[str, str]) -> dict[int, bytes]:
+    """Patch ``BSShaderTextureSet`` blocks whose paths are in ``rewrites``."""
+    patches: dict[int, bytes] = {}
+    if not rewrites:
+        return patches
+    normalized = {
+        key.replace("\\", "/").lstrip("/").lower():
+        value.replace("\\", "/").lstrip("/")
+        for key, value in rewrites.items() if key and value
+    }
+    for idx, block in enumerate(nif.blocks):
+        if block.type != "BSShaderTextureSet":
+            continue
+        try:
+            strings = _texture_set_strings(block, source_bytes)
+        except Exception:  # noqa: BLE001 - leave unusual blocks untouched
+            continue
+        changed = False
+        for i, value in enumerate(strings):
+            key = value.replace("\\", "/").lstrip("/").lower()
+            if key in normalized:
+                strings[i] = normalized[key]
+                changed = True
+        if changed:
+            patches[idx] = _serialize_texture_set(strings)
+    return patches
+
+
 def patch_nif(source_bytes: bytes, model: Model) -> bytes:
     nif = nif_mod.NifFile(source_bytes)
     if not nif.blocks:
@@ -127,6 +172,8 @@ def patch_nif(source_bytes: bytes, model: Model) -> bytes:
             raise ExportError(f"{mesh.name}: block {idx} is {block.type}, "
                               f"not geometry data")
         patches[idx] = _serialize_data(block, mesh)
+    patches.update(_texture_rewrite_patches(
+        nif, source_bytes, model.metadata.get("texture_rewrites") or {}))
 
     # Patch block sizes in the header, keep everything before the first block.
     header = bytearray(source_bytes[:nif.blocks[0].offset])
