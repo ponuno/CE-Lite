@@ -356,11 +356,21 @@ int game_run(const char* scene_path, const char* game_path,
 
         stream_update(eye);
 
+        float yaw_deg = player.yaw * (180.0f / 3.14159265f);
+        float pitch_deg = player.pitch * (180.0f / 3.14159265f);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
         C3D_FrameDrawOn(target);
-        stream_draw(target, eye, player.yaw * (180.0f / 3.14159265f),
-                    player.pitch * (180.0f / 3.14159265f));
+        if (!interior)
+        {
+            f3m_draw_sky(eye, yaw_deg, pitch_deg, 60000.0f);
+            f3m_fog_begin(1.0f, 60000.0f, 0.00009f, 1.4f, 0xB9B4A6);
+        }
+        else
+            f3m_fog_end();
+        stream_draw(target, eye, yaw_deg, pitch_deg);
+        if (!interior) f3m_fog_end();
+        f3m_draw_crosshair();
         C3D_FrameEnd(0);
         ++frames;
 

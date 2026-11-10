@@ -57,7 +57,8 @@ def _rgb565(c: int) -> tuple[int, int, int]:
 
 
 def _decode_dxt_color(block: bytes, out: bytearray, stride: int,
-                      w: int, h: int, x: int, y: int, force_four: bool) -> bool:
+                      w: int, h: int, x: int, y: int, force_four: bool,
+                      keep_alpha: bool = False) -> bool:
     c0, c1, bits = struct.unpack_from("<HHI", block, 0)
     r0, g0, b0 = _rgb565(c0)
     r1, g1, b1 = _rgb565(c1)
@@ -75,7 +76,14 @@ def _decode_dxt_color(block: bytes, out: bytearray, stride: int,
         if px < w and py < h:
             r, g, b, a = p[idx]
             o = (py * stride + px) * 4
-            out[o:o + 4] = bytes((r, g, b, a))
+            if keep_alpha:
+                # DXT3/DXT5 decode their alpha block separately; writing the
+                # colour block must not reset it to 255.
+                out[o] = r
+                out[o + 1] = g
+                out[o + 2] = b
+            else:
+                out[o:o + 4] = bytes((r, g, b, a))
     return opaque
 
 
@@ -254,8 +262,10 @@ def _decode_blocks(payload: bytes, w: int, h: int, block_size: int,
                 _decode_dxt_color(block, out, w, w, h, x, y, force_four=False)
             elif dxt == 3:
                 _decode_dxt3_alpha(block[:8], out, w, w, h, x, y)
-                _decode_dxt_color(block[8:16], out, w, w, h, x, y, force_four=True)
+                _decode_dxt_color(block[8:16], out, w, w, h, x, y,
+                                  force_four=True, keep_alpha=True)
             elif dxt == 5:
                 _decode_dxt5_alpha(block[:8], out, w, w, h, x, y)
-                _decode_dxt_color(block[8:16], out, w, w, h, x, y, force_four=True)
+                _decode_dxt_color(block[8:16], out, w, w, h, x, y,
+                                  force_four=True, keep_alpha=True)
     return Image(w, h, out, name)

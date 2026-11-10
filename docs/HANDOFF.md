@@ -2,6 +2,46 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
+## Stage 5 M5b: world render fidelity (2026-11-10)
+
+- **Земля:** `esm.py` читает `BTXT`/`ATXT`/`VTXT`/`VCLR`/`VNML`;
+  `terrain_bake.py` композитит 4 базовых квадранта и до 6 альфа-слоёв в
+  одну `textures/terrain/<gx>_<gy>.t3x` (тайлинг 2.0/квадрант, VCLR-
+  модуляция). Это вернуло дороги, песок и щебень Goodsprings.
+- **Деревья:** `TREE` со `.spt` превращается в две скрещённые плоскости
+  по `OBND` с `textures/trees/billboards/<edid>.dds`; 311 REFR в регионе.
+- **Небо:** `convert_world.py` кладёт `textures/sky/nv_wastelanduppersky.t3x`
+  (+ horizon clouds). Runtime рисует градиентный купол, проецирует облачную
+  текстуру на верхнюю полусферу и включает PICA-туман 1..60000.
+- **Свет:** направление солнца фиксировано в мире и переводится в view-space
+  каждый кадр; ambient поднят до 0.48.
+- **DXT3/DXT5 alpha:** `dds.py` терял альфа-блок (цветовой блок перезаписывал
+  alpha 255). Теперь прозрачность сохранена: кусты-билборды, вывески, окна и
+  стекло рисуются с alpha-test/blend, а не сплошными прямоугольниками.
+- **Detail-карта земли:** поверх запечённого атласа runtime подмешивает
+  базовую текстуру квадранта, тайлящуюся 8× (TEV stage 1, 25%); `FLAG_DETAIL`
+  в F3M, `normal_tex` = detail-карта.
+- **FPS:** backface culling по `two_sided` + frustum culling ячеек/LOD.
+- **Память:** `CTRU_HEAP_SIZE` 72 МиБ (stage 3 требует запас), `CTRU_LINEAR_SIZE`
+  12 МиБ; сумма 84 МиБ из 96 МиБ heap-области. 64/16 и 68/12 давали
+  длительную паузу stage 3 на `LoadForm ~62k`, поэтому heap возвращён к 72,
+  а linear увеличен за счёт VirtualAlloc-арены (она не используется).
+- **Регион Goodsprings 30 ячеек** (512 terrain, 128 textures, cell budget
+  25000): 808k треугольников, 16 LOD, ~35 МиБ на SD; Azahar 400% CPU:
+  5 resident + 1 LOD, ~38 текстур, 3,5 МиБ linear free, **~30 FPS**.
+- **Режимы:** `worldonly.txt` — free-fly; `worldgame.txt` (вместе с
+  `worldonly.txt`) — тот же каталог, но с капсулой игрока, гравитацией и
+  коллизией по resident-ячейкам. Двери пока не активируются.
+- **Не сделано:** весь WastelandNV, погодные `WTHR`-пресеты, NPC, вода
+  `NNAM`, object LOD, world-game переходы в интерьеры (двери уже пишутся
+  в `.game`, но в `worldgame` не активируются).
+- **Сборка:** `2026-11-10T04:37:11Z-532dcd0664e7`; `fnvload.3dsx` SHA256
+  `85107ADBA51D6C4DAA01ED6EE4E5E153698C3271DCE1F791D2BE19C17983F105`.
+  Артефакты: `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-37-11Z-532dcd0664e7\`.
+  Готовый регион: `D:\fnv-world-goodsprings` (258 файлов, 34,6 МиБ).
+- Тесты: `python -B -m unittest discover -s tools/assets -p 'test_*.py'`
+  — 96 тестов.
+
 ## Stage 5 M5: per-cell world (2026-11-10)
 
 - `tools/assets/convert_world.py` конвертирует exterior WRLD в

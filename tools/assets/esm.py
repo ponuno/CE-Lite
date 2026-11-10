@@ -130,13 +130,16 @@ def parse_subrecords(data: bytes) -> list[tuple[bytes, bytes]]:
 
 
 class FormInfo:
-    __slots__ = ("signature", "form_id", "model", "edid")
+    __slots__ = ("signature", "form_id", "model", "edid", "bounds", "icon")
 
     def __init__(self, signature: bytes, form_id: int):
         self.signature = signature.decode("ascii", "replace")
         self.form_id = form_id
         self.model: str | None = None
         self.edid: str | None = None
+        # OBND: (x1, y1, z1, x2, y2, z2) local object bounds.
+        self.bounds: tuple[int, int, int, int, int, int] | None = None
+        self.icon: str | None = None
 
     @property
     def is_actor(self) -> bool:
@@ -239,15 +242,41 @@ class CellInfo:
         return f"CellInfo({self.edid!r}, 0x{self.form_id:08X}{grid})"
 
 
+class LandLayer:
+    """One LAND texture layer (BTXT base or ATXT alpha layer).
+
+    ``quadrant`` is Gamebryo's 2x2 cell quadrant (0 = bottom left, 1 = bottom
+    right, 2 = top left, 3 = top right).  Base layers cover their whole
+    quadrant; alpha layers additionally carry a 17x17 grid of opacities
+    (``points``: ``(x, y, opacity)`` with x/y in 0..16 local to the quadrant).
+    """
+
+    __slots__ = ("quadrant", "texture_id", "texture", "layer", "points")
+
+    def __init__(self, quadrant: int, texture_id: int, layer: int = -1,
+                 points=None):
+        self.quadrant = int(quadrant) & 3
+        self.texture_id = texture_id
+        self.texture: str | None = None
+        self.layer = layer
+        self.points = points
+
+
 class LandInfo:
-    __slots__ = ("cell_id", "flags", "heights", "normals",
-                 "base_texture_id", "texture_set_id", "texture")
+    __slots__ = ("cell_id", "flags", "heights", "normals", "colors",
+                 "base_texture_id", "texture_set_id", "texture",
+                 "base_layers", "alpha_layers")
 
     def __init__(self, cell_id: int):
         self.cell_id = cell_id
         self.flags = 0
         self.heights: list[float] = []
         self.normals: list[tuple[float, float, float]] | None = None
+        self.colors: list[tuple[int, int, int]] | None = None
+        # Layer order is the order in the record: base layers (BTXT) are
+        # followed by alpha layers (ATXT + VTXT) for the same quadrant.
+        self.base_layers: list[LandLayer] = []
+        self.alpha_layers: list[LandLayer] = []
         self.base_texture_id: int | None = None   # LTEX form
         self.texture_set_id: int | None = None    # LTEX.TNAM -> TXST
         self.texture: str | None = None
@@ -419,8 +448,17 @@ class EsmFile:
                     self._handle_form(sig, form_id, data)
             p = body + rsize
 
+    def land_texture_path(self, ltex_id: int | None) -> str | None:
+        """Resolve LTEX -> TXST.TX00 for a landscape layer."""
+        if not ltex_id:
+            return None
+        txst = self.land_textures.get(ltex_id)
+        return self.texture_sets.get(txst) if txst is not None else None
+
     def _resolve_land_textures(self) -> None:
         for land in self.lands.values():
+            for layer in land.base_layers + land.alpha_layers:
+                layer.texture = self.land_texture_path(layer.texture_id)
             txst = self.land_textures.get(land.base_texture_id or 0)
             land.texture_set_id = txst
             if txst is not None:
@@ -582,6 +620,7 @@ class EsmFile:
         if cell_id is None:
             return
         land = LandInfo(cell_id)
+        pending_alpha: LandLayer | None = None
         for stype, payload in parse_subrecords(data):
             if stype == b"DATA" and len(payload) >= 4:
                 land.flags = _u32(payload, 0)
@@ -600,9 +639,36 @@ class EsmFile:
                         normals.append((x, y, z))
                         p += 3
                     land.normals = normals
-            elif stype in (b"BTXT", b"ATXT") and len(payload) >= 4:
-                if land.base_texture_id is None:
-                    land.base_texture_id = _u32(payload, 0)
+            elif stype == b"VCLR":
+                count = LAND_GRID * LAND_GRID
+                if len(payload) >= count * 3:
+                    land.colors = [
+                        (payload[p], payload[p + 1], payload[p + 2])
+                        for p in range(0, count * 3, 3)]
+            elif stype == b"BTXT":
+                # BTXT: 8 bytes per entry (texture, quadrant, unused, layer).
+                for p in range(0, len(payload) - 7, 8):
+                    texture_id, quadrant, _unused, layer = \
+                        struct.unpack_from("<IBBh", payload, p)
+                    land.base_layers.append(
+                        LandLayer(quadrant, texture_id, layer))
+                    if land.base_texture_id is None:
+                        land.base_texture_id = texture_id
+            elif stype == b"ATXT":
+                # ATXT: header of the alpha layer that the next VTXT fills.
+                if len(payload) >= 8:
+                    texture_id, quadrant, _unused, layer = \
+                        struct.unpack_from("<IBBh", payload, 0)
+                    pending_alpha = LandLayer(quadrant, texture_id, layer, [])
+                    land.alpha_layers.append(pending_alpha)
+            elif stype == b"VTXT" and pending_alpha is not None:
+                # VTXT: u16 position (17x17 grid, local to the quadrant),
+                # two unused bytes, f32 opacity.
+                for p in range(0, len(payload) - 7, 8):
+                    position, opacity = struct.unpack_from("<Hxxf", payload, p)
+                    pending_alpha.points.append(
+                        (position % 17, position // 17, float(opacity)))
+                pending_alpha = None
         if land.has_heights:
             self.lands[cell_id] = land
 
@@ -617,6 +683,10 @@ class EsmFile:
                 info.model = _cstring(payload)
             elif stype in (b"MOD2", b"MOD3", b"MOD4") and not info.model:
                 info.model = _cstring(payload)
+            elif stype == b"OBND" and len(payload) >= 12:
+                info.bounds = struct.unpack_from("<6h", payload, 0)
+            elif stype == b"ICON":
+                info.icon = _cstring(payload)
         self.forms[form_id] = info
 
     # ---- public API -----------------------------------------------------

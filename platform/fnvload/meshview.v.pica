@@ -7,6 +7,8 @@
 
 ; Uniforms
 .fvec projection[4], modelView[4]
+; Texture-unit 1 UV multiplier: 1 for normal maps, >1 for terrain detail.
+.fvec tex1Scale
 
 ; Constants
 .constf myconst(0.0, 1.0, 2.0, 0.5)
@@ -51,7 +53,8 @@
 
 	; outtex = intex
 	mov outtc0, intex
-	mov outtc1, intex
+	mov r2, tex1Scale
+	mul outtc1, intex, r2.x
 
 	; Transform the normal and tangent vector with the modelView matrix
 	; TODO: use a separate normal matrix that is the transpose of the inverse of modelView

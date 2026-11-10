@@ -270,10 +270,57 @@ runtime грузит по одной ячейке:
 <out>/cells/<gx>_<gy>.game      # G5M1: terrain, doors, collision
 <out>/lod/<bx>_<by>.f3m         # baked level-4 terrain LOD (4x4 cell)
 <out>/textures/...              # общий дедуплицированный t3x-кэш
+<out>/textures/sky/...          # nv_wastelanduppersky + horizon clouds
 <out>/world_report.json
 <out>/_world_cache.json         # подпись ячейки -> повторный запуск
 <out>/_textures.json            # кэш конвертации текстур
 ```
+
+### Многослойная земля (`--bake-terrain`)
+
+FNV-ячейка описывает землю четырьмя базовыми текстурами (`BTXT`, по одной
+на квадрант) и до шести альфа-слоёв на квадрант (`ATXT` + `VTXT`, сетка
+17×17). Раньше конвертер брал только первую базовую текстуру, поэтому
+дороги, песок и щебень отсутствовали. Теперь `terrain_bake.py` композитит
+все слои в одну текстуру на ячейку:
+
+- базовая текстура квадранта тайлится `--terrain-tiling` раз (по умолчанию
+  2.0, как `fLandTextureTilingMult` в `Fallout.ini`);
+- альфа-слои накладываются по билинейной маске из `VTXT`;
+- цвета `VCLR` модулируют результат, нормали `VNML` идут в террейн-меш;
+- результат пишется в `textures/terrain/<gx>_<gy>.t3x` (ETC1 + mipmaps);
+- `--terrain-bake-size` (512 по умолчанию; 1024 заметно резче, но 5
+  resident-ячеек уже не влезают в 12 МиБ linear вместе с текстурами) —
+  сторона атласа; `--terrain-texture-size` (128/256) — исходный размер
+  плитки;
+- поверх атласа runtime накладывает **detail-карту** — базовую текстуру
+  квадранта, тайлящуюся 8× на ячейку (TEV stage 1, 25%); это возвращает
+  крупный план, который теряется при запекании 4096 юнитов в 512/1024 px.
+  `normal_tex` в F3M с флагом `FLAG_DETAIL` — это detail-карта, не normal
+  map;
+- `--no-bake-terrain` возвращает старое поведение (одна текстура, тайлинг);
+  `--rebuild-terrain` форсирует пересборку; `--max-detail` (128) —
+  сторона detail-карты.
+
+`--bake-terrain` включён по умолчанию и в `convert_area.py`; для интерьеров
+он ничего не делает.
+
+### SpeedTree-билборды (`TREE`)
+
+Модель `TREE` — это `\\Name.spt` (SpeedTree), а не NIF. Вместо пропуска
+конвертер строит две скрещённые плоскости по `OBND` и берёт готовый
+билборд `textures/trees/billboards/<edid>.dds`; alpha-test 128, two-sided.
+Это возвращает кусты и юкки Goodsprings (312 REFR в регионе) без разбора
+SPT. Кросс-билборды имеют приоритет выше мелкого декора в бюджете ячейки.
+
+### Небо и туман
+
+`convert_world.py` один раз конвертирует `textures/sky/nv_wastelanduppersky.dds`
+и `nv_wastelandhorizonclouds.dds` в `textures/sky/`. Runtime `f3m_draw_sky`
+рисует градиентный купол, а при наличии файла — проецирует облачную
+текстуру на верхнюю полусферу (равнопромежуточная развёртка) и включает
+PICA-туман (near 1, far 60000, density 9e-5). Цвет тумана и градиент —
+ясный день Mojave; погодные `WTHR`-пресеты — следующий шаг.
 
 В отличие от `convert_area.py`, ESM и индекс BSA открываются **один раз**,
 `convert_cell.py` вызывается внутри процесса, модели и текстуры
@@ -288,8 +335,9 @@ runtime грузит по одной ячейке:
 py -3 tools/assets/convert_world.py \
     --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
     --region=-20,-2,-15,2 --out D:/fnv-world \
-    --max-texture 64 --max-normal 32 --no-normal-maps \
-    --max-cell-triangles 20000 --lod-rings 1 --lod-max-texture 64 \
+    --max-texture 128 --no-normal-maps \
+    --max-cell-triangles 25000 --terrain-bake-size 512 \
+    --terrain-texture-size 128 --lod-rings 1 --lod-max-texture 128 \
     --spawn=-72700,-3000,0,97
 ```
 
@@ -298,14 +346,20 @@ py -3 tools/assets/convert_world.py \
 `--cell-reports` пишет `cells/<gx>_<gy>.json` для разбора.
 
 Бюджеты (`--max-model-triangles`, `--max-cell-triangles`) нужны из-за
-8 МиБ линейной кучи 3DS. Модели делятся на приоритеты: SCOL/architecture
-(дома) идут первыми, затем ACTI/CONT/TERM/FURN, затем мелкий декор; при
-переполнении ячейки крупные модели отбрасываются, а не середина города.
-Гигантские SCOL (кукуруза/заборы, 58–78 тыс. треугольников) отсекаются
-`--max-model-triangles`. Текущий срез: 30 ячеек Goodsprings, 16 LOD-блоков,
-~19 МиБ на SD; runtime держит 5 ячеек (плюс-образный ring) + 1 LOD,
-28–31 текстуру и ~2,0–2,5 МиБ свободной линейной кучи, ~23 FPS в Azahar
-при 400% CPU (1800 кадров без падений).
+линейной кучи 3DS. Модели делятся на приоритеты: SCOL/architecture
+(дома) → TREE-билборды → камни/растительность → ACTI/CONT/TERM/FURN →
+мелкий декор. При переполнении ячейки крупные модели отбрасываются, а не
+середина города; гигантские SCOL (кукуруза/заборы, 58–78 тыс.
+треугольников) отсекаются `--max-model-triangles`.
+
+`os_3ds.c` оставляет newlib-heap **72 МиБ** (stage 3 исторически требует
+этот запас) и поднимает linear до **12 МиБ** из 96 МиБ heap-области; арена
+VirtualAlloc не используется. Текущий срез (30 ячеек Goodsprings,
+512-террейн, 128-текстуры, `--max-cell-triangles 25000`): 808 тыс.
+треугольников, 16 LOD-блоков, ~35 МиБ на SD; runtime держит 5 ячеек +
+1 LOD, ~38 текстур, 3,5 МиБ свободной линейной кучи и ~30 FPS в Azahar при 400%
+CPU. Отсечение по пирамиде видимости на ячейку и backface culling дают
+почти двукратный рост FPS на плотных улицах.
 
 Ограничение этого шага: ячейка грузится целиком, поэтому размер
 `--max-cell-triangles` определяет, сколько объектов попадёт в кадр.
@@ -389,7 +443,7 @@ per mesh:
     u32 vertex_count, u32 index_count
     f32 color[4]                  # RGB + alpha (alpha < 1 = transparent)
     u32 flags                     # bit0 unlit, bit1 alpha test, bit2 two-sided,
-                                  # bit3 terrain, bit4 water,
+                                  # bit3 terrain, bit4 water, bit5 detail,
                                   # bits 8..15 alpha-test threshold,
                                   # bits 16..19 Gamebryo test func + 1,
                                   # bits 20..23 blend src + 1,

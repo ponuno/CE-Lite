@@ -133,10 +133,19 @@ def build_exterior_esm() -> bytes:
                 sub(b"ANAM", b"\x32") +
                 sub(b"DNAM", bytes(water_dnam)))
     vhgt = (struct.pack("<f", 1000.0) + bytes([1]) * (33 * 33) + b"\0\0\0")
+    vclr = bytes((128, 96, 64)) * (33 * 33)
+    # ATXT header (texture, quadrant, unused, layer) + VTXT entries of
+    # (position in the 17x17 quadrant grid, 2 unused bytes, opacity float).
+    alpha_header = struct.pack("<IBBh", ltex_id, 0, 0, 0)
+    alpha_points = (struct.pack("<Hxxf", 1 + 2 * 17, 0.5) +
+                    struct.pack("<Hxxf", 16 + 16 * 17, 1.0))
     land = rec(b"LAND", 0x000DB00E,
                sub(b"DATA", struct.pack("<I", 0)) +
                sub(b"VHGT", vhgt) +
-               sub(b"BTXT", struct.pack("<I", ltex_id) + b"\0\0\0\0"))
+               sub(b"VCLR", vclr) +
+               sub(b"BTXT", struct.pack("<I", ltex_id) + b"\0\0\0\0") +
+               sub(b"ATXT", alpha_header) +
+               sub(b"VTXT", alpha_points))
     world_children = grp(
         world_id, esm.GROUP_WORLD_CHILDREN,
         stat + cell + dry_cell +
@@ -180,6 +189,18 @@ class ExteriorTests(unittest.TestCase):
         self.assertEqual(land.base_texture_id, 0x00038A28)
         self.assertEqual(land.texture_set_id, 0x00038A27)
         self.assertEqual(land.texture, "Landscape\\TestGround.dds")
+        self.assertEqual(len(land.base_layers), 1)
+        base = land.base_layers[0]
+        self.assertEqual((base.quadrant, base.texture_id), (0, 0x00038A28))
+        self.assertEqual(base.texture, "Landscape\\TestGround.dds")
+        self.assertEqual(len(land.alpha_layers), 1)
+        alpha = land.alpha_layers[0]
+        self.assertEqual(alpha.quadrant, 0)
+        self.assertEqual(alpha.texture, "Landscape\\TestGround.dds")
+        self.assertEqual(alpha.points, [(1, 2, 0.5), (16, 16, 1.0)])
+        self.assertIsNotNone(land.colors)
+        self.assertEqual(land.colors[0], (128, 96, 64))
+        self.assertEqual(len(land.colors), 33 * 33)
 
     def test_decode_vhgt_anchors_each_row_at_previous_first(self):
         # First row: 1,2,3; second row: 10,20,30; the rest zeros.

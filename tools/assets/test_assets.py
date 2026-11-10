@@ -71,6 +71,18 @@ class DdsTests(unittest.TestCase):
         for i in range(0, len(img.rgba), 4):
             self.assertEqual(img.rgba[i + 3], 0)
 
+    def test_dxt3_alpha_is_preserved(self):
+        # First four pixels alpha 0, the rest alpha 15 (opaque).  The colour
+        # block used to overwrite the decoded alpha with 255, making every
+        # DXT3/DXT5 cut-out (tree billboards, signs) a solid rectangle.
+        alpha = bytes((0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF))
+        color = struct.pack("<HHI", 0xFFFF, 0x0000, 0)
+        img = dds.decode_bytes(make_dds(4, 4, b"DXT3", alpha + color))
+        for i in range(0, 4):
+            self.assertEqual(img.rgba[i * 4 + 3], 0)
+        for i in range(4, 16):
+            self.assertEqual(img.rgba[i * 4 + 3], 255)
+
     def test_dxt5_alpha(self):
         alpha = struct.pack("<BB", 255, 0) + b"\x00" * 6
         color = struct.pack("<HHI", 0xFFFF, 0x0000, 0)
@@ -208,6 +220,17 @@ class F3mTests(unittest.TestCase):
         self.assertEqual((out.blend_src, out.blend_dst), (6, 0))
         self.assertTrue(out.two_sided)
         self.assertFalse(out.unlit)
+
+    def test_detail_flag_roundtrip(self):
+        mesh = self._mesh()
+        mesh.detail = True
+        mesh.normal_texture = "textures/landscape/dirt.t3x"
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.f3m")
+            f3m.write_f3m(path, [mesh])
+            out = f3m.read_f3m(path)["meshes"][0]
+        self.assertTrue(out.detail)
+        self.assertEqual(out.normal_texture, "textures/landscape/dirt.t3x")
 
     def test_water_flag_roundtrip(self):
         mesh = self._mesh(alpha=0.5)

@@ -47,6 +47,7 @@ import esm as esm_mod
 import f3m
 import game_data
 import nif as nif_mod
+import terrain_bake
 import world_index
 from gamefs import GameFiles
 
@@ -55,6 +56,13 @@ GRID = game_data.TERRAIN_GRID
 SPAN = GRID - 1
 CACHE_NAME = "_world_cache.json"
 TEXTURE_CACHE_NAME = "_textures.json"
+# Weather-independent WastelandNV sky planes.  The upper one is the blue sky
+# with wispy clouds that the original projects over the hemisphere; the
+# horizon band is kept for a later cloud layer.
+SKY_TEXTURES = (
+    "textures/sky/nv_wastelanduppersky.dds",
+    "textures/sky/nv_wastelandhorizonclouds.dds",
+)
 
 
 def host_path(value: str | None) -> str | None:
@@ -197,6 +205,12 @@ def base_options(args) -> SimpleNamespace:
         model_cache={},
         texture_cache={},
         mesh_filter=None,
+        bake_terrain=args.bake_terrain,
+        terrain_bake_size=args.terrain_bake_size,
+        terrain_tiling=args.terrain_tiling,
+        terrain_texture_size=args.terrain_texture_size,
+        rebuild_terrain=args.rebuild,
+        keep_terrain_tga=args.keep_terrain_tga,
     )
 
 
@@ -212,6 +226,10 @@ def cell_options(args, base, out: str, gx: int, gy: int, edges: TerrainEdges):
     opts.water_uv = args.water_uv
     opts.water_alpha = args.water_alpha
     opts.flip_v = True
+    # A fresh dict per cell: convert_cell registers the already-written
+    # terrain .t3x here so the normal texture pass leaves it alone.
+    opts.baked_textures = {}
+    opts.terrain_tiles = getattr(args, "_terrain_tiles", None)
 
     def mesh_filter(meshes):
         for mesh in meshes:
@@ -344,7 +362,12 @@ def save_json(path: str, data) -> None:
 def conversion_signature(esm_path: str, args) -> str:
     st = os.stat(esm_path)
     return json.dumps({
+        "format": 6,
         "esm": [os.path.abspath(esm_path), st.st_size, int(st.st_mtime)],
+        "bake_terrain": args.bake_terrain,
+        "terrain_bake_size": args.terrain_bake_size,
+        "terrain_tiling": args.terrain_tiling,
+        "terrain_texture_size": args.terrain_texture_size,
         "max_texture": args.max_texture,
         "max_normal": args.max_normal,
         "max_model_triangles": args.max_model_triangles,
@@ -375,6 +398,33 @@ def save_texture_cache(path: str, cache: dict, settings: dict) -> None:
     for (attr, raw), info in cache.items():
         textures.setdefault(attr, {})[raw] = info
     save_json(path, {"settings": settings, "textures": textures})
+
+
+def convert_sky_textures(game: GameFiles, out: str, max_side: int) -> list[dict]:
+    """Convert the fixed WastelandNV sky planes once per catalog."""
+    tex3ds = convert_textures.find_tex3ds()
+    results = []
+    for rel in SKY_TEXTURES:
+        target = os.path.join(out, *rel.replace(".dds", ".t3x").split("/"))
+        if os.path.isfile(target):
+            results.append({"source": rel, "output": rel.replace(".dds", ".t3x"),
+                            "cached": True})
+            continue
+        source = game.read_texture_source(rel)
+        if source is None:
+            results.append({"source": rel, "error": "not found"})
+            continue
+        try:
+            info = convert_textures.convert_one(
+                source, out, max_side, "auto-etc1", True, False, tex3ds, [])
+            info["cached"] = False
+            results.append(info)
+            print(f"sky texture {rel}: {info['width']}x{info['height']} -> "
+                  f"{info['output']} ({info['output_size']} bytes)")
+        except Exception as exc:
+            results.append({"source": rel,
+                            "error": f"{type(exc).__name__}: {exc}"})
+    return results
 
 
 # ---- main -------------------------------------------------------------------
@@ -415,13 +465,35 @@ def main(argv: list[str] | None = None) -> int:
                     help="world spawn x,y,z[,yaw_deg] (feet position)")
     ap.add_argument("--no-land", action="store_true",
                     help="do not add terrain meshes or terrain heights")
-    ap.add_argument("--land-uv", type=float, default=16.0)
+    ap.add_argument("--land-uv", type=float, default=16.0,
+                    help="legacy single-texture terrain repeats (only used "
+                         "with --no-bake-terrain)")
+    ap.add_argument("--bake-terrain", dest="bake_terrain",
+                    action="store_true", default=True,
+                    help="composite LAND base/alpha layers into one per-cell "
+                         "texture (default)")
+    ap.add_argument("--no-bake-terrain", dest="bake_terrain",
+                    action="store_false",
+                    help="use only the first base texture, tiled")
+    ap.add_argument("--terrain-bake-size", type=int, default=512,
+                    help="baked terrain texture side in pixels (default 512; "
+                         "256 halves the GPU footprint)")
+    ap.add_argument("--terrain-tiling", type=float, default=2.0,
+                    help="texture repeats per cell quadrant (default 2.0)")
+    ap.add_argument("--terrain-texture-size", type=int, default=128,
+                    help="source LAND texture side while baking (default 128)")
+    ap.add_argument("--keep-terrain-tga", action="store_true",
+                    help="keep baked terrain TGAs for inspection")
     ap.add_argument("--no-water", action="store_true",
                     help="do not add XCLW water planes")
     ap.add_argument("--water-uv", type=float, default=4.0)
     ap.add_argument("--water-alpha", type=float, default=None)
     ap.add_argument("--no-normal-maps", action="store_true")
     ap.add_argument("--no-textures", action="store_true")
+    ap.add_argument("--no-sky-textures", action="store_true",
+                    help="do not convert textures/sky/nv_wastelanduppersky")
+    ap.add_argument("--sky-texture-size", type=int, default=512,
+                    help="largest sky plane side (default 512)")
     ap.add_argument("--no-collision", action="store_true",
                     help="do not write bhk collision shapes")
     ap.add_argument("--no-doors", action="store_true",
@@ -511,6 +583,10 @@ def main(argv: list[str] | None = None) -> int:
     GAME = GameFiles(game_dir)
     for warning in GAME.warnings:
         print(f"warning: {warning}", file=sys.stderr)
+    sky_report = []
+    if not args.no_sky_textures and not args.no_textures:
+        sky_report = convert_sky_textures(
+            GAME, out, args.sky_texture_size)
 
     print("indexing references by cell")
     refs_by_grid: dict[tuple[int, int], list] = {}
@@ -530,7 +606,8 @@ def main(argv: list[str] | None = None) -> int:
         cache = {"signature": sig, "cells": {}}
     cell_cache = cache.setdefault("cells", {})
 
-    settings = {"max_texture": args.max_texture,
+    settings = {"format": 2,          # DXT3/DXT5 alpha fix invalidates t3x
+                "max_texture": args.max_texture,
                 "max_normal": args.max_normal,
                 "no_textures": args.no_textures}
     texture_cache = {}
@@ -545,6 +622,12 @@ def main(argv: list[str] | None = None) -> int:
     base.texture_cache = texture_cache
     base.texture_cache_settings = settings
     edges = TerrainEdges(esm, world_id)
+    if args.bake_terrain and not args.no_land:
+        # One decoded-tile cache for the whole world conversion.
+        args._terrain_tiles = terrain_bake.TileCache(
+            GAME, args.terrain_texture_size)
+    else:
+        args._terrain_tiles = None
 
     index = world_index.WorldIndex(world_id)
     index.spawn = tuple(spawn_pos)
@@ -698,6 +781,7 @@ def main(argv: list[str] | None = None) -> int:
         "collision_triangles": shape_stats["triangles"],
         "missing_textures": sorted(missing_textures),
         "missing_normals": sorted(missing_normals),
+        "sky_textures": sky_report,
         "errors": errors,
         "index_bytes": os.path.getsize(index_path),
     }

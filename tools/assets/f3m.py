@@ -47,6 +47,7 @@ VERSION = 2
 MAGIC2 = b"F3M2"
 VERSION2 = 2
 LEGACY_VERSION = 1
+SUPPORTED_VERSIONS = (LEGACY_VERSION, VERSION)
 
 VERTEX_FORMAT = "<11f"
 VERTEX_SIZE = struct.calcsize(VERTEX_FORMAT)
@@ -63,6 +64,7 @@ FLAG_ALPHA_TEST = 0x02
 FLAG_TWO_SIDED = 0x04
 FLAG_TERRAIN = 0x08
 FLAG_WATER = 0x10
+FLAG_DETAIL = 0x20
 ALPHA_SHIFT = 8          # bits 8..15: threshold
 ALPHA_FUNC_SHIFT = 16    # bits 16..19: Gamebryo test func + 1 (0 = legacy)
 ALPHA_FUNC_MASK = 0xF
@@ -126,6 +128,10 @@ class F3MMesh:
         return bool(self.flags & FLAG_WATER)
 
     @property
+    def detail(self):
+        return bool(self.flags & FLAG_DETAIL)
+
+    @property
     def alpha_threshold(self):
         return (self.flags >> ALPHA_SHIFT) & 0xFF
 
@@ -164,6 +170,8 @@ def _flags(mesh) -> int:
         flags |= FLAG_TERRAIN
     if getattr(mesh, "water", False):
         flags |= FLAG_WATER
+    if getattr(mesh, "detail", False):
+        flags |= FLAG_DETAIL
     return flags
 
 
@@ -412,9 +420,9 @@ def _read_mesh(data: bytes, p: int, index: int,
         p += tlen
         normal = data[p:p + nlen].decode("utf-8", "replace")
         p += nlen
+        mesh.flags = flags
         vertex_size = VERTEX_SIZE
         vertex_fmt = VERTEX_FORMAT
-        mesh.flags = flags
 
     expected = vcount * vertex_size + icount * 2
     if p + expected > len(data):
@@ -445,7 +453,7 @@ def read_f3m(path: str) -> dict:
     magic, version, count, *rest = SCENE_HEADER.unpack_from(data, 0)
     if magic != MAGIC:
         raise F3MError("not an F3M1 file")
-    if version not in (LEGACY_VERSION, VERSION):
+    if version not in SUPPORTED_VERSIONS:
         raise F3MError(f"unsupported F3M1 version {version}")
     lo, hi = rest[:3], rest[3:]
     p = SCENE_HEADER.size
@@ -466,7 +474,7 @@ def read_f3m2(path: str) -> dict:
     magic, version, count = struct.unpack_from("<4sII", data, 0)
     if magic != MAGIC2:
         raise F3MError("not an F3M2 file")
-    if version not in (LEGACY_VERSION, VERSION):
+    if version not in SUPPORTED_VERSIONS:
         raise F3MError(f"unsupported F3M2 version {version}")
     p = 12
     cells = []

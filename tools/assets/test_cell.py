@@ -258,6 +258,37 @@ class AreaTests(unittest.TestCase):
             "Textures/Landscape/LOD/x.dds")
 
 
+class TreeBillboardTests(unittest.TestCase):
+    def test_crossed_quads_from_obnd(self):
+        form = esm_mod.FormInfo(b"TREE", 0x00011CA7)
+        form.edid = "WastelandShrub01"
+        form.model = "\\WastelandShrub01.spt"
+        form.bounds = (-87, -25, 0, 87, 47, 175)
+        import types
+        mesh = convert_cell.tree_billboard_mesh(
+            form, types.SimpleNamespace(form_id=0x01000001))
+        self.assertIsNotNone(mesh)
+        self.assertEqual(len(mesh.vertices), 8)
+        self.assertEqual(len(mesh.indices), 12)        # two quads
+        self.assertEqual(mesh.texture,
+                         "textures/trees/billboards/wastelandshrub01.dds")
+        self.assertTrue(mesh.alpha_test)
+        self.assertTrue(mesh.two_sided)
+        self.assertAlmostEqual(min(v[2] for v in mesh.vertices), 0.0)
+        self.assertAlmostEqual(max(v[2] for v in mesh.vertices), 175.0)
+        # v=0 is the image top, so the highest vertices carry it.
+        for vertex, uv in zip(mesh.vertices, mesh.uvs):
+            if vertex[2] == 175.0:
+                self.assertEqual(uv[1], 0.0)
+
+    def test_missing_bounds_is_skipped(self):
+        form = esm_mod.FormInfo(b"TREE", 1)
+        form.edid = "Tree"
+        import types
+        self.assertIsNone(convert_cell.tree_billboard_mesh(
+            form, types.SimpleNamespace(form_id=2)))
+
+
 class WaterTests(unittest.TestCase):
     def test_water_plane_covers_cell(self):
         cell = esm_mod.CellInfo(0x1234)

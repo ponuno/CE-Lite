@@ -151,13 +151,14 @@ void stream_draw(C3D_RenderTarget* target, const float eye[3],
                  float yaw_deg, float pitch_deg)
 {
     (void)target;
-    f3m_camera_begin(eye, yaw_deg, pitch_deg, 400000.0f);
+    f3m_camera_begin(eye, yaw_deg, pitch_deg, 60000.0f);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
     for (int i = 0; i < s_count; ++i)
-        if (s_resident[i].loaded)
+        if (s_resident[i].loaded &&
+            f3m_cell_visible(&s_resident[i], eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_resident[i], false, -1);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
@@ -165,10 +166,12 @@ void stream_draw(C3D_RenderTarget* target, const float eye[3],
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
     for (int i = 0; i < s_count; ++i)
-        if (s_resident[i].loaded)
+        if (s_resident[i].loaded &&
+            f3m_cell_visible(&s_resident[i], eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_resident[i], true, 1);
     for (int i = 0; i < s_count; ++i)
-        if (s_resident[i].loaded)
+        if (s_resident[i].loaded &&
+            f3m_cell_visible(&s_resident[i], eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_resident[i], true, 0);
 }
 

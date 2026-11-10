@@ -96,6 +96,10 @@ class WorldConvertTests(unittest.TestCase):
         args.no_water = False
         args.no_normal_maps = False
         args.no_textures = False
+        args.bake_terrain = True
+        args.terrain_bake_size = 512
+        args.terrain_tiling = 2.0
+        args.terrain_texture_size = 128
         with tempfile.NamedTemporaryFile(delete=False) as f:
             f.write(b"test")
             path = f.name
@@ -103,9 +107,12 @@ class WorldConvertTests(unittest.TestCase):
             first = convert_world.conversion_signature(path, args)
             args.max_cell_triangles = 15000
             second = convert_world.conversion_signature(path, args)
+            args.bake_terrain = False
+            third = convert_world.conversion_signature(path, args)
         finally:
             os.unlink(path)
         self.assertNotEqual(first, second)
+        self.assertNotEqual(first, third)
 
 
 if __name__ == "__main__":

@@ -337,6 +337,12 @@ bool world_load(const char* dir)
     /* F3M texture names already include "textures/"; the asset root is the
      * world directory itself (index.texture_root documents the subdirectory). */
     snprintf(s_tex_root_full, sizeof s_tex_root_full, "%s", s_dir);
+    {
+        char sky_path[640];
+        join_path(sky_path, sizeof sky_path, s_dir,
+                  "textures/sky/nv_wastelanduppersky.t3x");
+        f3m_sky_texture_load(sky_path);
+    }
     collision_set_cell_source(world_find_cell);
     plat_log("world: %s: world 0x%08X, %d cells, %d LOD blocks, spawn "
              "%.1f %.1f %.1f yaw %.3f, textures %s\n", path,
@@ -511,16 +517,20 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
                 float yaw_deg, float pitch_deg)
 {
     (void)target;
-    f3m_camera_begin(eye, yaw_deg, pitch_deg, 400000.0f);
+    f3m_draw_sky(eye, yaw_deg, pitch_deg, 60000.0f);
+    f3m_fog_begin(1.0f, 60000.0f, 0.00009f, 1.4f, 0xB9B4A6);
+    f3m_camera_begin(eye, yaw_deg, pitch_deg, 60000.0f);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (s_resident[i].loaded)
+        if (s_resident[i].loaded &&
+            f3m_cell_visible(&s_resident[i].render, eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_resident[i].render, false, -1);
     for (int i = 0; i < WORLD_MAX_LOD; ++i)
-        if (s_lod_resident[i].loaded)
+        if (s_lod_resident[i].loaded &&
+            f3m_cell_visible(&s_lod_resident[i].render, eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_lod_resident[i].render, false, -1);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
@@ -528,9 +538,12 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (s_resident[i].loaded)
+        if (s_resident[i].loaded &&
+            f3m_cell_visible(&s_resident[i].render, eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_resident[i].render, true, 1);
     for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
-        if (s_resident[i].loaded)
+        if (s_resident[i].loaded &&
+            f3m_cell_visible(&s_resident[i].render, eye, yaw_deg, pitch_deg))
             f3m_draw_cell_pass(&s_resident[i].render, true, 0);
+    f3m_fog_end();
 }

@@ -29,10 +29,31 @@ static DVLB_s* s_dvlb;
 static shaderProgram_s s_program;
 static int s_uLoc_projection;
 static int s_uLoc_modelView;
+static int s_uLoc_tex1scale;
 static C3D_Mtx s_projection;
 static C3D_LightEnv s_light_env;
 static C3D_Light s_light;
 static C3D_LightLut s_lut;
+
+/* Sky dome: a UV sphere and a small vertical gradient generated at startup.
+ * Fallout's real sky comes from WTHR records; the clear Mojave day is a close
+ * enough default for the offline world and, unlike the clear colour, it
+ * keeps looking like a world when terrain does not reach the horizon. */
+#define SKY_SEGMENTS 24
+#define SKY_RINGS 12
+static C3D_Tex s_sky_tex;
+static bool s_sky_ready;
+static F3mVertex* s_sky_verts;
+static u16* s_sky_indices;
+static void* s_sky_block;
+static int s_sky_vertex_count;
+static int s_sky_index_count;
+static int s_sky_upper_index_count;   /* rings 0..SKY_RINGS/2 (theta <= 90) */
+static C3D_Tex* s_sky_game_tex;
+static Tex3DS_Texture s_sky_game_t3x;
+static C3D_FogLut s_fog_lut;
+static void* s_cross_block;
+static int s_cross_index_count;
 
 /* Path-keyed texture cache shared by every resident cell.  A streamed world
  * repeats the same wall/terrain textures in neighbouring cells; importing a
@@ -261,6 +282,7 @@ static bool load_mesh(FILE* f, F3mMesh* m, const char* asset_root,
     m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
     m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
     m->water = (flags & F3M_FLAG_WATER) != 0;
+    m->detail = (flags & F3M_FLAG_DETAIL) != 0;
     m->alpha_threshold = (u8)((flags >> F3M_ALPHA_SHIFT) & 0xFF);
     {
         u8 raw = (u8)((flags >> F3M_ALPHA_FUNC_SHIFT) & F3M_ALPHA_FUNC_MASK);
@@ -737,6 +759,202 @@ void f3m_free_scene(void)
 
 /* ---- GPU ----------------------------------------------------------------- */
 
+static u8 sky_channel(float v, const float stop[6][4], int channel)
+{
+    const float* a = stop[0];
+    const float* b = stop[5];
+    for (int i = 0; i < 5; ++i)
+    {
+        if (v <= stop[i][0])
+        {
+            a = stop[i];
+            b = stop[i + 1];
+            break;
+        }
+        if (i == 5 - 1)
+        {
+            a = stop[4];
+            b = stop[5];
+        }
+    }
+    float t = 0.0f;
+    if (b[0] > a[0])
+    {
+        t = (v - a[0]) / (b[0] - a[0]);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+    }
+    float value = a[1 + channel] + (b[1 + channel] - a[1 + channel]) * t;
+    if (value < 0.0f) value = 0.0f;
+    if (value > 1.0f) value = 1.0f;
+    return (u8)(value * 255.0f + 0.5f);
+}
+
+static bool setup_sky(void)
+{
+    /* Vertical gradient: v=0 is straight down, v=0.5 the horizon, v=1 the
+     * zenith.  Values are linear RGB; the top screen looks best with a pale
+     * desert-blue zenith and a warm haze below the horizon. */
+    static const float stops[6][4] = {
+        { 0.00f, 0.36f, 0.32f, 0.28f },   /* ground haze below the horizon */
+        { 0.40f, 0.58f, 0.54f, 0.46f },
+        { 0.50f, 0.80f, 0.81f, 0.78f },   /* horizon */
+        { 0.62f, 0.62f, 0.72f, 0.87f },
+        { 0.80f, 0.40f, 0.58f, 0.84f },
+        { 1.00f, 0.26f, 0.46f, 0.78f },   /* zenith */
+    };
+    const int tex_w = 8, tex_h = 256;
+    if (!C3D_TexInit(&s_sky_tex, tex_w, tex_h, GPU_RGBA8))
+    {
+        plat_log("render: sky texture init failed (%dx%d)\n", tex_w, tex_h);
+        return false;
+    }
+    u8* pixels = (u8*)malloc(tex_w * tex_h * 4);
+    if (!pixels)
+    {
+        plat_log("render: sky texture upload buffer failed\n");
+        return false;
+    }
+    for (int y = 0; y < tex_h; ++y)
+    {
+        /* Same convention as tex3ds textures: row 0 is sampled at v=1. */
+        float v = 1.0f - (float)y / (float)(tex_h - 1);
+        u8 r = sky_channel(v, stops, 0);
+        u8 g = sky_channel(v, stops, 1);
+        u8 b = sky_channel(v, stops, 2);
+        for (int x = 0; x < tex_w; ++x)
+        {
+            u8* p = pixels + (y * tex_w + x) * 4;
+            /* PICA RGBA8 is stored as the 32-bit word 0xRRGGBBAA, i.e. bytes
+             * A,B,G,R from the lowest address (verified on Azahar). */
+            p[0] = 255; p[1] = b; p[2] = g; p[3] = r;
+        }
+    }
+    C3D_TexUpload(&s_sky_tex, pixels);
+    C3D_TexSetFilter(&s_sky_tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&s_sky_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    C3D_TexFlush(&s_sky_tex);
+    free(pixels);
+
+    s_sky_vertex_count = (SKY_SEGMENTS + 1) * (SKY_RINGS + 1);
+    s_sky_index_count = SKY_SEGMENTS * SKY_RINGS * 6;
+    s_sky_upper_index_count = SKY_SEGMENTS * (SKY_RINGS / 2) * 6;
+    /* citro3d silently drops a draw when the index buffer's physical address
+     * is below the vertex base (drawElements.c: pa < base).  Keep both in one
+     * allocation, vertices first. */
+    size_t vb = (size_t)s_sky_vertex_count * sizeof(F3mVertex);
+    s_sky_block = linearAlloc(vb + (size_t)s_sky_index_count * sizeof(u16));
+    if (!s_sky_block) return false;
+    memset(s_sky_block, 0, vb + (size_t)s_sky_index_count * sizeof(u16));
+    s_sky_verts = (F3mVertex*)s_sky_block;
+    s_sky_indices = (u16*)((u8*)s_sky_block + vb);
+    for (int ring = 0; ring <= SKY_RINGS; ++ring)
+    {
+        float theta = C3D_AngleFromDegrees(180.0f) *
+                      (float)ring / (float)SKY_RINGS;
+        float st = sinf(theta), ct = cosf(theta);
+        for (int seg = 0; seg <= SKY_SEGMENTS; ++seg)
+        {
+            float phi = C3D_AngleFromDegrees(360.0f) *
+                        (float)seg / (float)SKY_SEGMENTS;
+            F3mVertex* v = &s_sky_verts[ring * (SKY_SEGMENTS + 1) + seg];
+            v->position[0] = st * cosf(phi);
+            v->position[1] = st * sinf(phi);
+            v->position[2] = ct;
+            v->uv[0] = (float)seg / (float)SKY_SEGMENTS;
+            v->uv[1] = 1.0f - (float)ring / (float)SKY_RINGS;
+            v->normal[0] = 0.0f;
+            v->normal[1] = 0.0f;
+            v->normal[2] = 1.0f;
+            v->tangent[0] = 1.0f;
+            v->tangent[1] = 0.0f;
+            v->tangent[2] = 0.0f;
+        }
+    }
+    int n = 0;
+    for (int ring = 0; ring < SKY_RINGS; ++ring)
+    {
+        for (int seg = 0; seg < SKY_SEGMENTS; ++seg)
+        {
+            u16 a = (u16)(ring * (SKY_SEGMENTS + 1) + seg);
+            u16 b = (u16)(a + 1);
+            u16 c = (u16)(a + SKY_SEGMENTS + 1);
+            u16 d = (u16)(c + 1);
+            s_sky_indices[n++] = a; s_sky_indices[n++] = c;
+            s_sky_indices[n++] = b;
+            s_sky_indices[n++] = b; s_sky_indices[n++] = c;
+            s_sky_indices[n++] = d;
+        }
+    }
+    s_sky_ready = true;
+    return true;
+}
+
+bool f3m_sky_texture_load(const char* path)
+{
+    if (s_sky_game_tex) return true;
+    FILE* f = fopen(path, "rb");
+    if (!f)
+    {
+        plat_log("render: sky texture missing: %s\n", path);
+        return false;
+    }
+    s_sky_game_tex = (C3D_Tex*)calloc(1, sizeof(C3D_Tex));
+    if (!s_sky_game_tex)
+    {
+        fclose(f);
+        return false;
+    }
+    s_sky_game_t3x = Tex3DS_TextureImportStdio(f, s_sky_game_tex, NULL, false);
+    fclose(f);
+    if (!s_sky_game_t3x)
+    {
+        plat_log("render: sky texture import failed: %s\n", path);
+        free(s_sky_game_tex);
+        s_sky_game_tex = NULL;
+        return false;
+    }
+    C3D_TexSetFilter(s_sky_game_tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetFilterMipmap(s_sky_game_tex, GPU_LINEAR);
+    C3D_TexSetWrap(s_sky_game_tex, GPU_REPEAT, GPU_CLAMP_TO_EDGE);
+    plat_log("render: sky texture %s (%dx%d)\n", path,
+             s_sky_game_tex->width, s_sky_game_tex->height);
+    return true;
+}
+
+static bool setup_crosshair(void)
+{
+    /* Two thin bars in normalised device coordinates.  The HUD is drawn
+     * with the projection/modelView set to identity, so these are screen
+     * coordinates and do not depend on the camera. */
+    const int verts = 8, indices = 12;
+    size_t vb = (size_t)verts * sizeof(F3mVertex);
+    s_cross_block = linearAlloc(vb + (size_t)indices * sizeof(u16));
+    if (!s_cross_block) return false;
+    memset(s_cross_block, 0, vb + (size_t)indices * sizeof(u16));
+    F3mVertex* v = (F3mVertex*)s_cross_block;
+    u16* idx = (u16*)((u8*)s_cross_block + vb);
+    const float hx = 0.0180f, hy = 0.0027f;   /* horizontal bar half size */
+    const float vx = 0.0027f, vy = 0.0240f;   /* vertical bar half size */
+    const float coords[8][2] = {
+        {-hx, -hy}, {hx, -hy}, {hx, hy}, {-hx, hy},
+        {-vx, -vy}, {vx, -vy}, {vx, vy}, {-vx, vy},
+    };
+    for (int i = 0; i < 8; ++i)
+    {
+        v[i].position[0] = coords[i][0];
+        v[i].position[1] = coords[i][1];
+        v[i].position[2] = 0.5f;
+        v[i].normal[2] = 1.0f;
+        v[i].tangent[0] = 1.0f;
+    }
+    static const u16 order[12] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+    for (int i = 0; i < 12; ++i) idx[i] = order[i];
+    s_cross_index_count = indices;
+    GSPGPU_FlushDataCache(s_cross_block, vb + indices * sizeof(u16));
+    return true;
+}
+
 static void setup_gpu(void)
 {
     s_dvlb = DVLB_ParseFile((u32*)meshview_shbin, meshview_shbin_size);
@@ -745,6 +963,8 @@ static void setup_gpu(void)
     C3D_BindProgram(&s_program);
     s_uLoc_projection = shaderInstanceGetUniformLocation(s_program.vertexShader, "projection");
     s_uLoc_modelView = shaderInstanceGetUniformLocation(s_program.vertexShader, "modelView");
+    s_uLoc_tex1scale = shaderInstanceGetUniformLocation(s_program.vertexShader, "tex1Scale");
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLoc_tex1scale, 1.0f, 0.0f, 0.0f, 0.0f);
 
     C3D_AttrInfo* attr = C3D_GetAttrInfo();
     AttrInfo_Init(attr);
@@ -758,8 +978,8 @@ static void setup_gpu(void)
 
     static const C3D_Material material =
     {
-        { 0.35f, 0.35f, 0.35f },
-        { 0.85f, 0.85f, 0.85f },
+        { 0.48f, 0.48f, 0.48f },
+        { 0.80f, 0.80f, 0.80f },
         { 0.0f, 0.0f, 0.0f },
         { 0.0f, 0.0f, 0.0f },
         { 0.0f, 0.0f, 0.0f },
@@ -773,10 +993,18 @@ static void setup_gpu(void)
     LightLut_Phong(&s_lut, 16);
     C3D_LightEnvLut(&s_light_env, GPU_LUT_D0, GPU_LUTINPUT_LN, false, &s_lut);
 
-    C3D_FVec light_pos = FVec4_New(0.6f, 0.9f, 1.0f, 1.0f);
+    /* The actual direction is updated per frame from the camera's view
+     * matrix (f3m_camera_begin): PICA lights live in view space, and a fixed
+     * view-space vector would make the sun follow the camera. */
+    C3D_FVec light_pos = FVec4_New(0.35f, 0.45f, 0.82f, 0.0f);
     C3D_LightInit(&s_light, &s_light_env);
     C3D_LightColor(&s_light, 1.0f, 1.0f, 1.0f);
     C3D_LightPosition(&s_light, &light_pos);
+
+    if (!setup_sky())
+        plat_log("render: sky setup failed; keeping clear colour\n");
+    if (!setup_crosshair())
+        plat_log("render: crosshair setup failed\n");
 }
 
 bool f3m_gpu_init(C3D_RenderTarget** target)
@@ -808,6 +1036,28 @@ bool f3m_gpu_init(C3D_RenderTarget** target)
 void f3m_gpu_shutdown(C3D_RenderTarget* target)
 {
     C3D_FrameSync();
+    if (s_cross_block)
+    {
+        linearFree(s_cross_block);
+        s_cross_block = NULL;
+        s_cross_index_count = 0;
+    }
+    if (s_sky_game_tex)
+    {
+        if (s_sky_game_t3x) Tex3DS_TextureFree(s_sky_game_t3x);
+        free(s_sky_game_tex);
+        s_sky_game_tex = NULL;
+        s_sky_game_t3x = NULL;
+    }
+    if (s_sky_ready)
+    {
+        C3D_TexDelete(&s_sky_tex);
+        linearFree(s_sky_block);
+        s_sky_block = NULL;
+        s_sky_verts = NULL;
+        s_sky_indices = NULL;
+        s_sky_ready = false;
+    }
     shaderProgramFree(&s_program);
     if (s_dvlb) DVLB_Free(s_dvlb);
     s_dvlb = NULL;
@@ -830,12 +1080,218 @@ void f3m_camera_begin(const float eye[3], float yaw_deg, float pitch_deg,
     C3D_FVec up = FVec4_New(0.0f, 0.0f, 1.0f, 0.0f);
     C3D_Mtx view, model, mv;
     Mtx_LookAt(&view, e, at, up, false);
+    /* Keep the sun fixed in world space: rotate its direction into view
+     * space.  (0.35, 0.45, 0.82) is a high Mojave midday sun. */
+    {
+        C3D_FVec sun = Mtx_MultiplyFVec3(&view,
+                                         FVec4_New(0.35f, 0.45f, 0.82f, 0.0f));
+        float len = sqrtf(FVec4_Dot(sun, sun));
+        if (len > 1e-6f)
+            sun = FVec4_New(sun.x / len, sun.y / len, sun.z / len, 0.0f);
+        C3D_LightPosition(&s_light, &sun);
+    }
     Mtx_Identity(&model);
     Mtx_Multiply(&mv, &view, &model);
     Mtx_PerspTilt(&s_projection, C3D_AngleFromDegrees(55.0f),
                   C3D_AspectRatioTop, 1.0f, far_plane, false);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &s_projection);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+}
+
+void f3m_draw_sky(const float eye[3], float yaw_deg, float pitch_deg,
+                  float far_plane)
+{
+    if (!s_sky_ready) return;
+    static bool logged;
+    if (!logged)
+    {
+        logged = true;
+        plat_log("render: sky dome %d verts, radius %.0f%s\n",
+                 s_sky_vertex_count, far_plane * 0.9f,
+                 s_sky_game_tex ? ", game cloud plane" : "");
+    }
+    float yaw = C3D_AngleFromDegrees(yaw_deg);
+    float pitch = C3D_AngleFromDegrees(pitch_deg);
+    float cp = cosf(pitch);
+    C3D_FVec e = FVec4_New(eye[0], eye[1], eye[2], 1.0f);
+    C3D_FVec at = FVec4_New(eye[0] + cp * cosf(yaw),
+                            eye[1] + cp * sinf(yaw),
+                            eye[2] + sinf(pitch), 1.0f);
+    C3D_FVec up = FVec4_New(0.0f, 0.0f, 1.0f, 0.0f);
+    C3D_Mtx view, model, mv;
+    Mtx_LookAt(&view, e, at, up, false);
+    /* Rebuild the dome in world space each frame.  This avoids any
+     * model-matrix composition in PICA's transposed layout: the draw then
+     * uses exactly the same identity-model path as the regular meshes. */
+    Mtx_Identity(&model);
+    float radius = far_plane * 0.9f;
+    for (int ring = 0; ring <= SKY_RINGS; ++ring)
+    {
+        float theta = C3D_AngleFromDegrees(180.0f) *
+                      (float)ring / (float)SKY_RINGS;
+        float st = sinf(theta), ct = cosf(theta);
+        for (int seg = 0; seg <= SKY_SEGMENTS; ++seg)
+        {
+            float phi = C3D_AngleFromDegrees(360.0f) *
+                        (float)seg / (float)SKY_SEGMENTS;
+            F3mVertex* v = &s_sky_verts[ring * (SKY_SEGMENTS + 1) + seg];
+            v->position[0] = eye[0] + st * cosf(phi) * radius;
+            v->position[1] = eye[1] + st * sinf(phi) * radius;
+            v->position[2] = eye[2] + ct * radius;
+            /* Gradient mapping, restored every frame because the optional
+             * cloud plane rewrites the upper UVs below. */
+            v->uv[0] = (float)seg / (float)SKY_SEGMENTS;
+            v->uv[1] = 1.0f - (float)ring / (float)SKY_RINGS;
+        }
+    }
+    Mtx_Multiply(&mv, &view, &model);
+    Mtx_PerspTilt(&s_projection, C3D_AngleFromDegrees(55.0f),
+                  C3D_AspectRatioTop, 1.0f, far_plane, false);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &s_projection);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_LightEnvBind(&s_light_env);
+    C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
+    C3D_TexBind(0, &s_sky_tex);
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_TexEnv* env1 = C3D_GetTexEnv(1);
+    C3D_TexEnvInit(env1);
+    C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, 0, 0);
+    C3D_TexEnvFunc(env1, C3D_Both, GPU_REPLACE);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    GSPGPU_FlushDataCache(s_sky_verts,
+                          s_sky_vertex_count * sizeof(F3mVertex));
+    C3D_BufInfo* buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, s_sky_verts, sizeof(F3mVertex), 4, 0x3210);
+    C3D_DrawElements(GPU_TRIANGLES, s_sky_index_count,
+                     C3D_UNSIGNED_SHORT, s_sky_indices);
+
+    if (s_sky_game_tex)
+    {
+        /* Project the square overhead cloud plane onto the upper hemisphere:
+         * the texture centre is the zenith and its edge is the horizon. */
+        for (int ring = 0; ring <= SKY_RINGS / 2; ++ring)
+        {
+            float theta = C3D_AngleFromDegrees(180.0f) *
+                          (float)ring / (float)SKY_RINGS;
+            float ct = cosf(theta);
+            for (int seg = 0; seg <= SKY_SEGMENTS; ++seg)
+            {
+                float phi = C3D_AngleFromDegrees(360.0f) *
+                            (float)seg / (float)SKY_SEGMENTS;
+                F3mVertex* v = &s_sky_verts[
+                    ring * (SKY_SEGMENTS + 1) + seg];
+                /* Equirectangular: azimuth wraps around the dome, polar
+                 * angle from the zenith maps to V.  This keeps cloud shapes
+                 * instead of the radial streaks of a planar projection. */
+                v->uv[0] = phi / C3D_AngleFromDegrees(360.0f);
+                v->uv[1] = 0.5f + 0.5f * ct;
+            }
+        }
+        GSPGPU_FlushDataCache(s_sky_verts,
+                              s_sky_vertex_count * sizeof(F3mVertex));
+        C3D_TexBind(0, s_sky_game_tex);
+        C3D_DrawElements(GPU_TRIANGLES, s_sky_upper_index_count,
+                         C3D_UNSIGNED_SHORT, s_sky_indices);
+    }
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+}
+
+void f3m_fog_begin(float near_plane, float far_plane, float density,
+                   float gradient, u32 color)
+{
+    /* FogLut_Exp fills the table from the far plane (exp(-...)=~0) to the
+     * near plane (~1).  PICA indexes it from the near end, so the depth
+     * input is flipped: near stays clear and the far plane becomes fog. */
+    FogLut_Exp(&s_fog_lut, density, gradient, near_plane, far_plane);
+    C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, true);
+    C3D_FogColor(color);
+    C3D_FogLutBind(&s_fog_lut);
+}
+
+void f3m_fog_end(void)
+{
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+}
+
+bool f3m_cell_visible(const F3mCell* cell, const float eye[3],
+                      float yaw_deg, float pitch_deg)
+{
+    if (!cell) return false;
+    float center[3] = {
+        (cell->min[0] + cell->max[0]) * 0.5f,
+        (cell->min[1] + cell->max[1]) * 0.5f,
+        (cell->min[2] + cell->max[2]) * 0.5f,
+    };
+    float dx = center[0] - eye[0];
+    float dy = center[1] - eye[1];
+    float dz = center[2] - eye[2];
+    float radius = 0.5f * sqrtf(
+        (cell->max[0] - cell->min[0]) * (cell->max[0] - cell->min[0]) +
+        (cell->max[1] - cell->min[1]) * (cell->max[1] - cell->min[1]) +
+        (cell->max[2] - cell->min[2]) * (cell->max[2] - cell->min[2]));
+    float dist2 = dx * dx + dy * dy + dz * dz;
+    if (dist2 <= radius * radius) return true;      /* camera inside */
+    float dist = sqrtf(dist2);
+    float yaw = C3D_AngleFromDegrees(yaw_deg);
+    float pitch = C3D_AngleFromDegrees(pitch_deg);
+    float cp = cosf(pitch);
+    float fx = cp * cosf(yaw), fy = cp * sinf(yaw), fz = sinf(pitch);
+    float dot = (dx * fx + dy * fy + dz * fz) / dist;
+    /* Vertical half-FOV is 27.5 degrees; the aspect is 5:3, so the horizontal
+     * half-angle is ~41.5.  Use a generous 75 degrees plus the cell's angular
+     * radius: this only rejects cells that are truly behind or far to the
+     * side, never something touching the screen edge. */
+    const float cos_limit = 0.2588f;               /* cos(75 deg) */
+    float angular = asinf(fminf(1.0f, radius / dist));
+    float limit = cos_limit * cosf(angular) -
+                  sqrtf(1.0f - cos_limit * cos_limit) * sinf(angular);
+    return dot >= limit;
+}
+
+void f3m_draw_crosshair(void)
+{
+    if (!s_cross_block || s_cross_index_count == 0) return;
+    C3D_Mtx identity;
+    Mtx_Identity(&identity);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &identity);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &identity);
+
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_LightEnvBind(&s_light_env);
+    C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvColor(env, 0xC0FFFFFF);      /* white, ~75% alpha */
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_TexEnv* env1 = C3D_GetTexEnv(1);
+    C3D_TexEnvInit(env1);
+    C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, 0, 0);
+    C3D_TexEnvFunc(env1, C3D_Both, GPU_REPLACE);
+
+    C3D_BufInfo* buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, s_cross_block, sizeof(F3mVertex), 4, 0x3210);
+    u16* idx = (u16*)((u8*)s_cross_block + 8 * sizeof(F3mVertex));
+    C3D_DrawElements(GPU_TRIANGLES, s_cross_index_count,
+                     C3D_UNSIGNED_SHORT, idx);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
 }
 
 void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
@@ -867,10 +1323,15 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
             C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
         else
         {
-            C3D_LightEnvBumpMode(&s_light_env, m->has_normal
+            C3D_LightEnvBumpMode(&s_light_env,
+                                 (m->has_normal && !m->detail)
                                  ? GPU_BUMP_AS_BUMP : GPU_BUMP_NOT_USED);
             if (m->has_normal) C3D_TexBind(1, m->normal_tex);
         }
+        /* Normal maps use the vertex UV unchanged; terrain detail maps tile
+         * the same UV several times per cell. */
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLoc_tex1scale,
+                      m->detail ? 8.0f : 1.0f, 0.0f, 0.0f, 0.0f);
 
         u32 alpha = (u32)(m->alpha * 255.0f);
         if (alpha > 255) alpha = 255;
@@ -901,7 +1362,33 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
                           GPU_CONSTANT, 0);
             C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
         }
+        C3D_TexEnv* env1 = C3D_GetTexEnv(1);
+        C3D_TexEnvInit(env1);
+        if (m->detail)
+        {
+            /* PICA interpolate is (A - B) * C + B.  Blend 25% tiled ground
+             * detail (unit 1) over 75% of the baked cell texture, using the
+             * constant's alpha broadcast to RGB as the factor. */
+            C3D_TexEnvColor(env1, 0x40FFFFFFu);
+            C3D_TexEnvSrc(env1, C3D_RGB,
+                          GPU_TEXTURE1, GPU_PREVIOUS, GPU_CONSTANT);
+            C3D_TexEnvOpRgb(env1, GPU_TEVOP_RGB_SRC_COLOR,
+                            GPU_TEVOP_RGB_SRC_COLOR,
+                            GPU_TEVOP_RGB_SRC_ALPHA);
+            C3D_TexEnvFunc(env1, C3D_RGB, GPU_INTERPOLATE);
+            C3D_TexEnvSrc(env1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+            C3D_TexEnvFunc(env1, C3D_Alpha, GPU_REPLACE);
+        }
+        else
+        {
+            C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, 0, 0);
+            C3D_TexEnvFunc(env1, C3D_Both, GPU_REPLACE);
+        }
         if (m->has_texture) C3D_TexBind(0, m->tex);
+        /* Gamebryo marks two-sided materials with NiStencilProperty.  Culling
+         * the rest roughly halves fragment work for walls and terrain; it is
+         * disabled only where the original really draws both faces. */
+        C3D_CullFace(m->two_sided ? GPU_CULL_NONE : GPU_CULL_BACK_CCW);
 
         if (transparent)
         {

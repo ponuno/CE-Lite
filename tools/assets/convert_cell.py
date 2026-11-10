@@ -35,6 +35,7 @@ import convert_textures
 import esm as esm_mod
 import f3m
 import nif as nif_mod
+import terrain_bake
 from gamefs import GameFiles
 
 MAX_F3M_BYTES = int(2.5 * 1024 * 1024)
@@ -88,6 +89,8 @@ def transform_mesh(mesh, matrix):
     out.name = mesh.name
     out.texture = mesh.texture
     out.normal_texture = mesh.normal_texture
+    out.detail_texture = getattr(mesh, "detail_texture", None)
+    out.detail = getattr(mesh, "detail", False)
     out.material_alpha = mesh.material_alpha
     out.material_color = mesh.material_color
     out.material_emissive = mesh.material_emissive
@@ -116,6 +119,8 @@ def transform_mesh(mesh, matrix):
 def mesh_key(mesh) -> tuple:
     texture = (mesh.texture or "").replace("\\", "/").lower()
     normal = (mesh.normal_texture or "").replace("\\", "/").lower()
+    detail = (getattr(mesh, "detail_texture", None) or "").replace(
+        "\\", "/").lower()
     if mesh.alpha_blend or mesh.material_alpha < 0.999:
         alpha_mode = "blend"
     elif mesh.alpha_test:
@@ -129,7 +134,7 @@ def mesh_key(mesh) -> tuple:
     color = tuple(round(c, 3) for c in mesh.material_color)
     alpha = round(out_alpha(mesh), 3)
     blend = (int(mesh.blend_src), int(mesh.blend_dst))
-    return (texture, alpha_mode, test, normal, bool(mesh.unlit),
+    return (texture, alpha_mode, test, normal, detail, bool(mesh.unlit),
             bool(getattr(mesh, "terrain", False)),
             bool(getattr(mesh, "water", False)), alpha, blend, color)
 
@@ -188,11 +193,19 @@ def water_mesh(cell, water, uv_scale: float = 4.0,
     return mesh
 
 
-def land_mesh(land, cell, uv_scale: float = 16.0):
+def land_mesh(land, cell, uv_scale: float = 16.0,
+              baked_texture: str | None = None):
     """Build the 33x33 terrain mesh for one exterior cell.
 
     ``land.heights`` are world-space Z values; the VHGT grid is row-major
     (y * 33 + x) and spans exactly one 4096-unit cell.
+
+    When ``baked_texture`` is given, the mesh uses the pre-composited
+    per-cell LAND texture (base quadrants + alpha layers + VCLR) with UVs
+    spanning the whole cell.  Otherwise the old single base texture tiles
+    ``uv_scale`` times, which cannot show roads or multi-layer blending.
+    The VNML normals from the record are used when present: they are the
+    normals the original engine shades the terrain with.
     """
     grid = esm_mod.LAND_GRID
     if not land.has_heights or not cell.has_grid:
@@ -202,11 +215,21 @@ def land_mesh(land, cell, uv_scale: float = 16.0):
     oy = cell.grid_y * esm_mod.CELL_SIZE
     mesh = nif_mod.Mesh()
     mesh.name = f"land_{cell.grid_x}_{cell.grid_y}"
-    mesh.texture = land.texture
-    mesh.material_color = (1.0, 1.0, 1.0) if land.texture else (0.45, 0.38, 0.30)
+    mesh.texture = baked_texture or land.texture
+    mesh.material_color = ((1.0, 1.0, 1.0)
+                           if mesh.texture else (0.45, 0.38, 0.30))
     mesh.material_alpha = 1.0
     mesh.unlit = False
     mesh.terrain = True
+    if baked_texture:
+        # The baked map carries large-scale layer blending; overlay one tiled
+        # base texture for close-up grain (runtime tiles unit 1 eight times).
+        detail = next((layer.texture for layer in land.base_layers
+                       if layer.texture), None)
+        if detail:
+            mesh.detail_texture = detail
+            mesh.detail = True
+    record_normals = land.normals if land.normals else None
 
     def height(ix, iy):
         ix = max(0, min(grid - 1, ix))
@@ -219,8 +242,18 @@ def land_mesh(land, cell, uv_scale: float = 16.0):
             y = oy + iy * step
             z = height(ix, iy)
             mesh.vertices.append((x, y, z))
-            mesh.uvs.append((ix / (grid - 1) * uv_scale,
-                             iy / (grid - 1) * uv_scale))
+            if baked_texture:
+                mesh.uvs.append((ix / (grid - 1), iy / (grid - 1)))
+            else:
+                mesh.uvs.append((ix / (grid - 1) * uv_scale,
+                                 iy / (grid - 1) * uv_scale))
+            if record_normals is not None:
+                nx, ny, nz = record_normals[iy * grid + ix]
+                normal = nif_mod.normalize((nx, ny, nz))
+                if normal == (0.0, 0.0, 0.0):
+                    normal = (0.0, 0.0, 1.0)
+                mesh.normals.append(normal)
+                continue
             x0, x1 = max(ix - 1, 0), min(ix + 1, grid - 1)
             y0, y1 = max(iy - 1, 0), min(iy + 1, grid - 1)
             dx = (x1 - x0) * step
@@ -235,6 +268,61 @@ def land_mesh(land, cell, uv_scale: float = 16.0):
             i2 = i0 + grid
             i3 = i2 + 1
             mesh.indices.extend((i0, i1, i2, i1, i3, i2))
+    return mesh
+
+
+TREE_BILLBOARD_DIR = "textures/trees/billboards"
+
+
+def tree_billboard_mesh(form, ref):
+    """Approximate a SpeedTree (``.spt``) with crossed alpha-tested quads.
+
+    Fallout stores the TREE base form's model as ``\\Name.spt``; the SPT
+    itself is a SpeedTree binary and cannot be rendered by the static NIF
+    path.  Every tree ships a pre-rendered billboard in
+    ``textures/trees/billboards/<edid>.dds`` (used by the engine's own tree
+    impostors), and ``OBND`` gives its local extents, so two crossed quads
+    reproduce the silhouette and colours instead of dropping the object.
+    """
+    stem = (form.edid or "").lower()
+    bounds = form.bounds
+    if not stem or not bounds:
+        return None
+    x1, y1, z1, x2, y2, z2 = bounds
+    if x2 <= x1 or z2 <= z1:
+        return None
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    mesh = nif_mod.Mesh()
+    mesh.name = f"tree_{stem}_{ref.form_id:08X}"
+    mesh.texture = f"{TREE_BILLBOARD_DIR}/{stem}.dds"
+    mesh.normal_texture = None
+    mesh.material_color = (1.0, 1.0, 1.0)
+    mesh.material_alpha = 1.0
+    mesh.material_emissive = (0.0, 0.0, 0.0)
+    mesh.alpha_blend = False
+    mesh.alpha_test = True
+    mesh.alpha_threshold = 128
+    mesh.alpha_func = 4          # GREATER
+    mesh.blend_src = 6
+    mesh.blend_dst = 7
+    mesh.two_sided = True
+    mesh.unlit = False
+    # Two vertical planes.  UV v=0 is the top of the image (Gamebryo/D3D);
+    # the F3M writer flips it for PICA200.
+    planes = (
+        (((x1, cy, z1), (x2, cy, z1), (x2, cy, z2), (x1, cy, z2)),
+         (0.0, 1.0, 0.0)),
+        (((cx, y1, z1), (cx, y2, z1), (cx, y2, z2), (cx, y1, z2)),
+         (-1.0, 0.0, 0.0)),
+    )
+    for corners, normal in planes:
+        base = len(mesh.vertices)
+        mesh.vertices.extend(corners)
+        mesh.normals.extend([normal] * 4)
+        mesh.uvs.extend(((0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)))
+        mesh.indices.extend((base, base + 1, base + 2,
+                             base, base + 2, base + 3))
     return mesh
 
 
@@ -270,6 +358,8 @@ def group_meshes(meshes) -> list[nif_mod.Mesh]:
             chunk.name = mesh.name
             chunk.texture = mesh.texture
             chunk.normal_texture = mesh.normal_texture
+            chunk.detail_texture = getattr(mesh, "detail_texture", None)
+            chunk.detail = getattr(mesh, "detail", False)
             chunk.material_alpha = out_alpha(mesh)
             chunk.material_color = mesh.material_color
             chunk.alpha_blend = mesh.alpha_blend
@@ -304,6 +394,9 @@ def scene_stats(meshes) -> dict:
         "textures": len({(m.texture or "").lower() for m in meshes if m.texture}),
         "normal_maps": len({(m.normal_texture or "").lower()
                             for m in meshes if m.normal_texture}),
+        "detail_maps": len({(getattr(m, "detail_texture", None) or "").lower()
+                            for m in meshes
+                            if getattr(m, "detail_texture", None)}),
         "transparent": sum(1 for m in meshes if m.material_alpha < 0.999),
         "alpha_test": sum(1 for m in meshes if m.alpha_test),
         "unlit": sum(1 for m in meshes if m.unlit),
@@ -358,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="largest diffuse texture side (default 256)")
     ap.add_argument("--max-normal", type=int, default=64,
                     help="largest normal-map side (default 64; RGB8)")
+    ap.add_argument("--max-detail", type=int, default=128,
+                    help="largest terrain detail-map side (default 128)")
     ap.add_argument("--max-refs", type=int, default=0,
                     help="use at most N placed references")
     ap.add_argument("--max-model-triangles", type=int, default=0,
@@ -384,6 +479,25 @@ def main(argv: list[str] | None = None) -> int:
                     help="add the exterior LAND heightmap as a terrain mesh")
     ap.add_argument("--land-uv", type=float, default=16.0,
                     help="terrain texture repeats per cell (default 16)")
+    ap.add_argument("--bake-terrain", dest="bake_terrain",
+                    action="store_true", default=True,
+                    help="composite LAND base/alpha layers into one per-cell "
+                         "texture (default)")
+    ap.add_argument("--no-bake-terrain", dest="bake_terrain",
+                    action="store_false",
+                    help="use only the first base texture, tiled")
+    ap.add_argument("--terrain-bake-size", type=int, default=512,
+                    help="baked terrain texture side in pixels (default 512)")
+    ap.add_argument("--terrain-tiling", type=float, default=2.0,
+                    help="texture repeats per cell quadrant (default 2.0, "
+                         "matches Fallout.ini fLandTextureTilingMult)")
+    ap.add_argument("--terrain-texture-size", type=int, default=128,
+                    help="largest source LAND texture side while baking "
+                         "(default 128)")
+    ap.add_argument("--keep-terrain-tga", action="store_true",
+                    help="keep the baked terrain TGA next to the .t3x")
+    ap.add_argument("--rebuild-terrain", action="store_true",
+                    help="rebake terrain even if the .t3x already exists")
     ap.add_argument("--include-water", action="store_true",
                     help="add the exterior XCLW water plane")
     ap.add_argument("--water-uv", type=float, default=4.0,
@@ -561,6 +675,10 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     unsupported: dict[str, int] = {}
     for _ref, form in candidates:
         key = form.model.replace("\\", "/").lower()
+        if key.endswith(".spt"):
+            # SpeedTree: a crossed billboard is built from OBND and the
+            # pre-rendered billboard texture at REFR time.
+            continue
         if key in model_cache:
             continue
         try:
@@ -575,6 +693,8 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             errors.append(f"{form.model}: {model_cache[key]['error']}")
 
     def model_triangles(form) -> int:
+        if (form.model or "").lower().endswith(".spt"):
+            return 4            # two crossed quads
         info = model_cache.get(form.model.replace("\\", "/").lower())
         scene = (info or {}).get("scene")
         if scene is None:
@@ -604,9 +724,19 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                 # segments, and the model cap already removed giant corn/fence
                 # collections.
                 return (0, -model_triangles(form))
-            if form.signature in ("ACTI", "CONT", "TERM", "FURN"):
+            # Crossed SpeedTree billboards are 4 triangles each and define the
+            # Mojave silhouette; never drop them for a bottle cap.
+            if model.endswith(".spt"):
                 return (1, model_triangles(form))
-            return (2, model_triangles(form))
+            # Landscape rocks/shrubs are the second strongest visual cue after
+            # buildings.  Small decor fills the remaining budget.
+            if ("rock" in model or "landscape\\trees" in model or
+                    "landscape/trees" in model or "creosote" in model or
+                    "yucca" in model):
+                return (2, model_triangles(form))
+            if form.signature in ("ACTI", "CONT", "TERM", "FURN"):
+                return (3, model_triangles(form))
+            return (4, model_triangles(form))
 
         candidates.sort(key=lambda item: ref_priority(item[1]))
         kept = []
@@ -628,10 +758,26 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     skipped_mesh = {"no geometry": 0, "transparent": 0, "unlit": 0,
                     "unlit without texture": 0}
     for ref, form in candidates:
+        matrix = ref_matrix(ref)
+        if (form.model or "").lower().endswith(".spt"):
+            billboard = tree_billboard_mesh(form, ref)
+            if billboard is None or game.read_texture_source(
+                    billboard.texture) is None:
+                skipped_mesh["tree billboard"] = \
+                    skipped_mesh.get("tree billboard", 0) + 1
+                continue
+            transformed.append(transform_mesh(billboard, matrix))
+            used_refs += 1
+            item = model_counts.setdefault(
+                form.model, {"model": form.model, "refs": 0, "meshes": 0,
+                             "triangles": 0})
+            item["refs"] += 1
+            item["meshes"] += 1
+            item["triangles"] += 4
+            continue
         info = model_cache.get(form.model.replace("\\", "/").lower())
         if not info or "scene" not in info:
             continue
-        matrix = ref_matrix(ref)
         used = 0
         for mesh in info["scene"].meshes:
             if not mesh.vertices or not mesh.indices:
@@ -666,28 +812,70 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             item["triangles"] += sum(len(m.indices) // 3
                                      for m in info["scene"].meshes)
 
+    baked_textures = getattr(args, "baked_textures", None)
+    if baked_textures is None:
+        baked_textures = {}
+        try:
+            args.baked_textures = baked_textures
+        except AttributeError:
+            pass
+
     land_report = None
     if args.include_land and not cell.is_interior:
         land = esm.land(cell)
         if land is None:
             print("  land: no LAND record for this cell", file=sys.stderr)
         else:
-            mesh = land_mesh(land, cell, args.land_uv)
+            baked = None
+            if getattr(args, "bake_terrain", False) and land.base_layers:
+                tiles = getattr(args, "terrain_tiles", None)
+                baked = terrain_bake.bake_land_texture(
+                    esm, game, land, cell, out_dir,
+                    size=int(getattr(args, "terrain_bake_size", 512)),
+                    tiling=float(getattr(args, "terrain_tiling", 2.0)),
+                    texture_size=int(getattr(args, "terrain_texture_size",
+                                             128)),
+                    cache=tiles,
+                    rebuild=bool(getattr(args, "rebuild_terrain", False)),
+                    keep_tga=bool(getattr(args, "keep_terrain_tga", False)))
+                if baked.get("texture"):
+                    baked_textures[baked["texture"]] = {
+                        "output": baked["texture"],
+                        "output_size": baked["output_size"],
+                        "gpu_bytes": baked["gpu_bytes"],
+                        "width": baked["size"],
+                        "height": baked["size"],
+                        "source": "baked terrain",
+                    }
+                    print(f"  land bake: {baked['base_layers']} base + "
+                          f"{baked['alpha_layers']} alpha layers -> "
+                          f"{baked['texture']} ({baked['output_size']} bytes)")
+                else:
+                    print(f"  land bake: skipped ({baked.get('reason')})",
+                          file=sys.stderr)
+            mesh = land_mesh(land, cell, args.land_uv,
+                             baked_texture=(baked or {}).get("texture"))
             if mesh:
                 transformed.append(mesh)
                 land_report = {
-                    "texture": land.texture,
+                    "texture": mesh.texture,
+                    "source_texture": land.texture,
                     "ltex": f"0x{land.base_texture_id:08X}"
                             if land.base_texture_id else None,
                     "txst": f"0x{land.texture_set_id:08X}"
                             if land.texture_set_id else None,
+                    "baked": baked,
+                    "base_layers": len(land.base_layers),
+                    "alpha_layers": len(land.alpha_layers),
+                    "vertex_colors": bool(land.colors),
+                    "record_normals": bool(land.normals),
                     "min_height": round(land.min_height(), 2),
                     "max_height": round(land.max_height(), 2),
                     "vertices": len(mesh.vertices),
                     "triangles": len(mesh.indices) // 3,
                 }
                 print(f"  land: {land.min_height():.0f}..{land.max_height():.0f}, "
-                      f"texture={land.texture!r}")
+                      f"texture={mesh.texture!r}")
 
     water_report = None
     if args.include_water and not cell.is_interior and cell.water_height is not None:
@@ -731,6 +919,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
 
     texture_report: dict[str, dict] = {}
     normal_report: dict[str, dict] = {}
+    detail_report: dict[str, dict] = {}
     missing_textures: list[str] = []
     missing_normals: list[str] = []
     texture_bytes = 0
@@ -762,6 +951,14 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         for batch in batches:
             raw = (getattr(batch, attr) or "").replace("\\", "/").lower()
             if not raw or raw in report or raw in missing:
+                continue
+            # Terrain bakes are already .t3x files produced by terrain_bake;
+            # they are not raw game textures and must not be reconverted.
+            external = baked_textures.get(raw)
+            if external is not None:
+                report[raw] = external
+                total += external.get("output_size", 0)
+                gpu_total += external.get("gpu_bytes", 0)
                 continue
             if texture_cache is not None:
                 cached = texture_cache.get((attr, raw))
@@ -795,8 +992,11 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             setattr(batch, attr, info["output"] if info else None)
         return total, gpu_total
 
+    detail_bytes = 0
+    detail_gpu = 0
     if not args.no_textures and not args.dry_run and (
-            stats["textures"] or stats["normal_maps"]):
+            stats["textures"] or stats["normal_maps"] or
+            stats["detail_maps"]):
         tex3ds = convert_textures.find_tex3ds()
         if stats["textures"]:
             texture_bytes, texture_gpu = convert_set(
@@ -808,10 +1008,25 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             normal_bytes, normal_gpu = convert_set(
                 "normal_texture", args.max_normal, "rgb",
                 normal_report, missing_normals, "normal")
+        if stats["detail_maps"]:
+            detail_bytes, detail_gpu = convert_set(
+                "detail_texture", getattr(args, "max_detail", 128),
+                "auto-etc1", detail_report, missing_textures, "detail")
+            by_output = {info["output"].lower(): info
+                         for info in detail_report.values()}
+            for batch in batches:
+                raw = (getattr(batch, "detail_texture", None) or "")
+                info = by_output.get(raw.replace("\\", "/").lower())
+                if info:
+                    batch.normal_texture = info["output"]
+                    batch.detail = True
+                else:
+                    batch.detail = False
     elif args.no_textures:
         for batch in batches:
             batch.texture = None
             batch.normal_texture = None
+            batch.detail = False
 
     bounds_min, bounds_max = f3m.compute_bounds(batches)
     try:
@@ -833,16 +1048,19 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             with open(camera_path, "w", encoding="utf-8") as f:
                 f.write(camera_text(eye, yaw, pitch))
 
-    total_texture_bytes = texture_bytes + normal_bytes
+    total_texture_bytes = texture_bytes + normal_bytes + detail_bytes
     estimate = (stats["vertices"] * 44 + sum(
-        len(m.indices) * 2 for m in batches) + texture_gpu + normal_gpu)
+        len(m.indices) * 2 for m in batches) + texture_gpu + normal_gpu +
+        detail_gpu)
     budget = {
         "f3m_bytes": f3m_size,
         "f3m_limit": MAX_F3M_BYTES,
         "texture_bytes": texture_bytes,
         "normal_bytes": normal_bytes,
+        "detail_bytes": detail_bytes,
         "texture_gpu_bytes": texture_gpu,
         "normal_gpu_bytes": normal_gpu,
+        "detail_gpu_bytes": detail_gpu,
         "texture_limit": MAX_TEXTURE_BYTES,
         "estimated_gpu_bytes": estimate,
         "total_limit": MAX_TOTAL_BYTES,
@@ -887,6 +1105,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
         "textures": texture_report,
         "normal_maps": normal_report,
+        "detail_maps": detail_report,
         "missing_textures": missing_textures,
         "missing_normals": missing_normals,
         "unsupported_properties": unsupported,

@@ -426,6 +426,64 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   под-чанки props, затем полный WastelandNV и двери в world-режиме.
 - Тесты: 86 всего, новые `test_world_index.py`, `test_world_convert.py`.
 
+### Stage 5 M5b: рендер ближе к оригиналу (2026-11-10)
+
+- **Многослойная земля.** `esm.py` читает `BTXT` (4 базовых слоя по
+  квадрантам), `ATXT`+`VTXT` (альфа-слои, сетка 17×17), `VCLR` и `VNML`.
+  `tools/assets/terrain_bake.py` композитит слои в одну текстуру ячейки;
+  тайлинг 2.0 на квадрант (как `fLandTextureTilingMult`), `VCLR` модулирует,
+  `VNML` идёт в меш. Раньше бралась только первая базовая текстура, поэтому
+  не было дорог, песка и щебня. Флаги: `--terrain-bake-size` (512/1024),
+  `--terrain-texture-size`, `--terrain-tiling`, `--no-bake-terrain`,
+  `--rebuild-terrain`. `convert_area.py` тоже включён по умолчанию.
+- **SpeedTree.** `TREE`-REF со `.spt` больше не пропускаются: по `OBND`
+  строятся две скрещённые плоскости с билбордом
+  `textures/trees/billboards/<edid>.dds` (alpha-test, two-sided). В регионе
+  Goodsprings это 311 REFR. Билборды идут в приоритете перед мелким декором.
+- **Небо и туман.** `convert_world.py` конвертирует
+  `textures/sky/nv_wastelanduppersky.dds` (и horizon clouds) в `textures/sky/`.
+  Runtime рисует градиентный купол; верхняя полусфера проецирует игровую
+  облачную текстуру (equirect), включён PICA-туман 1..60000, density 9e-5.
+  Солнце больше не привязано к камере: направление `(0.35,0.45,0.82)`
+  переводится в view-space в `f3m_camera_begin`.
+- **DXT3/DXT5 alpha (важный баг).** `dds.py` декодировал альфа-блок
+  DXT3/DXT5, а затем цветовой блок записывал `(r,g,b,255)` поверх него.
+  Все cut-out текстуры (билборды деревьев, вывески, окна, стекло) были
+  непрозрачными прямоугольниками. Теперь colour-блок сохраняет alpha;
+  добавлен тест `test_dxt3_alpha_is_preserved`. Кэш текстур инвалидирован
+  (`settings.format=2`), ячейки пересобраны (`signature.format=5`).
+- **Detail-карта земли.** Запечённый атлас теряет крупный план, поэтому
+  в F3M у terrain-меша появился `FLAG_DETAIL` (bit 5): `normal_tex` — это
+  не normal map, а базовая текстура квадранта, которую vertex shader
+  тайлит 8× через uniform `tex1Scale`. TEV stage 1 смешивает 25% detail и
+  75% атласа по формуле PICA `(A-B)*C+B`. `--max-detail 128`.
+- **Производительность.** Добавлены backface culling по `two_sided` и
+  отсечение ячеек/LOD по пирамиде видимости: на плотной сцене FPS вырос
+  почти вдвое. Бюджет ячеек — приоритеты SCOL/architecture → TREE →
+  камни/растения → ACTI/CONT/TERM/FURN → декор.
+- **Память.** `os_3ds.c` (и копия в `platform/fnvload/`) оставляет newlib
+  **72 МиБ** и поднимает linear до **12 МиБ** (сумма 84 из 96 МиБ; арена
+  VirtualAlloc не используется). Варианты 64/16 и 68/12 дважды упирались в
+  длительную паузу stage 3 на `LoadForm ~62k`; с 72 МиБ heap stage 3
+  исторически проходил, а 12 МиБ linear дают 3,5 МиБ запаса миру.
+- **Измерения (Azahar, 400% CPU):** 30 ячеек Goodsprings
+  (`--region=-20,-2,-15,2`), 808 тыс. треугольников, 16 LOD-блоков,
+  512-террейн, 128-текстуры, budget 25000: 5 resident + 1 LOD,
+  ~38 текстур, 3,5 МиБ free, **~30 FPS**; до culling/30k было 15 FPS на 60k.
+  Скриншот: салун, вывеска, столбы, кусты и облака видны.
+  `worldgame.txt` проверен: капсула стоит на terrain (`grounded`), ходит по
+  resident-ячейкам, FPS ~21.
+- **Ещё нет:** полный WastelandNV (только регион), NPC/существа, погодные
+  пресеты `WTHR`, анимированная вода/`NNAM`, object LOD, HUD-crosshair
+  (крестик теперь рисуется, но без чёрной обводки), переходы из
+  `worldgame` в интерьеры (двери пишутся в `.game`, активации пока нет).
+- **Сборка:** `2026-11-10T04:37:11Z-532dcd0664e7`, `fnvload.3dsx` SHA256
+  `85107ADBA51D6C4DAA01ED6EE4E5E153698C3271DCE1F791D2BE19C17983F105`.
+  Артефакты — `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-37-11Z-532dcd0664e7\`,
+  готовые ассеты — `D:\fnv-world-goodsprings` (34,6 МиБ).
+- Тесты: 96, включая `test_terrain_bake.py`, `TREE`-билборд, DXT3-alpha и
+  новые поля LAND в `test_esm.py`.
+
 ## 5. Следующие шаги
 
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий

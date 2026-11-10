@@ -721,7 +721,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-land", action="store_true",
                     help="do not add the LAND terrain heightmap")
     ap.add_argument("--land-uv", type=float, default=16.0,
-                    help="terrain texture repeats per cell (default 16)")
+                    help="legacy single-texture terrain repeats per cell; "
+                         "only used with --no-bake-terrain (default 16)")
+    ap.add_argument("--bake-terrain", dest="bake_terrain",
+                    action="store_true", default=True,
+                    help="composite LAND base/alpha layers into one per-cell "
+                         "texture (default)")
+    ap.add_argument("--no-bake-terrain", dest="bake_terrain",
+                    action="store_false",
+                    help="use only the first base texture, tiled")
+    ap.add_argument("--terrain-bake-size", type=int, default=512)
+    ap.add_argument("--terrain-tiling", type=float, default=2.0)
+    ap.add_argument("--terrain-texture-size", type=int, default=128)
     ap.add_argument("--no-water", action="store_true",
                     help="do not add XCLW water planes")
     ap.add_argument("--water-uv", type=float, default=4.0,
@@ -848,7 +859,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.no_normal_maps:
             cmd.append("--no-normal-maps")
         if not args.no_land:
-            cmd += ["--include-land", "--land-uv", str(args.land_uv)]
+            cmd += ["--include-land", "--land-uv", str(args.land_uv),
+                    "--terrain-bake-size", str(args.terrain_bake_size),
+                    "--terrain-tiling", str(args.terrain_tiling),
+                    "--terrain-texture-size", str(args.terrain_texture_size)]
+            cmd.append("--bake-terrain" if args.bake_terrain
+                       else "--no-bake-terrain")
         if not args.no_water:
             cmd += ["--include-water", "--water-uv", str(args.water_uv)]
             if args.water_alpha is not None:

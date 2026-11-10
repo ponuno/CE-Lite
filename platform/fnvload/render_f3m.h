@@ -28,6 +28,7 @@ typedef struct
 #define F3M_FLAG_TWO_SIDED   0x04
 #define F3M_FLAG_TERRAIN     0x08
 #define F3M_FLAG_WATER       0x10
+#define F3M_FLAG_DETAIL      0x20   /* normal_tex is a tiled detail map */
 #define F3M_ALPHA_SHIFT      8
 #define F3M_ALPHA_FUNC_SHIFT 16
 #define F3M_ALPHA_FUNC_MASK  0xF
@@ -52,6 +53,7 @@ typedef struct
     bool alpha_test;
     bool two_sided;
     bool water;
+    bool detail;
     u8 alpha_threshold;
     u8 alpha_func;             /* Gamebryo test function */
     u8 blend_src, blend_dst;   /* Gamebryo AlphaFunction */
@@ -116,7 +118,26 @@ void f3m_texture_cache_clear(void);
  * degrees, matching camera.txt and the F3M2 cell metadata. */
 void f3m_camera_begin(const float eye[3], float yaw_deg, float pitch_deg,
                       float far_plane);
+/* Sky dome (weather gradient) drawn before exterior geometry.  It is
+ * camera-centred, unlit and writes no depth, so any missing world geometry
+ * shows sky instead of the clear colour. */
+void f3m_draw_sky(const float eye[3], float yaw_deg, float pitch_deg,
+                  float far_plane);
+/* Replace the procedural upper sky with the game's WastelandNV cloud plane
+ * (textures/sky/nv_wastelanduppersky.t3x from the world catalog). */
+bool f3m_sky_texture_load(const char* path);
+/* PICA fog around a distance range.  Gamebryo's exterior haze hides the
+ * streaming ring edge and matches the original's distance fade. */
+void f3m_fog_begin(float near_plane, float far_plane, float density,
+                   float gradient, u32 color);
+void f3m_fog_end(void);
 void f3m_draw_cell_pass(F3mCell* cell, bool transparent, int water_filter);
+/* Conservative whole-cell frustum test: skip cells whose bounding sphere is
+ * completely outside the camera's field of view. */
+bool f3m_cell_visible(const F3mCell* cell, const float eye[3],
+                      float yaw_deg, float pitch_deg);
+/* Minimal first-person crosshair in clip space, drawn after the world. */
+void f3m_draw_crosshair(void);
 void f3m_draw_cell(C3D_RenderTarget* target, F3mCell* cell, const float eye[3],
                    float yaw_deg, float pitch_deg, float far_plane);
 /* Debug viewer: use the cell camera or the old auto-orbit framing. */

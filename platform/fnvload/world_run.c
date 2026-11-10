@@ -10,6 +10,7 @@
 #include "world.h"
 #include "hud.h"
 #include "collision.h"
+#include "player.h"
 
 #define WORLD_LOOK_SPEED 1.7f
 #define WORLD_MOVE_SPEED 600.0f
@@ -20,6 +21,18 @@ static bool autoplay(void)
     if (v < 0)
     {
         FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v != 0;
+}
+
+static bool world_game_enabled(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/worldgame.txt", "rb");
         v = f != NULL;
         if (f) fclose(f);
     }
@@ -121,10 +134,13 @@ int world_run(const char* dir, int max_frames)
 {
     if (!dir) dir = world_dir("sdmc:/3ds/fnvviewer/world/");
     size_t linear_before = linearSpaceFree();
-    plat_log("world: stage 5 M5 free-fly %s\n", dir);
+    plat_log("world: stage 5 M5 free-fly %s (linear free %u before GPU)\n",
+             dir, (unsigned)linear_before);
     setup_screens();
     C3D_RenderTarget* target = NULL;
     if (!f3m_gpu_init(&target)) return -1;
+    plat_log("world: linear free after GPU init %u\n",
+             (unsigned)linearSpaceFree());
     if (!world_load(dir))
     {
         f3m_gpu_shutdown(target);
@@ -167,6 +183,26 @@ int world_run(const char* dir, int max_frames)
     }
     world_update(eye);
 
+    bool player_mode = world_game_enabled();
+    Player player;
+    if (player_mode)
+    {
+        float feet[3] = { spawn[0], spawn[1], spawn[2] };
+        if (custom_spawn)
+        {
+            feet[0] = custom[0];
+            feet[1] = custom[1];
+            feet[2] = custom[2] - 108.0f;
+        }
+        float ground = 0.0f;
+        if (collision_terrain_height(feet[0], feet[1], &ground))
+            feet[2] = ground;
+        player_init(&player, feet, world_spawn_yaw());
+        player_eye(&player, eye);
+        plat_log("world: player mode at %.1f %.1f %.1f (ground %.1f)\n",
+                 feet[0], feet[1], feet[2], ground);
+    }
+
     bool auto_play = autoplay();
     bool auto_turn = autoplay_turn();
     bool auto_look = autoplay_look();
@@ -205,18 +241,6 @@ int world_run(const char* dir, int max_frames)
             }
         }
 
-        float look = WORLD_LOOK_SPEED * dt;
-        if (held & KEY_DLEFT) yaw -= look;
-        if (held & KEY_DRIGHT) yaw += look;
-        if (held & KEY_DUP) pitch += look;
-        if (held & KEY_DDOWN) pitch -= look;
-        if (held & KEY_CSTICK_LEFT) yaw -= look * 1.5f;
-        if (held & KEY_CSTICK_RIGHT) yaw += look * 1.5f;
-        if (held & KEY_CSTICK_UP) pitch += look * 1.2f;
-        if (held & KEY_CSTICK_DOWN) pitch -= look * 1.2f;
-        if (pitch > 1.4835f) pitch = 1.4835f;
-        if (pitch < -1.4835f) pitch = -1.4835f;
-
         circlePosition pad;
         hidCircleRead(&pad);
         float mx = (float)pad.dx / 156.0f;
@@ -229,15 +253,38 @@ int world_run(const char* dir, int max_frames)
         if (length > 1.0f) { mx /= length; my /= length; }
         if (length < 0.15f) mx = my = 0.0f;
 
-        float cy = cosf(yaw), sy = sinf(yaw);
-        float cp = cosf(pitch), sp = sinf(pitch);
-        float forward[3] = { cy * cp, sy * cp, sp };
-        float right[3] = { -sy, cy, 0.0f };
-        float speed = WORLD_MOVE_SPEED * dt;
-        pos[0] += (forward[0] * my - right[0] * mx) * speed;
-        pos[1] += (forward[1] * my - right[1] * mx) * speed;
-        pos[2] += forward[2] * my * speed;
-        eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2];
+        if (player_mode)
+        {
+            player_update(&player, dt, held, down, mx, my);
+            player_eye(&player, eye);
+            yaw = player.yaw;
+            pitch = player.pitch;
+            pos[0] = eye[0]; pos[1] = eye[1]; pos[2] = eye[2];
+        }
+        else
+        {
+            float look = WORLD_LOOK_SPEED * dt;
+            if (held & KEY_DLEFT) yaw -= look;
+            if (held & KEY_DRIGHT) yaw += look;
+            if (held & KEY_DUP) pitch += look;
+            if (held & KEY_DDOWN) pitch -= look;
+            if (held & KEY_CSTICK_LEFT) yaw -= look * 1.5f;
+            if (held & KEY_CSTICK_RIGHT) yaw += look * 1.5f;
+            if (held & KEY_CSTICK_UP) pitch += look * 1.2f;
+            if (held & KEY_CSTICK_DOWN) pitch -= look * 1.2f;
+            if (pitch > 1.4835f) pitch = 1.4835f;
+            if (pitch < -1.4835f) pitch = -1.4835f;
+
+            float cy = cosf(yaw), sy = sinf(yaw);
+            float cp = cosf(pitch), sp = sinf(pitch);
+            float forward[3] = { cy * cp, sy * cp, sp };
+            float right[3] = { -sy, cy, 0.0f };
+            float speed = WORLD_MOVE_SPEED * dt;
+            pos[0] += (forward[0] * my - right[0] * mx) * speed;
+            pos[1] += (forward[1] * my - right[1] * mx) * speed;
+            pos[2] += forward[2] * my * speed;
+            eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2];
+        }
 
         world_update(eye);
 
@@ -246,14 +293,18 @@ int world_run(const char* dir, int max_frames)
         C3D_FrameDrawOn(target);
         world_draw(target, eye, yaw * (180.0f / 3.14159265f),
                    pitch * (180.0f / 3.14159265f));
+        f3m_draw_crosshair();
         C3D_FrameEnd(0);
         ++frames;
 
         if (dt > 0.0f)
             fps = fps * 0.9f + (1.0f / dt) * 0.1f;
         if ((frames % 15) == 0)
-            hud_update(pos, yaw * (180.0f / 3.14159265f), true, false,
-                       false, world_resident_count(), frames, fps,
+            hud_update(pos, yaw * (180.0f / 3.14159265f),
+                       player_mode ? player.grounded : true,
+                       player_mode ? player.crouched : false,
+                       player_mode ? player.running : false,
+                       world_resident_count(), frames, fps,
                        (unsigned)linearSpaceFree(), NULL);
         if ((frames % 300) == 0)
             plat_log("world: frame %d pos %.1f %.1f %.1f, cell %d,%d, "

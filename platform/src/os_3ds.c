@@ -16,7 +16,7 @@
  * newlib heap, so this is the budget that LoadDataFiles has to fit in. libctru maps both heaps in the
  * 96 MiB heap area (0x08000000..0x0E000000); VM_BEGIN is where the VirtualAlloc address space starts. */
 #define CTRU_HEAP_SIZE   (72u << 20)   /* newlib malloc: CRT, libctru, our handles, the game */
-#define CTRU_LINEAR_SIZE (8u << 20)    /* GPU buffers (later: textures) */
+#define CTRU_LINEAR_SIZE (12u << 20)  /* GPU buffers: streamed cells, textures, sky, HUD */
 u32 __ctru_heap_size = CTRU_HEAP_SIZE;
 u32 __ctru_linear_heap_size = CTRU_LINEAR_SIZE;
 
