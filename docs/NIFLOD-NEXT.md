@@ -1,7 +1,7 @@
 # niflod: план дальнейшего развития (handoff для нового чата)
 
-Дата: 2026-11-11. Текущий запушенный коммит: `9b53867`
-(`niflod: M0 data safety and M1 batch pipeline`), ветка `main`,
+Дата: 2026-11-11. Текущий запушенный коммит: `4e82933`
+(`niflod: atlas UV rewrite and texture-set patching`), ветка `main`,
 remote `git@github.com:ponuno/CE-Lite.git`.
 
 Основная документация: `tools/niflod/README.md`, `docs/NIFLOD.md`,
@@ -48,7 +48,7 @@ remote `git@github.com:ponuno/CE-Lite.git`.
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     41 OK
+tools/niflod/tests                     42 OK
 tools/niflod/texture/tests             17 OK
 ```
 

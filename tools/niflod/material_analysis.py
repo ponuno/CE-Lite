@@ -86,7 +86,7 @@ def analyze_materials(model: Model) -> dict:
         })
     return {
         "material_count": len(materials),
-        "draw_calls": len(materials),
+        "draw_calls": len(set(m["batch_key"] for m in materials)),
         "meshes": len(model.meshes),
         "batches": len(set(m["batch_key"] for m in materials)),
         "duplicate_batches": duplicate_groups,

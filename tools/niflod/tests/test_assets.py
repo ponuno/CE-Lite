@@ -232,6 +232,31 @@ class AtlasUVTests(unittest.TestCase):
         self.assertEqual(merged.materials[0].index, 0)
         self.assertEqual(merged.meshes[0].material, 0)
 
+    def test_multi_material_atlas_reduces_batches(self):
+        model = helpers.make_model()
+        model.materials[0].texture = "textures/a.dds"
+        second = helpers.make_grid()
+        second.name = "Grid2"
+        second.positions[:, 0] += 20
+        second.material = 1
+        model.meshes.append(second)
+        model.materials.append(Material(1, "m2", texture="textures/b.dds"))
+        self.assertEqual(analyze_materials(model)["batches"], 2)
+        mapping = {
+            "atlas": "textures/atlas/atlas1.dds",
+            "mapping": [
+                {"source": "textures/a.dds", "uv_scale": [0.5, 0.5],
+                 "uv_offset": [0.0, 0.0]},
+                {"source": "textures/b.dds", "uv_scale": [0.5, 0.5],
+                 "uv_offset": [0.5, 0.0]},
+            ],
+        }
+        optimized, stats = apply_atlas_uv(model, mapping)
+        self.assertEqual(len(stats["materials"]), 2)
+        report = analyze_materials(optimized)
+        self.assertEqual(report["batches"], 1)
+        self.assertEqual(report["draw_calls"], 1)
+
     def test_recipe_atlas_operation(self):
         model = import_nif(self.source)
         recipe = make_recipe(

@@ -166,7 +166,7 @@ def merge_materials(model, operation: dict | None = None) -> tuple[object, dict]
     canonical_old: dict[int, int] = {}
     kept_indices = []
     for material in target.materials:
-        state = (material.key, _normal(material.texture),
+        state = (_normal(material.texture),
                  _normal(material.normal_texture), material.alpha,
                  tuple(material.color), tuple(material.emissive),
                  material.alpha_blend, material.alpha_test,
@@ -193,4 +193,6 @@ def merge_materials(model, operation: dict | None = None) -> tuple[object, dict]
              "materials_before": len(model.materials),
              "materials_after": len(target.materials),
              "merged": removed}
+    if removed:
+        target.metadata["material_merge"] = stats
     return target, stats

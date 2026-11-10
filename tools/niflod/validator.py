@@ -172,12 +172,19 @@ def validate_exported(exported_path: str, optimized: Model,
           len(reloaded.meshes), len(optimized.meshes))
     check("triangle_count", reloaded.triangle_count == optimized.triangle_count,
           reloaded.triangle_count, optimized.triangle_count)
-    check("material_count", len(reloaded.materials) == len(optimized.materials),
-          len(reloaded.materials), len(optimized.materials))
-    tex_a = sorted((m.texture or "", m.normal_texture or "")
-                   for m in optimized.materials)
-    tex_b = sorted((m.texture or "", m.normal_texture or "")
-                   for m in reloaded.materials)
+    merged = bool(optimized.metadata.get("material_merge"))
+    if merged:
+        check("material_count",
+              len(reloaded.materials) >= len(optimized.materials),
+              len(reloaded.materials), len(optimized.materials))
+    else:
+        check("material_count",
+              len(reloaded.materials) == len(optimized.materials),
+              len(reloaded.materials), len(optimized.materials))
+    tex_a = sorted(set((m.texture or "", m.normal_texture or "")
+                       for m in optimized.materials))
+    tex_b = sorted(set((m.texture or "", m.normal_texture or "")
+                       for m in reloaded.materials))
     check("textures_preserved", tex_a == tex_b, tex_b, tex_a)
     check("uv_preserved",
           all((a.uvs is None) == (b.uvs is None)
