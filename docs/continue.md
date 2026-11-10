@@ -475,11 +475,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   resident-ячейкам, FPS ~21.
 - **Ещё нет:** полный WastelandNV (только регион), NPC/существа, погодные
   пресеты `WTHR`, анимированная вода/`NNAM`, object LOD, HUD-crosshair
-  (крестик теперь рисуется, но без чёрной обводки), переходы из
+  (крестик вызывается, но в Azahar пока не виден — TODO), переходы из
   `worldgame` в интерьеры (двери пишутся в `.game`, активации пока нет).
-- **Сборка:** `2026-11-10T04:37:11Z-532dcd0664e7`, `fnvload.3dsx` SHA256
-  `85107ADBA51D6C4DAA01ED6EE4E5E153698C3271DCE1F791D2BE19C17983F105`.
-  Артефакты — `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-37-11Z-532dcd0664e7\`,
+- **Сборка:** `2026-11-10T04:56:51Z-b282b7e056b5`, `fnvload.3dsx` SHA256
+  `1C4570B417CC7BA9DB6887EDE07F9BB246E8A3AC08394E49F474EC3392532FB8`.
+  Артефакты — `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-56-51Z-b282b7e056b5\`,
   готовые ассеты — `D:\fnv-world-goodsprings` (34,6 МиБ).
 - Тесты: 96, включая `test_terrain_bake.py`, `TREE`-билборд, DXT3-alpha и
   новые поля LAND в `test_esm.py`.

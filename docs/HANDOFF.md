@@ -40,9 +40,9 @@
   в известное долгое чтение на `LoadForm 61591` (одинаково при 64/68/72 МиБ
   heap), поэтому heap возвращён к 72 МиБ; полный прогон на железе — за
   пользователем.
-- **Сборка:** `2026-11-10T04:37:11Z-532dcd0664e7`; `fnvload.3dsx` SHA256
-  `85107ADBA51D6C4DAA01ED6EE4E5E153698C3271DCE1F791D2BE19C17983F105`.
-  Артефакты: `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-37-11Z-532dcd0664e7\`.
+- **Сборка:** `2026-11-10T04:56:51Z-b282b7e056b5`; `fnvload.3dsx` SHA256
+  `1C4570B417CC7BA9DB6887EDE07F9BB246E8A3AC08394E49F474EC3392532FB8`.
+  Артефакты: `%LOCALAPPDATA%\Temp\opencode\fnv-m5b-2026-11-10T04-56-51Z-b282b7e056b5\`.
   Готовый регион: `D:\fnv-world-goodsprings` (258 файлов, 34,6 МиБ).
 - Тесты: `python -B -m unittest discover -s tools/assets -p 'test_*.py'`
   — 96 тестов.
