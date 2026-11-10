@@ -32,7 +32,7 @@
 | 19. Версионирование | версии рецепта/инструмента + предупреждение | `recipes.version_warnings` |
 | 20. Валидация | NIF health, re-import, материал/UV/bbox/текстуры/collision/hash | `validator.py` |
 | 21. Проверка в игре | ручной шаг, `require_game_test: true` | — |
-| 22. Collision LOD | packed mesh box/simplified, MOPP bypass; bhkBoxShape conversion — нет | `collision_write.py` |
+| 22. Collision LOD | real bhkBoxShape/bhkConvexVerticesShape/bhkCapsuleShape + packed mesh, MOPP bypass | `collision_write.py`, `nifpatch.py` |
 
 Ключевое в оптимизаторе:
 
@@ -166,7 +166,7 @@ python -B -m unittest discover -s tools/assets
    через API, инструмент проверит пиксельную ошибку и (при OCR) строку.
 10. **Asset Graph** — `--include-bsa` индексирует архивы, но BSA-записи
     хэшируются только с `--hash-bsa` и не извлекаются автоматически.
-11. **Collision** — `simplify_collision` переписывает
-    `hkPackedNiTriStripsData` (box/simplified mesh) и обходит stale MOPP;
-    конвертация в `bhkBoxShape`/`bhkConvexVerticesShape` и перестройка MOPP
-    не реализованы.
+11. **Collision** — `simplify_collision` пишет реальные
+    `bhkBoxShape`/`bhkConvexVerticesShape`/`bhkCapsuleShape` или переписывает
+    `hkPackedNiTriStripsData`, сохраняет transform/material и обходит stale
+    MOPP. Перестройка MOPP и проверка загрузчиком игры ещё не сделаны.

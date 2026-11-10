@@ -23,12 +23,12 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
   UV-seam check; `merge_materials`, `material_analysis.atlas_groups` и
   draw-call метрики по material state. Осталось прогнать приёмку на 3–5
   реальных объектах и связать атлас с HLOD.
-- **M3 — в основном сделано**: `collision_write.py` читает/пишет
-  `hkPackedNiTriStripsData`, строит box и simplified-mesh collision LOD,
-  сохраняет transform/Havok scale/filter/material, обходит stale MOPP, есть
-  операция рецепта `simplify_collision` и проверки в validator. Осталось:
-  реальные `bhkBoxShape`/`bhkConvexVerticesShape` блоки, перестройка MOPP,
-  отдельный `collision_recipe.json` и проверка в игре.
+- **M3 — в основном сделано**: реальные `bhkBoxShape`,
+  `bhkConvexVerticesShape`, `bhkCapsuleShape`, packed box/simplified mesh,
+  сохранение transform/Havok scale/filter/material, обход stale MOPP,
+  `simplify_collision`, collision-проверки в validator и
+  `collision_recipe.json` в отчёте. Осталось: перестройка MOPP вместо обхода и
+  проверка загрузчиком игры.
 - **Следующий milestone — завершить M3 или начать M4** (skinning/animation
   LOD), в зависимости от приоритета.
 
@@ -56,7 +56,7 @@ remote `git@github.com:ponuno/CE-Lite.git`. Точную вершину смот
 
 ```text
 tools/assets                          110 OK
-tools/niflod/tests                     47 OK
+tools/niflod/tests                     50 OK
 tools/niflod/texture/tests             18 OK
 ```
 

@@ -21,7 +21,8 @@ from niflod.asset_tool import main as asset_tool_main  # noqa: E402
 from niflod.asset_tool import optimize_inputs, validate_inputs  # noqa: E402
 from niflod.atlas_uv import (AtlasUVError, apply_atlas_uv,  # noqa: E402
                              merge_materials)
-from niflod.collision import analyze_collision, suggest_collision  # noqa: E402
+from niflod.collision import (analyze_collision, suggest_collision,  # noqa: E402
+                              write_collision_report)
 from niflod.collision_write import patch_collision  # noqa: E402
 from niflod.exporter import export_model  # noqa: E402
 from niflod.importer import import_nif  # noqa: E402
@@ -167,27 +168,45 @@ class CollisionWriteTests(unittest.TestCase):
         self.source = helpers.write_nif(
             os.path.join(self.temp.name, "m0.nif"), collision=True)
 
-    def test_box_lod_reduces_collision_and_bypasses_mopp(self):
+    def test_box_lod_converts_to_real_box_shape(self):
         before = analyze_collision(self.source)
         self.assertEqual(before["triangles"], 32)
         with open(self.source, "rb") as f:
             source = f.read()
         report = patch_collision(source, {"mode": "box"})
         self.assertEqual(report["status"], "ok")
-        self.assertEqual(report["shapes"][0]["after"]["triangles"], 12)
+        self.assertEqual(report["retypes"][4], "bhkBoxShape")
+        self.assertEqual(report["shapes"][0]["after"]["type"], "box")
         self.assertTrue(report["mopp_bypassed"])
         model = import_nif(self.source)
         model.metadata["collision_lod"] = {"mode": "box"}
         out = os.path.join(self.temp.name, "box.nif")
         exported = export_model(model, self.source, out)
-        self.assertEqual(exported["collision"]["triangles"], 12)
+        self.assertEqual(exported["collision"]["types"], ["box"])
         self.assertEqual(exported["collision"]["shapes"], 1)
         after = analyze_collision(out)
-        self.assertEqual(after["triangles"], 12)
-        self.assertEqual(after["shape_count"], before["shape_count"])
+        self.assertEqual(after["shape_count"], 1)
+        self.assertEqual(after["types"], ["box"])
+        self.assertGreater(max(after["shapes"][0]["dims"]), 1.0)
         self.assertEqual(exported["triangles"], model.triangle_count)
         with open(self.source, "rb") as f:
             self.assertEqual(f.read(), source)
+
+    def test_box_mesh_lod_reduces_collision(self):
+        with open(self.source, "rb") as f:
+            source = f.read()
+        report = patch_collision(source, {"mode": "box_mesh"})
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["shapes"][0]["after"]["triangles"], 12)
+        self.assertNotIn(4, report["retypes"])
+
+    def test_convex_and_capsule_modes(self):
+        with open(self.source, "rb") as f:
+            source = f.read()
+        convex = patch_collision(source, {"mode": "convex"})
+        self.assertEqual(convex["retypes"][4], "bhkConvexVerticesShape")
+        capsule = patch_collision(source, {"mode": "capsule"})
+        self.assertEqual(capsule["retypes"][4], "bhkCapsuleShape")
 
     def test_simplified_mesh_lod(self):
         with open(self.source, "rb") as f:
@@ -216,6 +235,15 @@ class CollisionWriteTests(unittest.TestCase):
         self.assertEqual([lod["mode"] for lod in suggestion["recommended_lods"]],
                          ["keep", "simplified_mesh", "box"])
 
+    def test_collision_report_proposes_recipe(self):
+        out = os.path.join(self.temp.name, "collision_report.json")
+        report = write_collision_report(self.source, out)
+        self.assertEqual(report["suggestion"]["status"], "ready")
+        operations = report["collision_recipe"]["operations"]
+        self.assertEqual(operations[0]["type"], "simplify_collision")
+        self.assertEqual(operations[0]["settings"]["mode"], "box")
+        self.assertTrue(os.path.isfile(out))
+
     def test_recipe_collision_operation_and_validation(self):
         model = import_nif(self.source)
         recipe = make_recipe(
@@ -230,12 +258,12 @@ class CollisionWriteTests(unittest.TestCase):
         out = os.path.join(self.temp.name, "recipe_out")
         report = apply_recipe_file(self.source, path, out)
         self.assertEqual(report["status"], "passed", report)
-        self.assertEqual(report["output"]["collision"]["triangles"], 12)
+        self.assertEqual(report["output"]["collision"]["types"], ["box"])
         exported = os.path.join(out, "m0.nif")
         validation = validate_exported(exported, import_nif(exported))
         self.assertEqual(validation["status"], "passed", validation)
         health = validation["health"]
-        self.assertEqual(health["collision"]["triangles"], 12)
+        self.assertEqual(health["collision"]["types"], ["box"])
         self.assertEqual(health["collision"]["degenerate"], 0)
 
 

@@ -106,15 +106,81 @@ def _normalize_mesh(vertices, triangles) -> tuple[list, list]:
     return verts, tris
 
 
-def _box_mesh(vertices) -> tuple[list, list]:
+def _box_dims(vertices) -> tuple[np.ndarray, np.ndarray]:
     if not vertices:
         raise CollisionWriteError("collision mesh has no vertices")
     arr = np.asarray(vertices, dtype=np.float64)
     lo = arr.min(axis=0)
     hi = arr.max(axis=0)
-    size = np.maximum(hi - lo, 1e-4)
-    lo = (lo + hi) * 0.5 - size * 0.5
-    hi = lo + size
+    half = np.maximum((hi - lo) * 0.5, 1e-4)
+    center = (lo + hi) * 0.5
+    return center, half
+
+
+def _quat_rotate(q, value) -> np.ndarray:
+    x, y, z, w = q
+    n = np.sqrt(x * x + y * y + z * z + w * w)
+    if n > 1e-20:
+        x, y, z, w = x / n, y / n, z / n, w / n
+    else:
+        x = y = z = 0.0
+        w = 1.0
+    v = np.asarray(value, dtype=np.float64)
+    # v' = v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v)
+    qv = np.array([x, y, z], dtype=np.float64)
+    return v + 2.0 * np.cross(qv, np.cross(qv, v) + w * v)
+
+
+def _shape_material(subparts) -> int:
+    if not subparts:
+        return 0
+    return struct.unpack_from("<I", subparts[0], 8)[0]
+
+
+def _box_block(material: int, half) -> bytes:
+    return (struct.pack("<If", material, 0.1) + b"\x00" * 8
+            + struct.pack("<3f", *(float(v) for v in half))
+            + struct.pack("<f", 0.0))
+
+
+def _capsule_block(material: int, half) -> bytes:
+    axis = int(np.argmax(half))
+    radius = float(np.mean([half[i] for i in range(3) if i != axis]))
+    length = float(half[axis])
+    first = [0.0, 0.0, 0.0]
+    second = [0.0, 0.0, 0.0]
+    first[axis] = -max(length - radius, 0.0)
+    second[axis] = max(length - radius, 0.0)
+    return (struct.pack("<If", material, radius) + b"\x00" * 8
+            + struct.pack("<3f", *first) + struct.pack("<f", radius)
+            + struct.pack("<3f", *second) + struct.pack("<f", radius))
+
+
+def _convex_block(material: int, half) -> bytes:
+    hx, hy, hz = (float(v) for v in half)
+    corners = sorted([
+        (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+        (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz),
+    ])
+    normals = [((1, 0, 0), hx), ((-1, 0, 0), hx),
+               ((0, 1, 0), hy), ((0, -1, 0), hy),
+               ((0, 0, 1), hz), ((0, 0, -1), hz)]
+    normals.sort(key=lambda item: item[0])
+    out = bytearray(struct.pack("<If", material, 0.1))
+    out += b"\x00" * 32                       # two bhkWorldObjCInfoProperty
+    out += struct.pack("<I", len(corners))
+    for x, y, z in corners:
+        out += struct.pack("<4f", x, y, z, 0.0)
+    out += struct.pack("<I", len(normals))
+    for normal, distance in normals:
+        out += struct.pack("<4f", normal[0], normal[1], normal[2], distance)
+    return bytes(out)
+
+
+def _box_mesh(vertices) -> tuple[list, list]:
+    center, half = _box_dims(vertices)
+    lo = center - half
+    hi = center + half
     corners = [
         (lo[0], lo[1], lo[2]), (hi[0], lo[1], lo[2]),
         (hi[0], hi[1], lo[2]), (lo[0], hi[1], lo[2]),
@@ -122,12 +188,9 @@ def _box_mesh(vertices) -> tuple[list, list]:
         (hi[0], hi[1], hi[2]), (lo[0], hi[1], hi[2]),
     ]
     faces = [
-        (0, 3, 2, 0), (0, 2, 1, 0),   # bottom
-        (4, 5, 6, 0), (4, 6, 7, 0),   # top
-        (0, 1, 5, 0), (0, 5, 4, 0),   # front
-        (1, 2, 6, 0), (1, 6, 5, 0),   # right
-        (2, 3, 7, 0), (2, 7, 6, 0),   # back
-        (3, 0, 4, 0), (3, 4, 7, 0),   # left
+        (0, 3, 2, 0), (0, 2, 1, 0), (4, 5, 6, 0), (4, 6, 7, 0),
+        (0, 1, 5, 0), (0, 5, 4, 0), (1, 2, 6, 0), (1, 6, 5, 0),
+        (2, 3, 7, 0), (2, 7, 6, 0), (3, 0, 4, 0), (3, 4, 7, 0),
     ]
     return [tuple(float(v) for v in c) for c in corners], faces
 
@@ -167,44 +230,86 @@ def build_collision_lod(data: dict, settings: dict | None = None) -> dict:
                 "reason": f"{before_triangles} triangles <= max {threshold}",
                 "before": {"triangles": before_triangles,
                            "vertices": before_vertices}}
-    if mode in ("box", "bbox", "box_mesh"):
+    material = _shape_material(data["subparts"])
+    result = {
+        "changed": True,
+        "mode": mode,
+        "before": {"triangles": before_triangles,
+                   "vertices": before_vertices,
+                   "subparts": len(data["subparts"])},
+        "subparts_collapsed": len(data["subparts"]) > 1,
+    }
+    if mode in ("box", "bbox"):
+        center, half = _box_dims(data["vertices"])
+        result.update({
+            "shape_type": "bhkBoxShape",
+            "shape_block": _box_block(material, half),
+            "center": [float(v) for v in center],
+            "after": {"type": "box", "triangles": 0, "vertices": 0,
+                      "dims": [float(v) for v in half]},
+        })
+    elif mode == "capsule":
+        center, half = _box_dims(data["vertices"])
+        result.update({
+            "shape_type": "bhkCapsuleShape",
+            "shape_block": _capsule_block(material, half),
+            "center": [float(v) for v in center],
+            "after": {"type": "capsule", "triangles": 0, "vertices": 0,
+                      "dims": [float(v) for v in half]},
+        })
+    elif mode == "convex":
+        center, half = _box_dims(data["vertices"])
+        result.update({
+            "shape_type": "bhkConvexVerticesShape",
+            "shape_block": _convex_block(material, half),
+            "center": [float(v) for v in center],
+            "after": {"type": "convex", "triangles": 0, "vertices": 8,
+                      "dims": [float(v) for v in half]},
+        })
+    elif mode in ("box_mesh", "boxed_mesh"):
         vertices, triangles = _box_mesh(data["vertices"])
+        vertices, triangles = _normalize_mesh(vertices, triangles)
+        subparts = data["subparts"]
+        subpart = (subparts[0] if subparts
+                   else struct.pack("<BBHII", 1, 0, 0, 0, 0))
+        layer, flags, group = struct.unpack_from("<BBH", subpart, 0)
+        mat = struct.unpack_from("<I", subpart, 8)[0]
+        new_subpart = struct.pack("<BBHII", layer, flags, group,
+                                  len(vertices), mat)
+        result.update({
+            "shape_type": PACKED_SHAPE,
+            "data": {"triangles": triangles, "vertices": vertices,
+                     "subparts": [new_subpart], "compressed": False},
+            "after": {"type": "mesh", "triangles": len(triangles),
+                      "vertices": len(vertices), "subparts": 1},
+        })
     elif mode in ("simplified_mesh", "mesh", "simplify"):
         vertices, triangles = _simplified_mesh(
             data["vertices"], data["triangles"],
             float(settings.get("ratio", 0.5)),
             bool(settings.get("preserve_bbox", True)))
+        vertices, triangles = _normalize_mesh(vertices, triangles)
+        subparts = data["subparts"]
+        subpart = (subparts[0] if subparts
+                   else struct.pack("<BBHII", 1, 0, 0, 0, 0))
+        layer, flags, group = struct.unpack_from("<BBH", subpart, 0)
+        mat = struct.unpack_from("<I", subpart, 8)[0]
+        new_subpart = struct.pack("<BBHII", layer, flags, group,
+                                  len(vertices), mat)
+        result.update({
+            "shape_type": PACKED_SHAPE,
+            "data": {"triangles": triangles, "vertices": vertices,
+                     "subparts": [new_subpart], "compressed": False},
+            "after": {"type": "mesh", "triangles": len(triangles),
+                      "vertices": len(vertices), "subparts": 1},
+        })
     elif mode == "keep":
         return {"changed": False, "mode": mode, "reason": "keep",
                 "before": {"triangles": before_triangles,
                            "vertices": before_vertices}}
     else:
         raise CollisionWriteError(f"unknown collision LOD mode {mode!r}")
-    vertices, triangles = _normalize_mesh(vertices, triangles)
-    subparts = data["subparts"]
-    # One subpart for the rebuilt mesh; preserve the first filter/material.
-    subpart = subparts[0] if subparts else struct.pack("<BBHII", 1, 0, 0, 0, 0)
-    layer, flags, group = struct.unpack_from("<BBH", subpart, 0)
-    material = struct.unpack_from("<I", subpart, 8)[0]
-    new_subpart = struct.pack("<BBHII", layer, flags, group,
-                              len(vertices), material)
-    out = {
-        "triangles": triangles,
-        "vertices": vertices,
-        "subparts": [new_subpart],
-        "compressed": False,
-    }
-    return {
-        "changed": len(triangles) != before_triangles,
-        "mode": mode,
-        "before": {"triangles": before_triangles,
-                   "vertices": before_vertices,
-                   "subparts": len(subparts)},
-        "after": {"triangles": len(triangles), "vertices": len(vertices),
-                  "subparts": 1},
-        "subparts_collapsed": len(subparts) > 1,
-        "data": out,
-    }
+    return result
 
 
 def _packed_shapes(nif) -> list[tuple[int, int]]:
@@ -223,25 +328,35 @@ def _packed_shapes(nif) -> list[tuple[int, int]]:
     return out
 
 
-def _bypass_mopp(nif, shape_index: int) -> list[int]:
-    """Point bodies at the packed shape instead of a stale MOPP wrapper."""
-    patched = []
+def _bodies_for_shape(nif, shape_index: int) -> list[tuple[int, bool]]:
+    """Return (body_block, wrapped_in_mopp) referencing a shape."""
     leaves = set()
     for idx, block in enumerate(nif.blocks):
         if block.type != MOPP:
             continue
         r = block.reader(nif.data)
-        child = r.u32()
-        if child == shape_index:
+        if r.u32() == shape_index:
             leaves.add(idx)
+    out = []
     for idx, block in enumerate(nif.blocks):
         if block.type not in BODY_TYPES:
             continue
         r = block.reader(nif.data)
         body_shape = r.u32()
-        if body_shape in leaves:
-            patched.append(idx)
-    return patched
+        if body_shape == shape_index:
+            out.append((idx, False))
+        elif body_shape in leaves:
+            out.append((idx, True))
+    return out
+
+
+def _shift_body(raw: bytearray, center) -> None:
+    """Move the body so a shape centred at ``center`` stays in place."""
+    tx, ty, tz, tw = struct.unpack_from("<4f", raw, 52)
+    quat = struct.unpack_from("<4f", raw, 68)
+    shift = _quat_rotate(quat, center)
+    struct.pack_into("<4f", raw, 52, tx + shift[0], ty + shift[1],
+                     tz + shift[2], tw)
 
 
 def patch_collision(source_bytes: bytes, settings: dict | None = None) -> dict:
@@ -249,8 +364,8 @@ def patch_collision(source_bytes: bytes, settings: dict | None = None) -> dict:
     shapes = _packed_shapes(nif)
     if not shapes:
         return {"status": "skipped", "reason": "no packed collision shape",
-                "changed": False, "patches": {}}
-    report = {"status": "ok", "shapes": [], "patches": {},
+                "changed": False, "patches": {}, "retypes": {}}
+    report = {"status": "ok", "shapes": [], "patches": {}, "retypes": {},
               "mopp_bypassed": []}
     patched_data = set()
     for shape_index, data_index in shapes:
@@ -262,22 +377,28 @@ def patch_collision(source_bytes: bytes, settings: dict | None = None) -> dict:
         report["shapes"].append(shape_report)
         if not lod.get("changed"):
             continue
-        raw = _serialize_packed(lod["data"])
-        if data_index in patched_data:
-            raise CollisionWriteError(
-                f"collision data block {data_index} is shared by shapes")
-        patched_data.add(data_index)
-        report["patches"][data_index] = raw
+        center = lod.get("center")
+        if "shape_block" in lod:
+            report["patches"][shape_index] = lod["shape_block"]
+            report["retypes"][shape_index] = lod["shape_type"]
+        else:
+            if data_index in patched_data:
+                raise CollisionWriteError(
+                    f"collision data block {data_index} is shared by shapes")
+            patched_data.add(data_index)
+            report["patches"][data_index] = _serialize_packed(lod["data"])
+        for body, via_mopp in _bodies_for_shape(nif, shape_index):
+            body_block = nif.blocks[body]
+            raw = bytearray(source_bytes[body_block.offset:
+                                         body_block.offset + body_block.size])
+            if via_mopp:
+                struct.pack_into("<I", raw, 0, shape_index)
+                report["mopp_bypassed"].append(body)
+            if center is not None:
+                _shift_body(raw, center)
+            report["patches"][body] = bytes(raw)
     if not report["patches"]:
         report["status"] = "unchanged"
-        return report
-    for shape_index, _data_index in shapes:
-        bodies = _bypass_mopp(nif, shape_index)
-        for body in bodies:
-            block = nif.blocks[body]
-            raw = source_bytes[block.offset:block.offset + block.size]
-            report["patches"][body] = struct.pack("<I", shape_index) + raw[4:]
-            report["mopp_bypassed"].append(body)
     return report
 
 

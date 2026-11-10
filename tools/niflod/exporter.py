@@ -175,22 +175,15 @@ def patch_nif(source_bytes: bytes, model: Model) -> bytes:
     patches.update(_texture_rewrite_patches(
         nif, source_bytes, model.metadata.get("texture_rewrites") or {}))
     collision_lod = model.metadata.get("collision_lod")
+    collision = {}
     if collision_lod:
         from .collision_write import patch_collision
         collision = patch_collision(source_bytes, collision_lod)
         patches.update(collision.get("patches") or {})
 
-    # Patch block sizes in the header, keep everything before the first block.
-    header = bytearray(source_bytes[:nif.blocks[0].offset])
-    for idx, data in patches.items():
-        struct.pack_into("<I", header, nif.size_table_offset + 4 * idx, len(data))
-    out = [bytes(header)]
-    for idx, block in enumerate(nif.blocks):
-        if idx in patches:
-            out.append(patches[idx])
-        else:
-            out.append(source_bytes[block.offset:block.offset + block.size])
-    result = b"".join(out)
+    from .nifpatch import rebuild
+    result = rebuild(source_bytes, patches,
+                     collision.get("retypes") or {})
 
     # Immediate round-trip: never hand back a file the reader rejects.
     check = nif_mod.NifFile(result)
@@ -251,6 +244,7 @@ def export_model(model: Model, source_path: str, out_path: str) -> dict:
             "triangles": sum(len(shape.indices) // 3 for shape in shapes),
             "vertices": sum(len(shape.vertices) for shape in shapes),
             "shapes": len(shapes),
+            "types": sorted({shape.type for shape in shapes}),
             "mopp_bypassed": collision.get("mopp_bypassed", []),
         }
     return result

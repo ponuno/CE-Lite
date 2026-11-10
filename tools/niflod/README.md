@@ -406,20 +406,23 @@ says so:
  "settings": {"mode": "box", "max_triangles": 500}}
 ```
 
-- `mode: "box"` rebuilds the packed collision mesh as an 8-vertex box;
-  `mode: "simplified_mesh"` runs QEM with `ratio` (default `0.5`) and
-  `preserve_bbox`; `mode: "keep"` is a no-op.
+- `mode: "box"` converts the shape block to a real `bhkBoxShape`;
+  `"convex"` writes `bhkConvexVerticesShape` (box hull);
+  `"capsule"` writes `bhkCapsuleShape`; `"box_mesh"`/`"simplified_mesh"`
+  keep `bhkPackedNiTriStripsShape` and rewrite its data (`ratio`, default
+  `0.5`, `preserve_bbox`); `"keep"` is a no-op.
 - `max_triangles` skips the operation when the source collision is already
   small enough.
-- Only `hkPackedNiTriStripsData` is rewritten. The surrounding
-  `bhkPackedNiTriStripsShape`, rigid body transform, Havok scale, filter and
-  material are preserved.
-- A stale MOPP tree is bypassed by re-pointing the rigid body at the packed
-  shape; the old MOPP block stays in the file unreferenced.
+- For real box/convex/capsule shapes the body translation is shifted by the
+  source AABB centre, so collision stays where the mesh was.
+- For packed meshes the surrounding `bhkPackedNiTriStripsShape`, rigid body
+  transform, Havok scale, filter and material are preserved.
+- A stale MOPP tree is bypassed by re-pointing the rigid body at the shape;
+  the old MOPP block stays in the file unreferenced.
+- The NIF header is rebuilt when a block type changes (a new type string is
+  appended), so block offsets and the size table stay valid.
 - The exporter re-parses the result and rejects degenerate collision; render
   geometry, shaders and the source file are untouched.
-- Converting the block type to a real `bhkBoxShape`/`bhkConvexVerticesShape`
-  block is not implemented yet; the box LOD is a packed mesh.
 
 ## Layout
 
@@ -430,6 +433,7 @@ tools/niflod/
   optimizer.py    attribute-aware QEM, vertex-cache reorder
   atlas_uv.py     atlas_uv/merge_materials recipe operations
   collision_write.py  packed collision LOD writer + MOPP bypass
+  nifpatch.py     header rebuild for block retyping/size changes
   exporter.py     patch NiTriShapeData/NiTriStripsData in a NIF copy
   renderer.py     fixed-camera software renderer + difference
   metrics.py      counts and render/attribute errors
@@ -467,8 +471,8 @@ tools/niflod/
   but BSA entries are hashed only with `--hash-bsa` and are not extracted or
   rewritten in place.
 - Collision output is analysis/policy by default. `simplify_collision` can
-  rewrite/rebuild `hkPackedNiTriStripsData`; box/convex block-type conversion
-  and MOPP rebuilding are not implemented.
+  write `bhkBoxShape`/`bhkConvexVerticesShape`/`bhkCapsuleShape` or rebuild
+  `hkPackedNiTriStripsData`; MOPP is bypassed, not rebuilt.
 - Batch `generate-candidates` is intentionally limited; run it on hotspots, not
   blindly on a whole game.
 - Textures are optional for rendering. Without a game folder, renders use flat

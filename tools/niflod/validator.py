@@ -210,8 +210,9 @@ def validate_exported(exported_path: str, optimized: Model,
         collision = health.get("collision", {})
         check("collision_present", collision.get("shapes", 0) > 0,
               collision.get("shapes", 0), ">=1")
-        check("collision_triangles", collision.get("triangles", 0) > 0,
-              collision.get("triangles", 0), ">0")
+        if "mesh" in (collision.get("types") or []):
+            check("collision_triangles", collision.get("triangles", 0) > 0,
+                  collision.get("triangles", 0), ">0")
         check("collision_degenerate", collision.get("degenerate", 0) == 0,
               collision.get("degenerate", 0), 0)
     check("uv_preserved",

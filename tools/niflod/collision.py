@@ -95,8 +95,32 @@ def write_collision_report(nif_path: str, out_path: str,
                            profile: dict | None = None) -> dict:
     analysis = analyze_collision(nif_path)
     suggestion = suggest_collision(analysis, profile)
-    report = {"analysis": analysis, "suggestion": suggestion}
+    lods = suggestion.get("recommended_lods") or []
+    recipe_operation = None
+    if lods:
+        far = next((lod for lod in lods if lod["mode"] == "box"), lods[-1])
+        recipe_operation = {
+            "type": "simplify_collision",
+            "settings": {"mode": far["mode"],
+                         "max_triangles": suggestion["max_collision_triangles"]},
+        }
+    report = {"analysis": analysis, "suggestion": suggestion,
+              "collision_recipe": {
+                  "version": 1,
+                  "source_sha256": _file_sha256(nif_path),
+                  "operations": ([recipe_operation] if recipe_operation else []),
+                  "status": "proposal",
+              }}
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     return report
+
+
+def _file_sha256(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
