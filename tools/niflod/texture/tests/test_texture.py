@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 _TOOLS = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -19,6 +20,7 @@ from PIL import Image  # noqa: E402
 from niflod.texture import metrics as tex_metrics  # noqa: E402
 from niflod.texture import recipes as tex_recipes  # noqa: E402
 from niflod.texture import resize as tex_resize  # noqa: E402
+from niflod.texture import cli as tex_cli  # noqa: E402
 from niflod.texture.api import TextureSession  # noqa: E402
 from niflod.texture.classify import classify  # noqa: E402
 from niflod.texture.dds_write import write_dds  # noqa: E402
@@ -252,6 +254,34 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(report["applied"], 1)
             self.assertTrue(os.path.isfile(
                 os.path.join(out_dir + ".bak", "marker.txt")))
+
+    def test_cli_atlas_writes_dds_and_mapping(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = []
+            for name, alpha in (("a.dds", False), ("b.dds", False)):
+                path = os.path.join(td, name)
+                write_dds(path, [make_rgba(32, 32, alpha=alpha)], "dxt1")
+                paths.append(path)
+            out = os.path.join(td, "atlas")
+            args = SimpleNamespace(
+                textures=paths, out=out, game="", name="props",
+                atlas_path="textures/atlas/props.dds", max_size=256,
+                padding=2, format="dxt5", no_mipmaps=False,
+                allow_mixed_alpha=False)
+            self.assertEqual(tex_cli.cmd_atlas(args), 0)
+            atlas_path = os.path.join(out, "props.dds")
+            self.assertTrue(os.path.isfile(atlas_path))
+            loaded = load_texture(atlas_path)
+            self.assertGreaterEqual(loaded.width, 64)
+            with open(os.path.join(out, "atlas_mapping.json"),
+                      encoding="utf-8") as f:
+                mapping = json.load(f)
+            self.assertEqual(mapping["atlas"],
+                             "textures/atlas/props.dds")
+            self.assertEqual(len(mapping["mapping"]), 2)
+            self.assertTrue(all(item["atlas"] ==
+                                "textures/atlas/props.dds"
+                                for item in mapping["mapping"]))
 
 
 class TextureLodTests(unittest.TestCase):

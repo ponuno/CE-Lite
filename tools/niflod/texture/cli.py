@@ -12,10 +12,11 @@ from . import recipes as tex_recipes
 from . import resize as tex_resize
 from . import text as tex_text
 from .api import TextureSession, serve
+from .atlas import build_atlas
 from .classify import classify
 from .deps import build_manifest, find_duplicates, scan_nifs, unused_textures
-from .image import (load_texture, load_texture_from_game, save_texture,
-                    choose_format, dds_info)
+from .image import (TextureImage, load_texture, load_texture_from_game,
+                    save_preview, save_texture, choose_format, dds_info)
 from .lod import export_texture_lods, plan_texture_lods
 from .policies import list_profiles, load_policy
 from .viewer import build_texture_viewer
@@ -130,6 +131,46 @@ def cmd_folder(args):
                       ("processed", "planned", "applied", "no_recipe",
                        "hash_mismatches", "disk_saving", "errors")},
                      indent=2))
+    return 0
+
+
+def cmd_atlas(args):
+    items = [_load(path, args.game) for path in args.textures]
+    result = build_atlas(items, max_size=args.max_size, padding=args.padding,
+                         name=args.name,
+                         require_compatible_alpha=not args.allow_mixed_alpha)
+    atlas_inner = (args.atlas_path or f"{args.name}.dds").replace("\\", "/")
+    os.makedirs(args.out, exist_ok=True)
+    host_name = os.path.basename(atlas_inner) or f"{args.name}.dds"
+    atlas_host = os.path.join(args.out, host_name)
+    levels = ([result["rgba"]] if args.no_mipmaps
+              else tex_resize.generate_mipmaps(
+                  result["rgba"], semantic="diffuse")[0])
+    written = save_texture(
+        TextureImage(path=atlas_inner, rgba=result["rgba"]), atlas_host,
+        fmt=args.format, mipmaps=levels)
+    mapping = []
+    for entry in result["mapping"]:
+        mapping.append({**entry, "atlas": atlas_inner})
+    preview = os.path.join(args.out, "atlas_preview.png")
+    save_preview(TextureImage(path="atlas", rgba=result["rgba"]), preview)
+    payload = {
+        "name": result["name"],
+        "width": result["width"],
+        "height": result["height"],
+        "atlas": atlas_inner,
+        "texture": written,
+        "preview": preview,
+        "used_ratio": result["used_ratio"],
+        "padding": result["padding"],
+        "mapping": mapping,
+    }
+    mapping_path = os.path.join(args.out, "atlas_mapping.json")
+    _dump(payload, mapping_path)
+    print(json.dumps({"atlas": written["path"], "mapping": mapping_path,
+                      "width": payload["width"], "height": payload["height"],
+                      "textures": len(items),
+                      "used_ratio": payload["used_ratio"]}, indent=2))
     return 0
 
 
@@ -296,6 +337,20 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--backup", action="store_true")
     p.set_defaults(func=cmd_folder)
+
+    p = sub.add_parser("atlas", help="pack compatible textures into an atlas")
+    p.add_argument("textures", nargs="+")
+    p.add_argument("--out", required=True)
+    p.add_argument("--game", default="")
+    p.add_argument("--name", default="atlas")
+    p.add_argument("--atlas-path", default=None,
+                   help="inner texture path stored in the mapping")
+    p.add_argument("--max-size", type=int, default=2048)
+    p.add_argument("--padding", type=int, default=2)
+    p.add_argument("--format", default="dxt5")
+    p.add_argument("--no-mipmaps", action="store_true")
+    p.add_argument("--allow-mixed-alpha", action="store_true")
+    p.set_defaults(func=cmd_atlas)
 
     p = sub.add_parser("deps", help="scan NIF->texture dependencies")
     p.add_argument("nifs", nargs="+")

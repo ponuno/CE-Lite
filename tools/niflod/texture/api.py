@@ -333,20 +333,32 @@ class TextureSession:
         result = build_atlas(items, max_size=int(payload.get("max_size", 2048)),
                              padding=int(payload.get("padding", 2)),
                              name=payload.get("name", "atlas"))
+        name = payload.get("name", "atlas")
+        atlas_path = os.path.join(self.work_dir, f"{name}.dds")
+        levels = tex_resize.generate_mipmaps(result["rgba"],
+                                             semantic="diffuse")[0]
+        written = save_texture(
+            TextureImage(path=f"{name}.dds", rgba=result["rgba"]), atlas_path,
+            fmt=payload.get("format", "dxt5"), mipmaps=levels)
         preview = os.path.join(self.work_dir, "atlas_preview.png")
         save_preview(TextureImage(path="atlas", rgba=result["rgba"]), preview)
         mapping_path = os.path.join(self.work_dir, "atlas_mapping.json")
+        mapping = [{**entry, "atlas": f"{name}.dds"}
+                   for entry in result["mapping"]]
         with open(mapping_path, "w", encoding="utf-8") as f:
-            json.dump({"name": result["name"],
+            json.dump({"name": name,
                        "width": result["width"],
                        "height": result["height"],
-                       "mapping": result["mapping"],
+                       "atlas": f"{name}.dds",
+                       "texture": written,
+                       "mapping": mapping,
                        "used_ratio": result["used_ratio"]}, f, indent=2)
         return {"ok": True, "operation": "atlas",
                 "width": result["width"], "height": result["height"],
                 "used_ratio": result["used_ratio"], "preview": preview,
+                "texture": written,
                 "mapping": mapping_path,
-                "note": "UV rewrite is the model module's responsibility"}
+                "note": "apply the mapping with the model recipe atlas_uv"}
 
     def state(self) -> dict:
         return {

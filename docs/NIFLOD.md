@@ -124,6 +124,8 @@ py -3.13 tools/niflod/texture_tool.py optimize texture.dds --out out/tex `
 py -3.13 tools/niflod/texture_tool.py verify-recipe texture.dds out/tex/texture_recipe.json
 py -3.13 tools/niflod/texture_tool.py lod-plan texture.dds --out out/tex/texture_lod_plan.json
 py -3.13 tools/niflod/texture_tool.py lod-export texture.dds --out out/tex/lods
+py -3.13 tools/niflod/texture_tool.py atlas a.dds b.dds --out out/atlas `
+    --atlas-path textures/atlas/props.dds
 py -3.13 tools/niflod/texture_tool.py view texture.dds `
     --optimized out/tex/outputs/texture_512x512.dds --out out/tex_view --open
 

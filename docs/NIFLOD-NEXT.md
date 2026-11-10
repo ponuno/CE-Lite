@@ -17,10 +17,11 @@ remote `git@github.com:ponuno/CE-Lite.git`.
   `--jobs N` с детерминированным порядком, `asset-tool pipeline`,
   `manual_review` по hash mismatch/import error/validation fail, stale recipes,
   отчёт экономии bytes/triangles/draw calls/VRAM.
-- **M2 — частично**: добавлены `atlas_uv` (UV rewrite + clamp policy + UV-seam
-  check), запись новых `BSShaderTextureSet`-ссылок в NIF, `merge_materials`,
-  `material_analysis.atlas_groups`; осталось автоматическое планирование
-  атласа на наборе объектов и отчёт draw calls до/после на 3–5 моделях.
+- **M2 — в основном сделано**: `texture-tool atlas` собирает атлас + mapping,
+  `atlas_uv` переписывает UV и `BSShaderTextureSet`-ссылки, есть clamp policy и
+  UV-seam check; `merge_materials`, `material_analysis.atlas_groups` и
+  draw-call метрики по material state. Осталось прогнать приёмку на 3–5
+  реальных объектах и связать атлас с HLOD.
 - **Следующий milestone — завершить M2**, затем M3 (collision LOD), если не
   решено иначе.
 
@@ -49,7 +50,7 @@ remote `git@github.com:ponuno/CE-Lite.git`.
 ```text
 tools/assets                          110 OK
 tools/niflod/tests                     42 OK
-tools/niflod/texture/tests             17 OK
+tools/niflod/texture/tests             18 OK
 ```
 
 ## 2. Важное состояние репозитория
@@ -104,7 +105,7 @@ tools/niflod/texture/tests             17 OK
 Приёмка: папка/`Data` сканируется; отчёт воспроизводим; повторный scan из кэша
 быстрее; ни один ассет не оптимизируется при несовпадении hash.
 
-### M2. Material batching, atlas и UV rewrite (5–7 дней) — частично
+### M2. Material batching, atlas и UV rewrite (5–7 дней) — в основном сделано
 
 Самое ценное после LOD: уменьшить draw calls.
 

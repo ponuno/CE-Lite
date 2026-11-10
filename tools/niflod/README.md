@@ -302,6 +302,10 @@ py -3.13 tools/niflod/texture_tool.py apply-folder --input extracted/ --recipes 
 # NIF -> material -> texture dependencies + shared manifest
 py -3.13 tools/niflod/texture_tool.py deps meshes/a.nif meshes/b.nif --game "D:/FNV" --metadata --duplicates
 py -3.13 tools/niflod/texture_tool.py manifest meshes/a.nif --out out/asset_manifest.json
+
+# pack compatible textures; writes DDS + atlas_mapping.json for atlas_uv
+py -3.13 tools/niflod/texture_tool.py atlas textures/wood.dds textures/metal.dds `
+    --out out/atlas --atlas-path textures/atlas/props.dds
 ```
 
 Implemented semantics:
