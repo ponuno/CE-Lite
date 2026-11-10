@@ -395,6 +395,37 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
 - Дальше: M5 — полный рендер мира (`convert_world.py`, per-cell streaming,
   все renderable-объекты), затем M6 HUD/crosshair и M7 железо.
 
+### Stage 5 M5 (2026-11-10): per-cell world
+
+- `tools/assets/convert_world.py` — первая веха M5: весь exterior WRLD (или
+  `--region x0,y0,x1,y1`) в каталог. На ячейку: `cells/<gx>_<gy>.f3m`
+  (F3M1) + `.game` (G5M1); отдельно `lod/<bx>_<by>.f3m` (level-4 блок 4×4)
+  и `world.idx` (`W5M1`, writer/reader `world_index.py`).
+- ESM и BSA-индекс открываются **один раз** (в `convert_area` было
+  по процессу на ячейку); `convert_cell.convert_cell_core()` выделен из
+  `main()` как API, модель/текстуры кэшируются между ячейками. Повторный
+  запуск пропускает ячейки с совпавшей подписью (`_world_cache.json`);
+  `--rebuild` форсирует. `_textures.json` кэширует t3x.
+- Terrain-швы: `TerrainEdges` усредняет только общие вершины по соседним
+  `LAND`, не держа все меши в памяти, — ячейку можно сразу писать.
+- Runtime: `world.c/.h` (индекс, плюс-образный ring 5 ячеек, 1 LOD-блок,
+  выгрузка до загрузки), `world_run.c` (free-fly по `worldonly.txt`).
+  `render_f3m` получил загрузку одиночных F3M1-ячеек и path-keyed texture
+  cache с refcount. `game_data_read_scene`/`game_data_scene_free` — per-cell
+  G5M без глобального singleton; `collision_set_cell_source` направляет
+  коллизию в resident-ячейки.
+- Бюджеты конвертера: приоритет SCOL/architecture (дома) → интерактив →
+  декор; `--max-model-triangles` 40k, `--max-cell-triangles` 20k.
+  Для Goodsprings 30 ячеек: 16 LOD-блоков, ~19 МиБ на SD.
+- Azahar (сборка `2026-11-10T02:08:42Z-86f517d0b697`): 5 resident + 1 LOD,
+  28–31 текстура, linear free **2,0–2,5 МиБ**, ~23 FPS при 400% CPU,
+  финальный прогон 1800 кадров, `world: flew 1800 frames`, без падений.
+  Видны SCOL-дома (`SCOLgsDocHouse02`), дороги, заборы.
+- Ограничение: ячейка грузится целиком; в плотной ячейке часть объектов
+  не влезает в `--max-cell-triangles`. Дальше — terrain/props split или
+  под-чанки props, затем полный WastelandNV и двери в world-режиме.
+- Тесты: 86 всего, новые `test_world_index.py`, `test_world_convert.py`.
+
 ## 5. Следующие шаги
 
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий

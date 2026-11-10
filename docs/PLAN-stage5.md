@@ -388,5 +388,12 @@ Runtime:
   (`v' = 1-v`); без этого надписи из атласа берут чужие строки и
   превращаются в мусор. `--no-flip-v` — только для отладки. Ассеты
   пересобраны, проверено в Azahar.
-- **Дальше:** M5 — полный рендер мира: `convert_world.py` + per-cell
-  streaming всех объектов, затем M6 HUD и M7 железо.
+- **M5, первая веха (per-cell world):** `convert_world.py` пишет
+  `cells/<gx>_<gy>.f3m` + `.game`, `lod/<bx>_<by>.f3m` и `world.idx`
+  (`W5M1`); `stream` runtime `world.c` держит плюс-образный ring 5 ячеек,
+  один LOD-блок и общий texture cache с refcount. Проверено в Azahar:
+  Goodsprings 30 ячеек, 16 LOD-блоков, 5 resident + 1 LOD, linear free
+  1,97 МиБ, ~23 FPS при 400% CPU, 1800 кадров. Ограничение — ячейка
+  грузится целиком, поэтому `--max-cell-triangles` режет часть объектов;
+  следующий шаг — terrain/props split или под-чанки props.
+- **Дальше:** M5 — полный WastelandNV, затем M6 HUD и M7 железо.

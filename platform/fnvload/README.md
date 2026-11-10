@@ -80,6 +80,25 @@ make
   надписи из атласа читаются как мусор. `--no-flip-v` — только для
   отладки; `--flip-v` — устаревший no-op.
 
+## Stage 5 M5: per-cell world
+
+- `sdmc:/3ds/fnv/worldonly.txt` — пропускает стадии 0–3 и запускает
+  free-fly просмотр каталога мира. Строка с `/` в файле задаёт каталог,
+  иначе используется `sdmc:/3ds/fnvviewer/world/`.
+- Ассеты собирает `tools/assets/convert_world.py`: `world.idx` (W5M1),
+  `cells/<gx>_<gy>.f3m` + `.game`, `lod/<bx>_<by>.f3m`, общий
+  `textures/`. Runtime держит плюс-образный ring из 5 ячеек
+  (`WORLD_NEAR_RADIUS=1`), один LOD-блок и общий кэш текстур с
+  refcount; дальние ячейки выгружаются до загрузки новых.
+- `spawn.txt` для world — `x y z yaw_deg [pitch_deg]`; `z <= terrain+200`
+  прижимается к земле, больший `z` остаётся точкой обзора. `autoplay.txt`:
+  пустой/`turn` — полёт вперёд, `look` — стоит и вращается, 1800 кадров.
+- Нижний экран показывает FPS, позицию, grid, resident cells и linear free;
+  в лог каждые 300 кадров пишутся resident/LOD/texture cache.
+- Бюджет: при 5 resident-ячейках и 1 LOD в Goodsprings свободно ~2,0 МиБ
+  линейной кучи, ~23 FPS в Azahar (400% CPU). Ячейка грузится целиком,
+  поэтому `--max-cell-triangles` в конвертере ограничивает число объектов.
+
 ## Отладчик (Luma3DS 13.x, вместо фото экрана)
 Нужен `arm-none-eabi-gdb` (в MSYS: `pacman -S devkitARM-gdb`, если команды нет).
 1. На консоли: меню Rosalina (`L + Вниз + Select`) → `Debugger options...` → `Enable debugger`. Запомните IP.

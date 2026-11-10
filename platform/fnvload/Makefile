@@ -19,7 +19,7 @@ PLATOBJ   := $(PLAT:%=build/%.o)
 # which would keep an archive member from being loaded (and the weak trap would win).
 IMPOBJ    := build/imports.o
 BUILDID   := build/build_id.o
-GAMESRC   := render_f3m stream game_data collision player hud interact game render_test
+GAMESRC   := render_f3m stream game_data collision player hud interact game render_test world world_run
 GAMEOBJ   := $(GAMESRC:%=build/%.o) build/meshview_shbin.o
 .DELETE_ON_ERROR:
 

@@ -10,6 +10,7 @@
 
 #include "render_test.h"
 #include "game.h"
+#include "world.h"
 
 extern "C" {
 extern const char fnvload_build_id[];
@@ -170,6 +171,19 @@ static int game_only(void)
     return v;
 }
 
+/* M5 world viewer: worldonly.txt loads the per-cell catalog directly. */
+static int world_only(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/worldonly.txt", "rb");
+        v = f != NULL;
+        if (f) fclose(f);
+    }
+    return v;
+}
+
 // returns 1 on B / auto.txt, 0 on START
 static int wait_start(const char* msg)
 {
@@ -308,6 +322,16 @@ static void stage5()
         SAY("stage 5: played %d frames\n", frames);
 }
 
+static void stage5_world()
+{
+    SAY("-- stage 5 M5: per-cell world streaming\n");
+    int frames = world_run(NULL, 0);
+    if (frames < 0)
+        SAY("world: could not start (need world/world.idx + cells/)\n");
+    else
+        SAY("world: flew %d frames\n", frames);
+}
+
 int main()
 {
     gfxInitDefault();
@@ -336,6 +360,15 @@ int main()
         SAY("gameonly.txt found: skipping stages 0-3, starting stage 5\n");
         stage5();
         SAY("gameonly: done\n");
+        gfxExit();
+        return 0;
+    }
+
+    if (world_only())
+    {
+        SAY("worldonly.txt found: skipping stages 0-3, loading world catalog\n");
+        stage5_world();
+        SAY("worldonly: done\n");
         gfxExit();
         return 0;
     }

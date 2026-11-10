@@ -79,6 +79,10 @@ typedef struct
 /* Reads the whole sidecar (it is small: ~4.3 KiB of terrain per cell). */
 bool game_data_load(const char* path);
 void game_data_free(void);
+/* M5: load one cell sidecar without disturbing the singleton used by the
+ * stage-4/area path.  Returns an owned scene (free with game_data_scene_free). */
+G5mScene* game_data_read_scene(const char* path);
+void game_data_scene_free(G5mScene* scene);
 int game_data_scene_count(void);
 const G5mScene* game_data_scene(int index);
 const G5mCell* game_data_find_cell(int gx, int gy);

@@ -281,6 +281,7 @@ def build_lod(esm: esm_mod.EsmFile, game: GameFiles, world_id: int | None,
             if z_offset:
                 mesh.vertices = [(x, y, z - z_offset)
                                  for x, y, z in mesh.vertices]
+            mesh.lod_block = (bx, by)
             meshes.append(mesh)
             kept += 1
         report["blocks"].append({
@@ -374,6 +375,42 @@ def find_spawn(esm: esm_mod.EsmFile, converted, override: str | None):
     return [0.0, 0.0, 0.0], 0.0
 
 
+def append_collision_shapes(game_cell, ref, shapes) -> None:
+    """Append world-space collision primitives for one placed reference."""
+    ref_m = convert_cell.ref_matrix(ref)
+    for shape in shapes:
+        world_m = nif_mod.mat_mul(ref_m, shape.transform)
+        if shape.type == "box":
+            flat = [v for row in world_m for v in row]
+            dims = list(shape.dims)
+            # Bake any REFR/body scale into the half extents and
+            # keep the SAT axes unit length.
+            for r in range(3):
+                ax = flat[r * 4:r * 4 + 3]
+                length = math.sqrt(sum(v * v for v in ax))
+                if length > 1e-6:
+                    dims[r] *= length
+                    for i in range(3):
+                        flat[r * 4 + i] /= length
+            bounds = game_data.box_bounds(flat, dims)
+            game_cell.shapes.append(game_data.GameShape(
+                type_=game_data.SHAPE_BOX,
+                transform=flat,
+                dims=dims,
+                bounds=bounds))
+        elif shape.type == "mesh":
+            verts = [nif_mod.transform_point(world_m, v)
+                     for v in shape.vertices]
+            if not verts or not shape.indices:
+                continue
+            game_cell.shapes.append(game_data.GameShape(
+                type_=game_data.SHAPE_TRIANGLE_MESH,
+                transform=game_data.identity(),
+                bounds=game_data.points_bounds(verts),
+                vertices=[c for v in verts for c in v],
+                indices=shape.indices))
+
+
 def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                      spawn_yaw: float, lod_meshes, no_doors: bool = False,
                      game=None, no_collision: bool = False,
@@ -442,38 +479,7 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                 model_shapes[model_key] = shapes
             if not shapes:
                 continue
-            ref_m = convert_cell.ref_matrix(ref)
-            for shape in shapes:
-                world_m = nif_mod.mat_mul(ref_m, shape.transform)
-                if shape.type == "box":
-                    flat = [v for row in world_m for v in row]
-                    dims = list(shape.dims)
-                    # Bake any REFR/body scale into the half extents and
-                    # keep the SAT axes unit length.
-                    for r in range(3):
-                        ax = flat[r * 4:r * 4 + 3]
-                        length = math.sqrt(sum(v * v for v in ax))
-                        if length > 1e-6:
-                            dims[r] *= length
-                            for i in range(3):
-                                flat[r * 4 + i] /= length
-                    bounds = game_data.box_bounds(flat, dims)
-                    game_cell.shapes.append(game_data.GameShape(
-                        type_=game_data.SHAPE_BOX,
-                        transform=flat,
-                        dims=dims,
-                        bounds=bounds))
-                elif shape.type == "mesh":
-                    verts = [nif_mod.transform_point(world_m, v)
-                             for v in shape.vertices]
-                    if not verts or not shape.indices:
-                        continue
-                    game_cell.shapes.append(game_data.GameShape(
-                        type_=game_data.SHAPE_TRIANGLE_MESH,
-                        transform=game_data.identity(),
-                        bounds=game_data.points_bounds(verts),
-                        vertices=[c for v in verts for c in v],
-                        indices=shape.indices))
+            append_collision_shapes(game_cell, ref, shapes)
 
     if not no_doors:
         # Doors are often persistent references: their REFR lives in a

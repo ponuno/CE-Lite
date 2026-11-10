@@ -1,0 +1,87 @@
+#ifndef FNVLOAD_WORLD_H
+#define FNVLOAD_WORLD_H
+
+#include <3ds.h>
+#include <citro3d.h>
+#include <stdbool.h>
+
+#include "render_f3m.h"
+#include "game_data.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WORLD_NEAR_RADIUS 1
+#define WORLD_LOD_RADIUS 0
+#define WORLD_MAX_RESIDENT 32
+#define WORLD_MAX_LOD 16
+
+/* Per-cell world catalog (W5M1, see tools/assets/world_index.py). */
+typedef struct
+{
+    int gx, gy;
+    float min[3], max[3];
+    u32 flags;
+} WorldIndexCell;
+
+typedef struct
+{
+    int bx, by;
+    float min[3], max[3];
+    u32 flags;
+} WorldIndexLod;
+
+typedef struct
+{
+    bool loaded;
+    bool failed;
+    int gx, gy;
+    F3mCell meta;
+    F3mCell render;
+    G5mScene* scene;
+} WorldCellSlot;
+
+typedef struct
+{
+    bool loaded;
+    bool failed;
+    int bx, by;
+    F3mCell meta;
+    F3mCell render;
+} WorldLodSlot;
+
+#define WORLD_CELL_SCENE 0x4
+#define WORLD_CELL_GAME  0x8
+#define WORLD_LOD_SCENE  0x1
+
+bool world_load(const char* dir);
+void world_free(void);
+bool world_loaded(void);
+int world_cell_count(void);
+int world_lod_count(void);
+int world_resident_count(void);
+int world_resident_lod_count(void);
+const WorldIndexCell* world_index_cell(int index);
+const WorldIndexCell* world_index_cell_at(int gx, int gy);
+const float* world_spawn(void);
+float world_spawn_yaw(void);
+int world_center_gx(void);
+int world_center_gy(void);
+
+/* Streaming: unload far cells and load at most one new cell per call. */
+void world_update(const float eye[3]);
+void world_draw(C3D_RenderTarget* target, const float eye[3],
+                float yaw_deg, float pitch_deg);
+
+/* Collision source over resident cells (see collision_set_cell_source). */
+const G5mCell* world_find_cell(int gx, int gy);
+
+/* Free-fly mode for assets/streaming tests (worldonly.txt). */
+int world_run(const char* dir, int max_frames);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

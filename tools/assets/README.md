@@ -259,6 +259,62 @@ tex3ds/PICA200 используют bottom-left origin, NIF/Gamebryo — top-lef
 отладки; `--flip-v` — устаревший no-op. Если ассеты собраны старым
 конвертером, их нужно пересобрать.
 
+## Полный мир (`convert_world.py`, M5)
+
+`convert_world.py` конвертирует exterior-ячейки WRLD в каталог, который
+runtime грузит по одной ячейке:
+
+```
+<out>/world.idx                 # W5M1: grid, bounds, spawn, LOD, пути
+<out>/cells/<gx>_<gy>.f3m       # F3M1 на ячейку
+<out>/cells/<gx>_<gy>.game      # G5M1: terrain, doors, collision
+<out>/lod/<bx>_<by>.f3m         # baked level-4 terrain LOD (4x4 cell)
+<out>/textures/...              # общий дедуплицированный t3x-кэш
+<out>/world_report.json
+<out>/_world_cache.json         # подпись ячейки -> повторный запуск
+<out>/_textures.json            # кэш конвертации текстур
+```
+
+В отличие от `convert_area.py`, ESM и индекс BSA открываются **один раз**,
+`convert_cell.py` вызывается внутри процесса, модели и текстуры
+переиспользуются между ячейками. Повторный запуск пропускает ячейки с той
+же подписью (ESM mtime/size, настройки, form ID) и существующие `.f3m`/
+`.game`; `--rebuild` форсирует пересборку.
+
+Швы terrain сглаживаются по соседним `LAND`-записям (`TerrainEdges`), а не
+усреднением всех мешей в памяти: ячейку можно записать и сразу освободить.
+
+```bash
+py -3 tools/assets/convert_world.py \
+    --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
+    --region=-20,-2,-15,2 --out D:/fnv-world \
+    --max-texture 64 --max-normal 32 --no-normal-maps \
+    --max-cell-triangles 20000 --lod-rings 1 --lod-max-texture 64 \
+    --spawn=-72700,-3000,0,97
+```
+
+`--region x0,y0,x1,y1` — включительный прямоугольник в координатах сетки;
+без него берётся весь WastelandNV. `--dry-run` только перечисляет ячейки.
+`--cell-reports` пишет `cells/<gx>_<gy>.json` для разбора.
+
+Бюджеты (`--max-model-triangles`, `--max-cell-triangles`) нужны из-за
+8 МиБ линейной кучи 3DS. Модели делятся на приоритеты: SCOL/architecture
+(дома) идут первыми, затем ACTI/CONT/TERM/FURN, затем мелкий декор; при
+переполнении ячейки крупные модели отбрасываются, а не середина города.
+Гигантские SCOL (кукуруза/заборы, 58–78 тыс. треугольников) отсекаются
+`--max-model-triangles`. Текущий срез: 30 ячеек Goodsprings, 16 LOD-блоков,
+~19 МиБ на SD; runtime держит 5 ячеек (плюс-образный ring) + 1 LOD,
+28–31 текстуру и ~2,0–2,5 МиБ свободной линейной кучи, ~23 FPS в Azahar
+при 400% CPU (1800 кадров без падений).
+
+Ограничение этого шага: ячейка грузится целиком, поэтому размер
+`--max-cell-triangles` определяет, сколько объектов попадёт в кадр.
+Следующий шаг — разделить terrain и props или резать props на под-чанки,
+чтобы держать все объекты при меньшем resident-наборе.
+
+Тесты: `test_world_index.py`, `test_world_convert.py` (region, bounds,
+terrain edges, подпись кэша).
+
 ## NIF
 
 `nif.py` читает `BSFadeNode`, `NiNode` и известные подклассы

@@ -360,6 +360,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="largest normal-map side (default 64; RGB8)")
     ap.add_argument("--max-refs", type=int, default=0,
                     help="use at most N placed references")
+    ap.add_argument("--max-model-triangles", type=int, default=0,
+                    help="skip single models above this triangle count "
+                         "(0 = no limit)")
+    ap.add_argument("--max-cell-triangles", type=int, default=0,
+                    help="stop adding references after this many model "
+                         "triangles (0 = no limit)")
     ap.add_argument("--include-ref", action="append", default=[],
                     help="force-include a REFR form ID (repeatable) even if "
                          "it is outside --radius/--max-refs or persistent")
@@ -400,17 +406,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="parse and report, but write nothing")
     args = ap.parse_args(argv)
-
     game_dir = host_path(args.game)
     esm_path = host_path(args.esm) if args.esm else os.path.join(
         game_dir, "Data", "FalloutNV.esm")
     out_dir = host_path(args.out)
     if not os.path.isfile(esm_path):
         ap.error(f"ESM not found: {esm_path}")
-    signatures = None
-    if args.signatures:
-        signatures = {s.strip().upper() for s in args.signatures.split(",")
-                      if s.strip()}
 
     print(f"ESM: {esm_path}")
     esm = esm_mod.EsmFile(esm_path)
@@ -424,9 +425,50 @@ def main(argv: list[str] | None = None) -> int:
     for warning in game.warnings:
         print(f"warning: {warning}", file=sys.stderr)
 
+    args.write_scene = True
+    args.scene_path = os.path.join(out_dir, "cell.f3m")
+    args.camera_path = os.path.join(out_dir, "camera.txt")
+    args.report_path = os.path.join(out_dir, "cell.json")
+    try:
+        convert_cell_core(esm, game, cell, out_dir, esm_path, args)
+    except CellConversionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        ap.error(str(exc))
+    return 0
+
+
+class CellConversionError(ValueError):
+    """One cell cannot be converted (no geometry, bad option, ...)."""
+
+
+class CellConversion:
+    """Meshes and report returned by convert_cell_core()."""
+
+    __slots__ = ("report", "batches")
+
+    def __init__(self, report: dict, batches):
+        self.report = report
+        self.batches = batches
+
+
+def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
+    """Convert one cell and return ``CellConversion``.
+
+    ``args`` is the parsed command line plus the optional per-cell fields used
+    by ``convert_world.py``: ``write_scene``, ``scene_path``, ``camera_path``,
+    ``report_path``, ``model_cache`` and ``texture_cache``.
+    """
+    signatures = None
+    if getattr(args, "signatures", None):
+        signatures = {s.strip().upper() for s in args.signatures.split(",")
+                      if s.strip()}
+
     refs = esm.refs(cell)
     skipped = {"missing form": 0, "actor": 0, "marker": 0, "no model": 0,
-               "outside radius": 0, "limit": 0, "signature": 0}
+               "outside radius": 0, "limit": 0, "signature": 0,
+               "model budget": 0, "cell budget": 0}
     candidates = []
     for ref in refs:
         form = esm.form(ref.base_id)
@@ -452,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.center:
         parts = [p for p in args.center.replace(",", " ").split() if p]
         if len(parts) not in (2, 3):
-            ap.error("--center must be x,y or x,y,z")
+            raise ValueError("--center must be x,y or x,y,z")
         center = (float(parts[0]), float(parts[1]),
                   float(parts[2]) if len(parts) == 3 else None)
 
@@ -489,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             include_ids.add(int(value, 0))
         except ValueError:
-            ap.error(f"--include-ref {value!r} is not a form ID")
+            raise ValueError(f"--include-ref {value!r} is not a form ID")
     if include_ids:
         have = {ref.form_id for ref, _form in candidates}
         for ref in esm.refs_by_id.values():
@@ -508,11 +550,13 @@ def main(argv: list[str] | None = None) -> int:
             have.add(ref.form_id)
 
     if not candidates and not (args.include_land or args.include_water):
-        print("error: no renderable references after filtering", file=sys.stderr)
-        return 1
+        raise CellConversionError("no renderable references after filtering")
 
-    # Load each NIF once.
-    model_cache: dict[str, dict] = {}
+    # Load each NIF once.  convert_world.py shares this dict between cells
+    # and bounds it so a whole-world conversion cannot grow without limit.
+    model_cache = getattr(args, "model_cache", None)
+    if model_cache is None:
+        model_cache = {}
     errors: list[str] = []
     unsupported: dict[str, int] = {}
     for _ref, form in candidates:
@@ -529,6 +573,54 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             model_cache[key] = {"error": f"{type(exc).__name__}: {exc}"}
             errors.append(f"{form.model}: {model_cache[key]['error']}")
+
+    def model_triangles(form) -> int:
+        info = model_cache.get(form.model.replace("\\", "/").lower())
+        scene = (info or {}).get("scene")
+        if scene is None:
+            return 0
+        return sum(len(mesh.indices) // 3 for mesh in scene.meshes)
+
+    max_model = getattr(args, "max_model_triangles", 0)
+    if max_model:
+        kept = []
+        for ref, form in candidates:
+            triangles = model_triangles(form)
+            if triangles > max_model:
+                skipped["model budget"] += 1
+                continue
+            kept.append((ref, form))
+        candidates = kept
+
+    max_cell = getattr(args, "max_cell_triangles", 0)
+    if max_cell and candidates:
+        # Keep buildings and other large placed objects before small clutter:
+        # sorting by triangle count alone would erase every house from a dense
+        # cell once the budget runs out.
+        def ref_priority(form) -> tuple[int, int]:
+            model = (form.model or "").lower()
+            if form.signature == "SCOL" or "architecture" in model:
+                # Largest first: a town's houses matter more than its road
+                # segments, and the model cap already removed giant corn/fence
+                # collections.
+                return (0, -model_triangles(form))
+            if form.signature in ("ACTI", "CONT", "TERM", "FURN"):
+                return (1, model_triangles(form))
+            return (2, model_triangles(form))
+
+        candidates.sort(key=lambda item: ref_priority(item[1]))
+        kept = []
+        total = 0
+        for ref, form in candidates:
+            triangles = model_triangles(form)
+            if kept and total + triangles > max_cell:
+                skipped["cell budget"] += 1
+                continue
+            kept.append((ref, form))
+            total += triangles
+        candidates = kept
+        if not candidates:
+            raise CellConversionError("cell triangle budget left no references")
 
     transformed: list[nif_mod.Mesh] = []
     used_refs = 0
@@ -618,10 +710,12 @@ def main(argv: list[str] | None = None) -> int:
                   f"alpha={mesh.material_alpha:.2f}")
 
     if not transformed:
-        print("error: no geometry after filtering", file=sys.stderr)
-        return 1
+        raise CellConversionError("no geometry after filtering")
 
     batches = group_meshes(transformed)
+    hook = getattr(args, "mesh_filter", None)
+    if hook is not None:
+        hook(batches)
     stats = scene_stats(batches)
     print(f"refs: {len(refs)}, used: {used_refs}, batches: {stats['batches']}, "
           f"vertices: {stats['vertices']}, triangles: {stats['triangles']}")
@@ -653,6 +747,13 @@ def main(argv: list[str] | None = None) -> int:
             all_sources = game.all_texture_sources()
         return all_sources.get(raw) or game.read_texture_source(raw)
 
+    texture_cache = getattr(args, "texture_cache", None)
+
+    def texture_output_exists(info: dict) -> bool:
+        rel = info.get("output")
+        return bool(rel and os.path.isfile(
+            os.path.join(out_dir, *rel.split("/"))))
+
     def convert_set(attr: str, max_side: int, fmt: str,
                     report: dict[str, dict], missing: list[str],
                     label: str) -> tuple[int, int]:
@@ -662,6 +763,14 @@ def main(argv: list[str] | None = None) -> int:
             raw = (getattr(batch, attr) or "").replace("\\", "/").lower()
             if not raw or raw in report or raw in missing:
                 continue
+            if texture_cache is not None:
+                cached = texture_cache.get((attr, raw))
+                if cached is not None and texture_output_exists(cached):
+                    report[raw] = cached
+                    total += cached["output_size"]
+                    gpu_total += cached.get("gpu_bytes", cached["output_size"])
+                    print(f"  {label} {raw}: cached {cached['output']}")
+                    continue
             source = texture_source(raw)
             if source is None:
                 missing.append(raw)
@@ -670,6 +779,8 @@ def main(argv: list[str] | None = None) -> int:
                 info = convert_textures.convert_one(
                     source, out_dir, max_side, fmt, True, False, tex3ds, [])
                 report[raw] = info
+                if texture_cache is not None:
+                    texture_cache[(attr, raw)] = info
                 total += info["output_size"]
                 gpu_total += info.get("gpu_bytes", info["output_size"])
                 print(f"  {label} {raw}: {info['width']}x{info['height']} -> "
@@ -706,17 +817,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         eye, yaw, pitch = parse_camera(args.camera, bounds_min, bounds_max)
     except ValueError as exc:
-        ap.error(str(exc))
+        raise ValueError(str(exc))
 
     f3m_size = 0
-    f3m_path = os.path.join(out_dir, "cell.f3m")
-    if not args.dry_run:
-        os.makedirs(out_dir, exist_ok=True)
+    f3m_path = getattr(args, "scene_path", None)
+    if not args.dry_run and getattr(args, "write_scene", True) and f3m_path:
+        os.makedirs(os.path.dirname(os.path.abspath(f3m_path)), exist_ok=True)
         f3m.write_f3m(f3m_path, batches, flip_v=not args.no_flip_v,
                       transparent_last=True)
         f3m_size = os.path.getsize(f3m_path)
-        with open(os.path.join(out_dir, "camera.txt"), "w", encoding="utf-8") as f:
-            f.write(camera_text(eye, yaw, pitch))
+        camera_path = getattr(args, "camera_path", None)
+        if camera_path:
+            os.makedirs(os.path.dirname(os.path.abspath(camera_path)),
+                        exist_ok=True)
+            with open(camera_path, "w", encoding="utf-8") as f:
+                f.write(camera_text(eye, yaw, pitch))
 
     total_texture_bytes = texture_bytes + normal_bytes
     estimate = (stats["vertices"] * 44 + sum(
@@ -778,19 +893,24 @@ def main(argv: list[str] | None = None) -> int:
         "errors": errors,
         "budget": budget,
         "files": {
-            "scene": "cell.f3m",
-            "camera": "camera.txt",
+            "scene": os.path.basename(f3m_path) if f3m_path else None,
+            "camera": (os.path.basename(args.camera_path)
+                       if getattr(args, "camera_path", None) else None),
         },
     }
 
     if not args.dry_run:
-        with open(os.path.join(out_dir, "cell.json"), "w",
-                  encoding="utf-8") as f:
-            json.dump(report, f, indent=1, sort_keys=True)
-        print(f"wrote {f3m_path}: {f3m_size} bytes, "
-              f"{texture_bytes} bytes of textures, "
-              f"{normal_bytes} bytes of normal maps")
-        print(f"camera: eye {eye}, yaw {yaw}, pitch {pitch}")
+        report_path = getattr(args, "report_path", None)
+        if report_path:
+            os.makedirs(os.path.dirname(os.path.abspath(report_path)),
+                        exist_ok=True)
+            with open(report_path, "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=1, sort_keys=True)
+        if getattr(args, "write_scene", True) and f3m_path:
+            print(f"wrote {f3m_path}: {f3m_size} bytes, "
+                  f"{texture_bytes} bytes of textures, "
+                  f"{normal_bytes} bytes of normal maps")
+            print(f"camera: eye {eye}, yaw {yaw}, pitch {pitch}")
         if not budget["ok"]:
             print(f"warning: budget exceeded: {budget}", file=sys.stderr)
     else:
@@ -801,7 +921,7 @@ def main(argv: list[str] | None = None) -> int:
     if errors:
         print(f"warning: {len(errors)} non-fatal errors; see cell.json",
               file=sys.stderr)
-    return 0
+    return CellConversion(report=report, batches=batches)
 
 
 if __name__ == "__main__":

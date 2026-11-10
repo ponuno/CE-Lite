@@ -15,17 +15,32 @@
 #define COLLISION_EPS 0.01f
 #define COLLISION_PASSES 3
 
+/* Stage 5 area mode keeps one G5M scene in the game_data singleton.  M5 world
+ * mode supplies a lookup over its resident cells instead. */
+static const G5mCell* (*s_cell_source)(int gx, int gy);
+
+void collision_set_cell_source(const G5mCell* (*source)(int gx, int gy))
+{
+    s_cell_source = source;
+}
+
+static const G5mCell* find_cell(int gx, int gy)
+{
+    return s_cell_source ? s_cell_source(gx, gy)
+                         : game_data_find_cell(gx, gy);
+}
+
 static const G5mCell* cell_at(float x, float y)
 {
     int gx = (int)floorf(x / 4096.0f);
     int gy = (int)floorf(y / 4096.0f);
-    const G5mCell* cell = game_data_find_cell(gx, gy);
+    const G5mCell* cell = find_cell(gx, gy);
     if (cell) return cell;
     float tmp;
     for (int dx = -1; dx <= 1; ++dx)
         for (int dy = -1; dy <= 1; ++dy)
         {
-            cell = game_data_find_cell(gx + dx, gy + dy);
+            cell = find_cell(gx + dx, gy + dy);
             if (cell && game_data_terrain_height(cell, x, y, &tmp))
                 return cell;
         }
@@ -344,7 +359,7 @@ static bool resolve_floors(float pos[3], float radius, float height)
     for (int dx = -1; dx <= 1; ++dx)
         for (int dy = -1; dy <= 1; ++dy)
         {
-            const G5mCell* cell = game_data_find_cell(gx + dx, gy + dy);
+            const G5mCell* cell = find_cell(gx + dx, gy + dy);
             if (!cell) continue;
             for (int si = 0; si < cell->shape_count; ++si)
             {
@@ -412,7 +427,7 @@ static bool resolve_static(float pos[3], float radius, float height)
         for (int dx = -1; dx <= 1; ++dx)
             for (int dy = -1; dy <= 1; ++dy)
             {
-                const G5mCell* cell = game_data_find_cell(gx + dx, gy + dy);
+                const G5mCell* cell = find_cell(gx + dx, gy + dy);
                 if (!cell) continue;
                 for (int i = 0; i < cell->shape_count; ++i)
                 {

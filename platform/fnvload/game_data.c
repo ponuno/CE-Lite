@@ -306,12 +306,33 @@ bool game_data_load(const char* path)
     return true;
 }
 
+G5mScene* game_data_read_scene(const char* path)
+{
+    if (!game_data_load(path)) return NULL;
+    if (s_scene_count != 1)
+    {
+        plat_log("game: %s: expected 1 scene, got %d\n", path, s_scene_count);
+        game_data_free();
+        return NULL;
+    }
+    G5mScene* scene = s_scenes;
+    s_scenes = NULL;
+    s_scene_count = 0;
+    s_loaded = false;
+    return scene;
+}
+
+void game_data_scene_free(G5mScene* scene)
+{
+    if (!scene) return;
+    free_scene(scene);
+    free(scene);
+}
+
 int game_data_scene_count(void)
 {
     return s_loaded ? s_scene_count : 0;
-}
-
-const G5mScene* game_data_scene(int index)
+}const G5mScene* game_data_scene(int index)
 {
     if (!s_loaded || index < 0 || index >= s_scene_count) return NULL;
     return &s_scenes[index];

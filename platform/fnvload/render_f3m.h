@@ -41,10 +41,12 @@ typedef struct
     u32 index_count;
     F3mVertex* vertices;
     u16* indices;
-    C3D_Tex tex;
+    C3D_Tex* tex;
     bool has_texture;
-    C3D_Tex normal_tex;
+    C3D_Tex* normal_tex;
     bool has_normal;
+    s16 tex_slot;
+    s16 normal_slot;
     bool transparent;
     bool unlit;
     bool alpha_test;
@@ -62,6 +64,8 @@ typedef struct
 typedef struct
 {
     char name[F3M_CELL_NAME];
+    char path[512];
+    u32 version;
     F3mMesh meshes[F3M_MAX_MESHES];
     int mesh_count;
     long offset;
@@ -98,6 +102,15 @@ bool f3m_streaming(void);
 
 bool f3m_load_cell_into(int index, F3mCell* dst);
 void f3m_unload_cell(F3mCell* dst);
+
+/* Stand-alone F3M1 cell files (M5 world conversion): read the header into
+ * ``meta`` and later load its meshes into ``dst`` with f3m_load_cell_into().
+ * Textures are shared through an internal path-keyed cache. */
+bool f3m_load_cell_file(const char* path, const char* asset_root,
+                        F3mCell* meta);
+bool f3m_reload_cell_file(const F3mCell* meta, F3mCell* dst);
+int f3m_texture_cache_count(void);
+void f3m_texture_cache_clear(void);
 
 /* Camera setup shared by the streaming ring and the player.  Angles are in
  * degrees, matching camera.txt and the F3M2 cell metadata. */

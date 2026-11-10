@@ -2,6 +2,44 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
+## Stage 5 M5: per-cell world (2026-11-10)
+
+- `tools/assets/convert_world.py` конвертирует exterior WRLD в
+  `cells/<gx>_<gy>.f3m` (F3M1) + `.game` (G5M1), `lod/<bx>_<by>.f3m`
+  и `world.idx` (`W5M1`, writer/reader — `world_index.py`). ESM и BSA
+  открываются один раз, модели/текстуры кэшируются между ячейками;
+  `_world_cache.json` пропускает неизменившиеся ячейки, `--rebuild` —
+  форсирует. Terrain-швы сглаживаются по соседним `LAND` без хранения
+  всех мешей (`TerrainEdges`).
+- Runtime: `world.c/.h` читает индекс, держит плюс-образный ring из
+  5 ячеек и один LOD-блок, выгружает дальние до загрузки новых.
+  `render_f3m` получил `f3m_load_cell_file`/`f3m_reload_cell_file` и
+  path-keyed texture cache с refcount (общий для всех resident-ячеек).
+  `game_data_read_scene`/`game_data_scene_free` дают per-cell G5M без
+  глобального singleton; `collision_set_cell_source` направляет
+  коллизию в resident-ячейки.
+- Режим: `sdmc:/3ds/fnv/worldonly.txt` (пустой — каталог по умолчанию,
+  строка с `/` — свой путь) запускает free-fly `world_run.c`.
+  `spawn.txt` — `x y z yaw_deg [pitch_deg]`; `autoplay.txt` `look`
+  стоит и вращается, иначе летит вперёд (1800 кадров).
+- Проверено в Azahar (сборка `2026-11-10T02:08:42Z-86f517d0b697`):
+  Goodsprings 30 ячеек (`--region=-20,-2,-15,2`), 16 LOD-блоков,
+  ~19 МиБ на SD, 5 resident + 1 LOD, 28–31 текстура, linear free
+  **2,0–2,5 МиБ**, ~23 FPS при 400% CPU; финальный прогон — 1800 кадров,
+  `world: flew 1800 frames`, без падений. Дома (SCOL
+  `SCOLgsDocHouse02`) и дороги рисуются.
+- Ограничение: ячейка грузится целиком, а `--max-cell-triangles`
+  (по умолчанию 20 000) отбрасывает часть объектов в плотных ячейках.
+  Приоритет: SCOL/architecture (дома) → ACTI/CONT/TERM/FURN → декор;
+  `--max-model-triangles` (40 000) отсекает гигантские SCOL (кукуруза,
+  заборы). Следующий шаг — разделить terrain/props или резать props на
+  под-чанки, чтобы держать все объекты при 1,5–2 МиБ запаса.
+- Тесты: `python -B -m unittest discover -s tools/assets -p 'test_*.py'`
+  — 86 тестов, включая `test_world_index.py` и `test_world_convert.py`.
+- Опции: `convert_world.py --dry-run` перечисляет ячейки;
+  `--cell-reports` пишет JSON на ячейку; `--no-normal-maps`,
+  `--max-texture 64`, `--lod-max-texture 64` — рабочий бюджет для 3DS.
+
 ## Stage 5 M1/M2 (2026-11-10, играбельный terrain-срез)
 
 - `esm.py` читает `REFR.XTEL` (`RefInfo.teleport`: form ID, позиция,

@@ -34,6 +34,73 @@ static C3D_LightEnv s_light_env;
 static C3D_Light s_light;
 static C3D_LightLut s_lut;
 
+/* Path-keyed texture cache shared by every resident cell.  A streamed world
+ * repeats the same wall/terrain textures in neighbouring cells; importing a
+ * .t3x once keeps the linear heap flat and avoids SD reads on every swap. */
+#define F3M_TEX_CACHE_MAX 256
+typedef struct
+{
+    char key[512];
+    C3D_Tex* tex;
+    Tex3DS_Texture t3x;
+    int refs;
+    bool failed;
+} F3mTexEntry;
+static F3mTexEntry s_tex_cache[F3M_TEX_CACHE_MAX];
+static int s_tex_cache_count;
+
+static void release_texture_slot(int slot)
+{
+    if (slot < 0 || slot >= s_tex_cache_count) return;
+    F3mTexEntry* entry = &s_tex_cache[slot];
+    if (entry->refs > 0) --entry->refs;
+}
+
+int f3m_texture_cache_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_tex_cache_count; ++i)
+        if (s_tex_cache[i].t3x && !s_tex_cache[i].failed) ++n;
+    return n;
+}
+
+static void free_texture_entry(F3mTexEntry* entry)
+{
+    if (entry->t3x) Tex3DS_TextureFree(entry->t3x);
+    if (entry->tex) { C3D_TexDelete(entry->tex); free(entry->tex); }
+    memset(entry, 0, sizeof *entry);
+}
+
+void f3m_texture_cache_clear(void)
+{
+    for (int i = 0; i < s_tex_cache_count; ++i)
+        free_texture_entry(&s_tex_cache[i]);
+    s_tex_cache_count = 0;
+}
+
+/* Reuse a slot whose last user was unloaded; keep every texture still
+ * referenced by a resident cell. */
+static int alloc_texture_slot(void)
+{
+    if (s_tex_cache_count < F3M_TEX_CACHE_MAX)
+        return s_tex_cache_count++;
+    for (int i = 0; i < s_tex_cache_count; ++i)
+        if (s_tex_cache[i].refs == 0)
+        {
+            free_texture_entry(&s_tex_cache[i]);
+            return i;
+        }
+    return -1;
+}
+
+static int find_texture(const char* key)
+{
+    for (int i = 0; i < s_tex_cache_count; ++i)
+        if (!strcmp(s_tex_cache[i].key, key)) return i;
+    return -1;
+}
+
+
 static bool read_exact(FILE* f, void* out, size_t size)
 {
     return fread(out, 1, size, f) == size;
@@ -62,29 +129,66 @@ static bool read_camera(const char* asset_root, float eye[3], float* yaw,
 }
 
 static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
-                                   C3D_Tex* tex, bool* has)
+                                   C3D_Tex** tex, bool* has, s16* slot_out)
 {
     *has = false;
+    *tex = NULL;
+    *slot_out = -1;
     char full[512];
     snprintf(full, sizeof full, "%s%s", asset_root, rel);
+    int slot = find_texture(full);
+    if (slot >= 0)
+    {
+        F3mTexEntry* entry = &s_tex_cache[slot];
+        if (entry->failed || !entry->tex) return NULL;
+        ++entry->refs;
+        *tex = entry->tex;
+        *has = true;
+        *slot_out = (s16)slot;
+        return entry->t3x;
+    }
+    if (s_tex_cache_count >= F3M_TEX_CACHE_MAX)
+    {
+        int reused = alloc_texture_slot();
+        if (reused < 0)
+        {
+            plat_log("render: texture cache full (%d in use), dropping %s\n",
+                     s_tex_cache_count, full);
+            return NULL;
+        }
+        slot = reused;
+    }
+    else
+        slot = s_tex_cache_count++;
+    F3mTexEntry* entry = &s_tex_cache[slot];
+    memset(entry, 0, sizeof *entry);
+    snprintf(entry->key, sizeof entry->key, "%s", full);
+    entry->tex = (C3D_Tex*)calloc(1, sizeof(C3D_Tex));
+    if (!entry->tex) return NULL;
     FILE* tf = fopen(full, "rb");
     if (!tf)
     {
         plat_log("render: texture missing: %s\n", full);
+        entry->failed = true;
         return NULL;
     }
-    Tex3DS_Texture t3x = Tex3DS_TextureImportStdio(tf, tex, NULL, false);
+    Tex3DS_Texture t3x = Tex3DS_TextureImportStdio(tf, entry->tex, NULL, false);
     fclose(tf);
     if (!t3x)
     {
         plat_log("render: texture import failed: %s\n", full);
+        entry->failed = true;
         return NULL;
     }
+    entry->t3x = t3x;
+    entry->refs = 1;
+    *tex = entry->tex;
     *has = true;
-    C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
-    C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
+    *slot_out = (s16)slot;
+    C3D_TexSetFilter(entry->tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetFilterMipmap(entry->tex, GPU_LINEAR);
     /* Terrain/water UVs tile across cells; Gamebryo textures wrap by default. */
-    C3D_TexSetWrap(tex, GPU_REPEAT, GPU_REPEAT);
+    C3D_TexSetWrap(entry->tex, GPU_REPEAT, GPU_REPEAT);
     return t3x;
 }
 
@@ -128,6 +232,8 @@ static bool load_mesh(FILE* f, F3mMesh* m, const char* asset_root,
 {
     u32 tex_len, normal_len = 0, flags = 0;
     float color[4];
+    m->tex_slot = -1;
+    m->normal_slot = -1;
     if (!read_exact(f, &m->vertex_count, 4) ||
         !read_exact(f, &m->index_count, 4) ||
         !read_exact(f, color, sizeof color))
@@ -245,10 +351,10 @@ static bool load_mesh(FILE* f, F3mMesh* m, const char* asset_root,
 
     if (texpath)
         m->tex3ds = load_texture(asset_root, texpath, &m->tex,
-                                 &m->has_texture);
+                                 &m->has_texture, &m->tex_slot);
     if (nrmpath)
         m->normal_tex3ds = load_texture(asset_root, nrmpath, &m->normal_tex,
-                                        &m->has_normal);
+                                        &m->has_normal, &m->normal_slot);
     free(texpath);
     free(nrmpath);
 
@@ -263,19 +369,29 @@ static bool load_mesh(FILE* f, F3mMesh* m, const char* asset_root,
     return true;
 }
 
+static void init_cell_slots(F3mCell* c)
+{
+    for (int i = 0; i < F3M_MAX_MESHES; ++i)
+    {
+        c->meshes[i].tex_slot = -1;
+        c->meshes[i].normal_slot = -1;
+    }
+}
+
 static void free_meshes(F3mCell* c)
 {
     for (int i = 0; i < F3M_MAX_MESHES; ++i)
     {
         F3mMesh* m = &c->meshes[i];
-        if (m->tex3ds) Tex3DS_TextureFree(m->tex3ds);
-        if (m->has_texture) C3D_TexDelete(&m->tex);
-        if (m->normal_tex3ds) Tex3DS_TextureFree(m->normal_tex3ds);
-        if (m->has_normal) C3D_TexDelete(&m->normal_tex);
+        if (m->tex_slot >= 0) release_texture_slot(m->tex_slot);
+        if (m->normal_slot >= 0) release_texture_slot(m->normal_slot);
+        m->tex_slot = -1;
+        m->normal_slot = -1;
         if (m->vertices) linearFree(m->vertices);
         if (m->indices) linearFree(m->indices);
     }
     memset(c->meshes, 0, sizeof c->meshes);
+    init_cell_slots(c);
     c->mesh_count = 0;
 }
 
@@ -309,6 +425,7 @@ static bool load_f3m1(FILE* f, const char* path)
     u32 version, count;
     F3mCell* c = &s_cells[0];
     memset(c, 0, sizeof *c);
+    init_cell_slots(c);
     snprintf(c->name, sizeof c->name, "cell");
     if (!read_exact(f, magic, 4) || memcmp(magic, "F3M1", 4) ||
         !read_exact(f, &version, 4) || (version != 1 && version != 2) ||
@@ -322,6 +439,8 @@ static bool load_f3m1(FILE* f, const char* path)
     s_version = version;
     c->offset = ftell(f);
     c->mesh_count = (int)count;
+    c->version = version;
+    snprintf(c->path, sizeof c->path, "%s", path);
     s_streaming = false;
     float eye[3], yaw, pitch;
     if (read_camera(s_asset_root, eye, &yaw, &pitch))
@@ -352,6 +471,7 @@ static bool load_f3m2(FILE* f, const char* path)
     {
         F3mCell* c = &s_cells[ci];
         memset(c, 0, sizeof *c);
+        init_cell_slots(c);
         u32 name_len, mesh_count;
         float min[3], max[3], eye[3], yaw, pitch;
         if (!read_exact(f, &name_len, 4) ||
@@ -378,6 +498,8 @@ static bool load_f3m2(FILE* f, const char* path)
         c->has_camera = true;
         c->mesh_count = (int)mesh_count;
         c->offset = ftell(f);
+        c->version = version;
+        snprintf(c->path, sizeof c->path, "%s", path);
         for (u32 mi = 0; mi < mesh_count; ++mi)
         {
             if (!skip_mesh(f))
@@ -441,11 +563,94 @@ bool f3m_streaming(void)
     return s_streaming;
 }
 
+/* Read a stand-alone F3M1 header into ``meta``.  The file is one cell, so the
+ * mesh data starts right after the header; f3m_load_cell_into() reopens it. */
+bool f3m_load_cell_file(const char* path, const char* asset_root,
+                        F3mCell* meta)
+{
+    if (!meta || !path) return false;
+    memset(meta, 0, sizeof *meta);
+    init_cell_slots(meta);
+    FILE* f = fopen(path, "rb");
+    if (!f)
+    {
+        plat_log("render: cannot open cell %s\n", path);
+        return false;
+    }
+    char magic[4];
+    u32 version, count;
+    if (!read_exact(f, magic, 4) || memcmp(magic, "F3M1", 4) ||
+        !read_exact(f, &version, 4) || (version != 1 && version != 2) ||
+        !read_exact(f, &count, 4) || count > F3M_MAX_MESHES ||
+        !read_exact(f, meta->min, sizeof meta->min) ||
+        !read_exact(f, meta->max, sizeof meta->max))
+    {
+        plat_log("render: %s is not a valid F3M1 cell\n", path);
+        fclose(f);
+        return false;
+    }
+    s_version = version;
+    meta->version = version;
+    meta->mesh_count = (int)count;
+    meta->offset = ftell(f);
+    meta->is_cell = true;
+    snprintf(meta->name, sizeof meta->name, "cell");
+    snprintf(meta->path, sizeof meta->path, "%s", path);
+    snprintf(s_asset_root, sizeof s_asset_root, "%s", asset_root);
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (!skip_mesh(f)) { fclose(f); return false; }
+    }
+    meta->size = ftell(f) - meta->offset;
+    fclose(f);
+    return count > 0;
+}
+
+bool f3m_reload_cell_file(const F3mCell* meta, F3mCell* dst)
+{
+    if (!meta || !dst) return false;
+    f3m_unload_cell(dst);
+    snprintf(dst->name, sizeof dst->name, "%s", meta->name);
+    memcpy(dst->min, meta->min, sizeof dst->min);
+    memcpy(dst->max, meta->max, sizeof dst->max);
+    dst->offset = meta->offset;
+    dst->size = meta->size;
+    dst->mesh_count = meta->mesh_count;
+    dst->version = meta->version;
+    snprintf(dst->path, sizeof dst->path, "%s", meta->path);
+    dst->is_cell = true;
+    s_version = meta->version ? meta->version : s_version;
+    FILE* f = fopen(meta->path, "rb");
+    if (!f)
+    {
+        plat_log("render: cannot reopen %s\n", meta->path);
+        return false;
+    }
+    if (fseek(f, dst->offset, SEEK_SET) != 0) { fclose(f); return false; }
+    for (int i = 0; i < dst->mesh_count; ++i)
+    {
+        if (!load_mesh(f, &dst->meshes[i], s_asset_root, dst->name, i))
+        {
+            plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
+                     dst->name, i, (unsigned)linearSpaceFree());
+            fclose(f);
+            f3m_unload_cell(dst);
+            return false;
+        }
+    }
+    fclose(f);
+    dst->loaded = true;
+    for (int i = 0; i < 3; ++i)
+        dst->center[i] = (dst->min[i] + dst->max[i]) * 0.5f;
+    return true;
+}
+
 void f3m_unload_cell(F3mCell* c)
 {
     if (!c) return;
     free_meshes(c);
     memset(c, 0, sizeof *c);
+    init_cell_slots(c);
 }
 
 /* Load one cell's geometry into ``dst``.  The metadata stays in s_cells so
@@ -469,15 +674,19 @@ bool f3m_load_cell_into(int index, F3mCell* dst)
     dst->offset = src->offset;
     dst->size = src->size;
     dst->mesh_count = src->mesh_count;
+    dst->version = src->version;
+    snprintf(dst->path, sizeof dst->path, "%s", src->path);
     dst->grid_x = src->grid_x;
     dst->grid_y = src->grid_y;
     dst->is_cell = src->is_cell;
     dst->is_lod = src->is_lod;
 
-    FILE* f = fopen(s_scene_path, "rb");
+    const char* path = src->path[0] ? src->path : s_scene_path;
+    s_version = src->version ? src->version : s_version;
+    FILE* f = fopen(path, "rb");
     if (!f)
     {
-        plat_log("render: cannot reopen %s\n", s_scene_path);
+        plat_log("render: cannot reopen %s\n", path);
         return false;
     }
     if (fseek(f, dst->offset, SEEK_SET) != 0)
@@ -660,7 +869,7 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
         {
             C3D_LightEnvBumpMode(&s_light_env, m->has_normal
                                  ? GPU_BUMP_AS_BUMP : GPU_BUMP_NOT_USED);
-            if (m->has_normal) C3D_TexBind(1, &m->normal_tex);
+            if (m->has_normal) C3D_TexBind(1, m->normal_tex);
         }
 
         u32 alpha = (u32)(m->alpha * 255.0f);
@@ -692,7 +901,7 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
                           GPU_CONSTANT, 0);
             C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
         }
-        if (m->has_texture) C3D_TexBind(0, &m->tex);
+        if (m->has_texture) C3D_TexBind(0, m->tex);
 
         if (transparent)
         {

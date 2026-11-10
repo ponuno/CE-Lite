@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""Convert a whole exterior worldspace into per-cell F3M/G5M files (stage 5 M5).
+
+Unlike ``convert_area.py``, which merges a small area into one F3M2 and runs
+``convert_cell.py`` in a separate process per cell, this tool keeps the ESM and
+the BSA index open and converts cells one by one:
+
+    <out>/
+        world.idx                  # W5M1 index (grid, bounds, spawn, LOD)
+        cells/<gx>_<gy>.f3m        # F3M1, one exterior cell
+        cells/<gx>_<gy>.game       # G5M1 sidecar (terrain, doors, collision)
+        lod/<bx>_<by>.f3m          # one baked level-4 terrain LOD block
+        textures/...               # shared, deduplicated t3x files
+        world_report.json          # counters, missing assets, budgets
+
+Per-cell output makes the runtime independent of the total world size: it
+opens only the files around the player.  Terrain edge blending is computed
+from the neighbouring LAND records instead of averaging in memory, so a cell
+can be written and released immediately.
+
+Examples::
+
+    py -3 tools/assets/convert_world.py --game "D:/.../Fallout New Vegas enplczru" \\
+        --region -4,-3,3,4 --out D:/fnv-world --max-texture 64 --no-lod
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import math
+import os
+import struct
+import sys
+from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import convert_area
+import convert_cell
+import convert_textures
+import esm as esm_mod
+import f3m
+import game_data
+import nif as nif_mod
+import world_index
+from gamefs import GameFiles
+
+CELL_SIZE = esm_mod.CELL_SIZE
+GRID = game_data.TERRAIN_GRID
+SPAN = GRID - 1
+CACHE_NAME = "_world_cache.json"
+TEXTURE_CACHE_NAME = "_textures.json"
+
+
+def host_path(value: str | None) -> str | None:
+    if value is None:
+        return None
+    # MSYS/cygwin paths such as /d/games/... map to D:/games/...
+    if len(value) >= 3 and value[0] == "/" and value[2] == "/":
+        value = value[1].upper() + ":" + value[2:]
+    return os.path.expanduser(value)
+
+
+def parse_region(value: str | None):
+    if not value:
+        return None
+    parts = [p for p in value.replace(",", " ").split() if p]
+    if len(parts) != 4:
+        raise ValueError("--region must be x0,y0,x1,y1 (cell grid)")
+    x0, y0, x1, y1 = (int(p) for p in parts)
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def read_f3m_bounds(path: str):
+    """Read only the F3M1 header bounds (no geometry)."""
+    with open(path, "rb") as f:
+        head = f.read(f3m.SCENE_HEADER.size)
+    magic, _version, _count, *rest = f3m.SCENE_HEADER.unpack_from(head, 0)
+    if magic != f3m.MAGIC:
+        raise f3m.F3MError(f"{path}: not an F3M1 file")
+    return rest[:3], rest[3:]
+
+
+def cell_key(gx: int, gy: int) -> str:
+    return f"{gx}_{gy}"
+
+
+def cell_paths(out: str, gx: int, gy: int):
+    base = os.path.join(out, "cells", cell_key(gx, gy))
+    return base + ".f3m", base + ".game", base + ".json"
+
+
+def lod_path(out: str, bx: int, by: int) -> str:
+    return os.path.join(out, "lod", f"{bx}_{by}.f3m")
+
+
+# ---- terrain edges ----------------------------------------------------------
+
+class TerrainEdges:
+    """Average shared terrain vertices using the neighbouring LAND records.
+
+    ``convert_area.blend_terrain_edges`` keeps every converted terrain mesh in
+    memory.  A world conversion cannot do that, so this helper samples the
+    same 33x33 grids on demand.  The result is identical: each shared vertex
+    gets the mean of every incident cell that has LAND.
+    """
+
+    def __init__(self, esm: esm_mod.EsmFile, world_id: int | None):
+        self.esm = esm
+        self.cells = {}
+        for cell in esm.exterior_cells(world_id):
+            if cell.has_grid:
+                self.cells[(cell.grid_x, cell.grid_y)] = cell
+        self._heights: dict[tuple[int, int], list[float] | None] = {}
+
+    def heights(self, gx: int, gy: int):
+        key = (gx, gy)
+        if key not in self._heights:
+            cell = self.cells.get(key)
+            land = self.esm.land(cell) if cell is not None else None
+            self._heights[key] = list(land.heights) if land and land.has_heights \
+                else None
+        return self._heights[key]
+
+    def sample(self, gx: int, gy: int, ix: int, iy: int):
+        heights = self.heights(gx, gy)
+        if heights is None or not (0 <= ix < GRID and 0 <= iy < GRID):
+            return None
+        return heights[iy * GRID + ix]
+
+    def blend(self, mesh, cell) -> int:
+        gx, gy = cell.grid_x, cell.grid_y
+        changed = 0
+        for iy in range(GRID):
+            edge_y = iy == 0 or iy == SPAN
+            for ix in range(GRID):
+                if ix not in (0, SPAN) and not edge_y:
+                    continue
+                key_x = gx * SPAN + ix
+                key_y = gy * SPAN + iy
+                xs = [gx] if 0 < ix < SPAN else (
+                    [gx, gx - 1] if ix == 0 else [gx, gx + 1])
+                ys = [gy] if 0 < iy < SPAN else (
+                    [gy, gy - 1] if iy == 0 else [gy, gy - 1 + 2])
+                values = []
+                for cx in xs:
+                    lx = key_x - cx * SPAN
+                    if not 0 <= lx < GRID:
+                        continue
+                    for cy in ys:
+                        ly = key_y - cy * SPAN
+                        if not 0 <= ly < GRID:
+                            continue
+                        z = self.sample(cx, cy, lx, ly)
+                        if z is not None:
+                            values.append(z)
+                if len(values) < 2:
+                    continue
+                z = sum(values) / len(values)
+                old = mesh.vertices[iy * GRID + ix]
+                mesh.vertices[iy * GRID + ix] = (old[0], old[1], z)
+                changed += 1
+        if changed:
+            convert_area._terrain_normals(mesh)
+        return changed
+
+
+# ---- per-cell options -------------------------------------------------------
+
+def base_options(args) -> SimpleNamespace:
+    return SimpleNamespace(
+        max_texture=args.max_texture,
+        max_normal=args.max_normal,
+        max_refs=args.max_refs,
+        max_model_triangles=args.max_model_triangles,
+        max_cell_triangles=args.max_cell_triangles,
+        include_ref=[],
+        signatures=args.signatures,
+        radius=0.0,
+        center=None,
+        camera="auto",
+        skip_transparent=False,
+        skip_unlit=False,
+        no_normal_maps=args.no_normal_maps,
+        no_textures=args.no_textures,
+        no_flip_v=False,
+        dry_run=False,
+        write_scene=True,
+        scene_path=None,
+        camera_path=None,
+        report_path=None,
+        model_cache={},
+        texture_cache={},
+        mesh_filter=None,
+    )
+
+
+def cell_options(args, base, out: str, gx: int, gy: int, edges: TerrainEdges):
+    opts = SimpleNamespace(**vars(base))
+    scene_path, game_path, report_path = cell_paths(out, gx, gy)
+    opts.scene_path = scene_path
+    opts.camera_path = None
+    opts.report_path = report_path if args.cell_reports else None
+    opts.include_land = not args.no_land
+    opts.include_water = not args.no_water
+    opts.land_uv = args.land_uv
+    opts.water_uv = args.water_uv
+    opts.water_alpha = args.water_alpha
+    opts.flip_v = True
+
+    def mesh_filter(meshes):
+        for mesh in meshes:
+            if getattr(mesh, "terrain", False):
+                edges.blend(mesh, SimpleNamespace(grid_x=gx, grid_y=gy))
+
+    opts.mesh_filter = mesh_filter
+    return opts
+
+
+# ---- per-cell game data -----------------------------------------------------
+
+def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
+                    refs, collision_cache, game: GameFiles,
+                    no_collision: bool, no_doors: bool,
+                    shape_stats: dict) -> game_data.GameScene:
+    gx = cell.grid_x
+    gy = cell.grid_y
+    game_cell = game_data.GameCell(form_id=cell.form_id, gx=gx, gy=gy)
+    for mesh in converted.batches:
+        terrain = game_data.terrain_from_mesh(mesh)
+        if terrain is not None:
+            game_cell.terrain = terrain
+            game_cell.flags |= game_data.CELL_HAS_TERRAIN
+            break
+
+    if not no_collision:
+        for ref in refs:
+            form = esm.form(ref.base_id)
+            if form is None or not form.model or form.is_actor:
+                continue
+            if form.signature == "DOOR":
+                continue
+            model_key = form.model.replace("\\", "/").lower()
+            shapes = collision_cache.get(model_key)
+            if shapes is None:
+                try:
+                    data, _archive, _resolved = game.read_model(form.model)
+                    shapes = nif_mod.NifFile(data).collision_shapes()
+                except Exception:
+                    shapes = []
+                collision_cache[model_key] = shapes
+            if not shapes:
+                continue
+            before = len(game_cell.shapes)
+            convert_area.append_collision_shapes(game_cell, ref, shapes)
+            added = len(game_cell.shapes) - before
+            shape_stats["shapes"] += added
+            shape_stats["triangles"] += sum(
+                len(shape.indices) // 3
+                for shape in game_cell.shapes[before:])
+
+    if not no_doors:
+        for ref in refs:
+            if ref.teleport is None:
+                continue
+            form = esm.form(ref.base_id)
+            if form is None or form.signature != "DOOR":
+                continue
+            dest = esm.ref(ref.teleport.dest_id)
+            dest_cell = esm.cell_of_ref(dest) if dest is not None else None
+            same_cell = dest_cell is not None and \
+                dest_cell.form_id == cell.form_id
+            game_cell.doors.append(game_data.GameDoor(
+                form_id=ref.form_id,
+                pos=(ref.x, ref.y, ref.z),
+                yaw=ref.rz,
+                aabb=game_data.door_aabb((ref.x, ref.y, ref.z), ref.rz),
+                dest_scene=0 if same_cell else -1,
+                dest_cell=0 if same_cell else -1,
+                dest_pos=(ref.teleport.x, ref.teleport.y, ref.teleport.z),
+                dest_yaw=ref.teleport.rz,
+            ))
+
+    flags = game_data.SCENE_EXTERIOR
+    if cell.water_height is not None:
+        flags |= game_data.SCENE_HAS_WATER
+    scene = game_data.GameScene(form_id=cell.form_id, grid_x=gx, grid_y=gy,
+                                flags=flags)
+    scene.water_height = cell.water_height if cell.water_height is not None \
+        else 0.0
+    scene.spawn = tuple(spawn)
+    scene.spawn_yaw = float(spawn_yaw)
+    scene.cells = [game_cell]
+    return scene
+
+
+GAME = None
+
+
+# ---- spawn ------------------------------------------------------------------ ------------------------------------------------------------------
+
+def find_spawn(esm: esm_mod.EsmFile, cells, override: str | None):
+    if override:
+        return convert_area.parse_spawn(override)
+    for cell in cells:
+        for ref in esm.refs(cell):
+            form = esm.form(ref.base_id)
+            edid = (form.edid or "").lower() if form else ""
+            if "playerstart" in edid:
+                return [ref.x, ref.y, ref.z + 32.0], ref.rz
+    for cell in cells:
+        land = esm.land(cell)
+        if land is not None and land.has_heights:
+            x = (cell.grid_x + 0.5) * CELL_SIZE
+            y = (cell.grid_y + 0.5) * CELL_SIZE
+            return [x, y, land.heights[16 * GRID + 16] + 32.0], 0.0
+    if cells:
+        cell = cells[0]
+        return [(cell.grid_x + 0.5) * CELL_SIZE,
+                (cell.grid_y + 0.5) * CELL_SIZE, 0.0], 0.0
+    return [0.0, 0.0, 0.0], 0.0
+
+
+# ---- caching ----------------------------------------------------------------
+
+def load_json(path: str):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_json(path: str, data) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+
+
+def conversion_signature(esm_path: str, args) -> str:
+    st = os.stat(esm_path)
+    return json.dumps({
+        "esm": [os.path.abspath(esm_path), st.st_size, int(st.st_mtime)],
+        "max_texture": args.max_texture,
+        "max_normal": args.max_normal,
+        "max_model_triangles": args.max_model_triangles,
+        "max_cell_triangles": args.max_cell_triangles,
+        "signatures": args.signatures,
+        "no_land": args.no_land,
+        "no_water": args.no_water,
+        "no_normal_maps": args.no_normal_maps,
+        "no_textures": args.no_textures,
+    }, sort_keys=True)
+
+
+def load_texture_cache(path: str, settings: dict, out: str) -> dict:
+    data = load_json(path)
+    if not data or data.get("settings") != settings:
+        return {}
+    cache = {}
+    for attr, entries in data.get("textures", {}).items():
+        for raw, info in entries.items():
+            rel = info.get("output")
+            if rel and os.path.isfile(os.path.join(out, *rel.split("/"))):
+                cache[(attr, raw)] = info
+    return cache
+
+
+def save_texture_cache(path: str, cache: dict, settings: dict) -> None:
+    textures = {"texture": {}, "normal_texture": {}}
+    for (attr, raw), info in cache.items():
+        textures.setdefault(attr, {})[raw] = info
+    save_json(path, {"settings": settings, "textures": textures})
+
+
+# ---- main -------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    global GAME
+    ap = argparse.ArgumentParser(
+        description="Convert a whole exterior worldspace into per-cell scenes "
+                    "(stage 5 M5).")
+    ap.add_argument("--game", required=True,
+                    help="game root (contains Data/) or the Data folder")
+    ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument("--esm", default=None,
+                    help="master file (default: <game>/Data/FalloutNV.esm)")
+    ap.add_argument("--world", default=None,
+                    help="worldspace EDID/FormID (default: inferred)")
+    ap.add_argument("--region", default=None,
+                    help="cell-grid rectangle x0,y0,x1,y1 (inclusive); "
+                         "default: the whole worldspace")
+    ap.add_argument("--max-cells", type=int, default=0,
+                    help="stop after this many cells (0 = all)")
+    ap.add_argument("--max-texture", type=int, default=64,
+                    help="largest diffuse texture side (default 64)")
+    ap.add_argument("--max-normal", type=int, default=32,
+                    help="largest normal-map side (default 32)")
+    ap.add_argument("--max-refs", type=int, default=0,
+                    help="per-cell reference cap (0 = all)")
+    ap.add_argument("--max-model-triangles", type=int, default=40000,
+                    help="skip single models above this triangle count "
+                         "(default 40000)")
+    ap.add_argument("--max-cell-triangles", type=int, default=20000,
+                    help="stop adding references after this many model "
+                         "triangles per cell (default 20000)")
+    ap.add_argument("--signatures", default=None,
+                    help="comma-separated base-form signatures (default: any "
+                         "form with a model)")
+    ap.add_argument("--spawn", default=None,
+                    help="world spawn x,y,z[,yaw_deg] (feet position)")
+    ap.add_argument("--no-land", action="store_true",
+                    help="do not add terrain meshes or terrain heights")
+    ap.add_argument("--land-uv", type=float, default=16.0)
+    ap.add_argument("--no-water", action="store_true",
+                    help="do not add XCLW water planes")
+    ap.add_argument("--water-uv", type=float, default=4.0)
+    ap.add_argument("--water-alpha", type=float, default=None)
+    ap.add_argument("--no-normal-maps", action="store_true")
+    ap.add_argument("--no-textures", action="store_true")
+    ap.add_argument("--no-collision", action="store_true",
+                    help="do not write bhk collision shapes")
+    ap.add_argument("--no-doors", action="store_true",
+                    help="do not write REFR.XTEL door links")
+    ap.add_argument("--no-lod", action="store_true",
+                    help="do not build baked level-4 terrain LOD")
+    ap.add_argument("--lod-rings", type=int, default=1,
+                    help="LOD block rings around the converted cells (default 1)")
+    ap.add_argument("--lod-max-blocks", type=int, default=0,
+                    help="at most this many LOD blocks (0 = all)")
+    ap.add_argument("--lod-max-texture", type=int, default=64)
+    ap.add_argument("--lod-z-offset", type=float, default=16.0)
+    ap.add_argument("--cell-reports", action="store_true",
+                    help="write cells/<gx>_<gy>.json as well")
+    ap.add_argument("--model-cache", type=int, default=512,
+                    help="keep at most this many parsed NIF scenes in RAM "
+                         "(default 512)")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="reconvert cells even if the cache matches")
+    ap.add_argument("--no-reuse-textures", action="store_true",
+                    help="reconvert t3x textures even if _textures.json matches")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="list cells and exit without writing")
+    args = ap.parse_args(argv)
+
+    game_dir = host_path(args.game)
+    out = host_path(args.out)
+    esm_path = host_path(args.esm) if args.esm else os.path.join(
+        game_dir, "Data", "FalloutNV.esm")
+    if not os.path.isfile(esm_path):
+        ap.error(f"ESM not found: {esm_path}")
+    region = parse_region(args.region)
+
+    print(f"ESM: {esm_path}")
+    esm = esm_mod.EsmFile(esm_path)
+    world_id = esm.find_world(args.world) if args.world else None
+    if args.world and world_id is None:
+        ap.error(f"worldspace {args.world!r} not found")
+    if world_id is None:
+        world_id = esm.world_by_edid("WastelandNV")
+    if world_id is None:
+        counts: dict[int, int] = {}
+        for cell in esm.exterior_cells():
+            if cell.world_id is not None:
+                counts[cell.world_id] = counts.get(cell.world_id, 0) + 1
+        world_id = max(counts, key=counts.get) if counts else None
+        if world_id is None:
+            ap.error("ESM has no worldspaces")
+
+    all_cells = sorted(esm.exterior_cells(world_id),
+                       key=lambda c: (c.grid_y, c.grid_x))
+    cells = all_cells
+    if region:
+        x0, y0, x1, y1 = region
+        cells = [c for c in cells
+                 if x0 <= c.grid_x <= x1 and y0 <= c.grid_y <= y1]
+    if args.max_cells and len(cells) > args.max_cells:
+        cells = cells[:args.max_cells]
+    if not cells:
+        ap.error("no exterior cells in the selected region")
+    world_name = esm.worlds.get(world_id, f"0x{world_id:08X}")
+    print(f"world: {world_name} (0x{world_id:08X}), cells: {len(cells)}")
+    if region:
+        print(f"region: {region[0]},{region[1]} .. {region[2]},{region[3]}")
+
+    # Count what will actually produce files (terrain, water or a model).
+    simple_refs = []
+    for cell in cells:
+        simple_refs.append((cell, esm.refs(cell)))
+    useful = [(cell, refs) for cell, refs in simple_refs
+              if refs or esm.land(cell) is not None or
+              cell.water_height is not None]
+    skipped_empty = len(cells) - len(useful)
+    print(f"cells with content: {len(useful)} (empty skipped: {skipped_empty})")
+    if args.dry_run:
+        for cell, refs in useful:
+            print(f"  {cell.grid_x:5d},{cell.grid_y:5d}  0x{cell.form_id:08X} "
+                  f"{cell.edid or '':32} refs {len(refs)}")
+        print("dry run: nothing written")
+        return 0
+
+    os.makedirs(os.path.join(out, "cells"), exist_ok=True)
+    os.makedirs(os.path.join(out, "lod"), exist_ok=True)
+    os.makedirs(os.path.join(out, "textures"), exist_ok=True)
+
+    print("indexing game files")
+    GAME = GameFiles(game_dir)
+    for warning in GAME.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+
+    print("indexing references by cell")
+    refs_by_grid: dict[tuple[int, int], list] = {}
+    for ref in esm.refs_by_id.values():
+        gx = math.floor(ref.x / CELL_SIZE)
+        gy = math.floor(ref.y / CELL_SIZE)
+        refs_by_grid.setdefault((gx, gy), []).append(ref)
+
+    spawn_pos, spawn_yaw = find_spawn(esm, [c for c, _r in useful],
+                                      args.spawn)
+    print(f"spawn: {spawn_pos} yaw {spawn_yaw:.3f}")
+
+    sig = conversion_signature(esm_path, args)
+    cache_path = os.path.join(out, CACHE_NAME)
+    cache = load_json(cache_path) or {}
+    if cache.get("signature") != sig:
+        cache = {"signature": sig, "cells": {}}
+    cell_cache = cache.setdefault("cells", {})
+
+    settings = {"max_texture": args.max_texture,
+                "max_normal": args.max_normal,
+                "no_textures": args.no_textures}
+    texture_cache = {}
+    if not args.no_reuse_textures:
+        texture_cache = load_texture_cache(
+            os.path.join(out, TEXTURE_CACHE_NAME), settings, out)
+        print(f"texture cache: {len(texture_cache)} entries")
+
+    base = base_options(args)
+    base.max_texture = args.max_texture
+    base.model_cache = {}
+    base.texture_cache = texture_cache
+    base.texture_cache_settings = settings
+    edges = TerrainEdges(esm, world_id)
+
+    index = world_index.WorldIndex(world_id)
+    index.spawn = tuple(spawn_pos)
+    index.spawn_yaw = float(spawn_yaw)
+    index.texture_root = "textures/"
+    index.cell_dir = "cells/"
+    index.lod_dir = "lod/"
+
+    collision_cache: dict[str, list] = {}
+    shape_stats = {"shapes": 0, "triangles": 0}
+    converted_cells = []
+    errors: list[str] = []
+    missing_textures: set[str] = set()
+    missing_normals: set[str] = set()
+    cache_hits = 0
+    total_vertices = 0
+    total_triangles = 0
+
+    for number, (cell, refs) in enumerate(useful, 1):
+        gx, gy = cell.grid_x, cell.grid_y
+        scene_path, game_path, report_path = cell_paths(out, gx, gy)
+        key = cell_key(gx, gy)
+        cell_sig = f"{sig}|0x{cell.form_id:08X}"
+        entry = cell_cache.get(key)
+        reuse = (not args.rebuild and entry is not None and
+                 entry.get("signature") == cell_sig and
+                 os.path.isfile(scene_path) and os.path.isfile(game_path))
+        print(f"[{number}/{len(useful)}] {gx:5d},{gy:5d} "
+              f"0x{cell.form_id:08X} {cell.edid or ''}"
+              f"{' (cached)' if reuse else ''}")
+
+        if reuse:
+            try:
+                lo, hi = read_f3m_bounds(scene_path)
+            except Exception as exc:
+                errors.append(f"{key}: cached scene: {exc}")
+                continue
+            cache_hits += 1
+            total_vertices += entry.get("vertices", 0)
+            total_triangles += entry.get("triangles", 0)
+            converted_cells.append((cell, lo, hi))
+        else:
+            opts = cell_options(args, base, out, gx, gy, edges)
+            opts.out_dir = out
+            buffer = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buffer):
+                    result = convert_cell.convert_cell_core(
+                        esm, GAME, cell, out, esm_path, opts)
+            except convert_cell.CellConversionError as exc:
+                errors.append(f"{key}: {exc}")
+                print(f"    skipped: {exc}")
+                continue
+            except Exception as exc:
+                errors.append(f"{key}: {type(exc).__name__}: {exc}")
+                print(f"    failed: {type(exc).__name__}: {exc}")
+                continue
+            report = result.report
+            lo = report["bounds_min"]
+            hi = report["bounds_max"]
+            stats = report.get("scene", {})
+            total_vertices += stats.get("vertices", 0)
+            total_triangles += stats.get("triangles", 0)
+            missing_textures.update(report.get("missing_textures", []))
+            missing_normals.update(report.get("missing_normals", []))
+            for error in report.get("errors", []):
+                errors.append(f"{key}: {error}")
+
+            scene = build_cell_game(
+                esm, result, cell, spawn_pos, spawn_yaw,
+                refs_by_grid.get((gx, gy), []), collision_cache, GAME,
+                args.no_collision, args.no_doors, shape_stats)
+            game_data.write_g5m(game_path, [scene])
+            converted_cells.append((cell, lo, hi))
+            cell_cache[key] = {"signature": cell_sig, "bounds_min": lo,
+                               "bounds_max": hi,
+                               "vertices": stats.get("vertices", 0),
+                               "triangles": stats.get("triangles", 0)}
+            if args.model_cache > 0:
+                models = base.model_cache
+                while len(models) > args.model_cache:
+                    models.pop(next(iter(models)))
+
+        flags = world_index.CELL_HAS_SCENE | world_index.CELL_HAS_GAME
+        if cell.has_grid and esm.land(cell) is not None and not args.no_land:
+            flags |= world_index.CELL_HAS_LAND
+        if cell.water_height is not None and not args.no_water:
+            flags |= world_index.CELL_HAS_WATER
+        index.cells.append(world_index.WorldCell(
+            gx, gy, lo, hi, flags))
+
+    # Save the cell cache after every run so a crash keeps finished cells.
+    save_json(cache_path, cache)
+
+    # ---- LOD ----------------------------------------------------------------
+    lod_count = 0
+    if not args.no_lod and converted_cells:
+        lod_cells = [cell for cell, _lo, _hi in converted_cells]
+        covered = [cell for cell in lod_cells if esm.land(cell) is not None]
+        print(f"LOD: building around {len(lod_cells)} cells")
+        lod_meshes, lod_report = convert_area.build_lod(
+            esm, GAME, world_id, lod_cells, out,
+            rings=args.lod_rings, max_blocks=args.lod_max_blocks,
+            max_texture=args.lod_max_texture, z_offset=args.lod_z_offset,
+            convert_texture=not args.no_textures, covered_cells=covered)
+        blocks: dict[tuple[int, int], list] = {}
+        for mesh in lod_meshes:
+            blocks.setdefault(getattr(mesh, "lod_block", (0, 0)), []).append(mesh)
+        for (bx, by), meshes in sorted(blocks.items()):
+            try:
+                lo, hi = f3m.write_f3m(lod_path(out, bx, by), meshes,
+                                       flip_v=True, transparent_last=True)
+            except Exception as exc:
+                errors.append(f"lod {bx},{by}: {type(exc).__name__}: {exc}")
+                continue
+            index.lod.append(world_index.WorldLod(
+                bx, by, lo, hi, world_index.LOD_HAS_SCENE))
+            lod_count += 1
+        print(f"LOD: {lod_count} blocks, "
+              f"{lod_report.get('triangles', 0)} triangles")
+        for error in lod_report.get("errors", []):
+            errors.append(f"lod: {error}")
+
+    # ---- index and reports --------------------------------------------------
+    if index.cells:
+        index.grid_min = (min(c.gx for c in index.cells),
+                          min(c.gy for c in index.cells))
+        index.grid_max = (max(c.gx for c in index.cells),
+                          max(c.gy for c in index.cells))
+    index_path = os.path.join(out, "world.idx")
+    world_index.write_world_index(index_path, index)
+
+    if texture_cache:
+        save_texture_cache(os.path.join(out, TEXTURE_CACHE_NAME),
+                           texture_cache, settings)
+
+    report = {
+        "world": world_name,
+        "world_id": f"0x{world_id:08X}",
+        "esm": os.path.abspath(esm_path),
+        "region": region,
+        "cells": len(index.cells),
+        "cache_hits": cache_hits,
+        "cells_skipped_empty": skipped_empty,
+        "lod_blocks": lod_count,
+        "spawn": list(spawn_pos),
+        "spawn_yaw": spawn_yaw,
+        "vertices": total_vertices,
+        "triangles": total_triangles,
+        "collision_shapes": shape_stats["shapes"],
+        "collision_triangles": shape_stats["triangles"],
+        "missing_textures": sorted(missing_textures),
+        "missing_normals": sorted(missing_normals),
+        "errors": errors,
+        "index_bytes": os.path.getsize(index_path),
+    }
+    save_json(os.path.join(out, "world_report.json"), report)
+    print(f"wrote {index_path}: {len(index.cells)} cells, "
+          f"{lod_count} LOD blocks, {report['index_bytes']} bytes")
+    if errors:
+        print(f"warning: {len(errors)} errors; see world_report.json",
+              file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

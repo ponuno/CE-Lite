@@ -26,6 +26,7 @@ class GameFiles:
         self.archives: list[tuple[str, bsa_mod.Bsa]] = []
         self.index: dict[str, tuple[str, bsa_mod.Bsa, bsa_mod.Entry]] = {}
         self.warnings: list[str] = []
+        self._texture_sources = None
         self._scan_archives()
 
     def _warn(self, text: str) -> None:
@@ -121,6 +122,8 @@ class GameFiles:
 
     def all_texture_sources(self) -> dict[str, convert_textures.Source]:
         """Index every DDS once: loose files first, then archives by name."""
+        if self._texture_sources is not None:
+            return self._texture_sources
         sources: dict[str, convert_textures.Source] = {}
         textures_dir = os.path.join(self.data_dir, "textures")
         if os.path.isdir(textures_dir):
@@ -141,4 +144,5 @@ class GameFiles:
                 if key not in sources:
                     sources[key] = convert_textures.Source(
                         key, entry.size, path, entry, None, archive)
+        self._texture_sources = sources
         return sources
