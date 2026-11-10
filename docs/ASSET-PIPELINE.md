@@ -11,7 +11,9 @@ Implementation:
 - `tools/assets/` — game-data conversion and binary format writers.
 - `tools/niflod/` — NIF/texture optimization, metrics, validation, recipes.
 - `tools/niflod/recipe_schema.py` — shared portable recipe contract.
+- `tools/converter/` — VFS resolver, recipe-pack selection, transactional build.
 - `docs/formats/` — binary and recipe format contracts.
+- `docs/CONVERTER.md` — converter CLI, overlay and fallback-profile contract.
 
 ---
 

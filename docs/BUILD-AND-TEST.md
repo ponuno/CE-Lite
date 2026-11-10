@@ -361,7 +361,28 @@ py -3.13 tools/niflod/asset_tool_entry.py pipeline extracted/ `
     --out build --jobs 4 --recipes build/recipes
 ```
 
-### 7.4 Agent API
+### 7.4 Converter (VFS + recipe packs + overlay)
+
+```powershell
+py -3.13 -B -m unittest discover -s tools/converter/tests -v
+
+py -3.13 tools/converter/ce_convert.py scan "D:/FNV/Data" `
+    --mod "D:/mods/A" --out build/resolved_graph.json --vfs-out build/resolved.json
+py -3.13 tools/converter/ce_convert.py plan "D:/FNV/Data" `
+    --recipes recipes/ --profile safe --out build/plan.json
+py -3.13 tools/converter/ce_convert.py build "D:/FNV/Data" `
+    --recipes recipes/ --profile safe --out build
+py -3.13 tools/converter/ce_convert.py validate build/build-<id>
+py -3.13 tools/converter/ce_convert.py verify build/build-<id>
+py -3.13 tools/converter/ce_convert.py report build/build-<id> --open
+py -3.13 tools/converter/ce_convert.py rollback build/build-<id>
+```
+
+`--mo2 <profile>` reads `modlist.txt`; `--include-bsa` adds winning Data BSA
+entries that no loose file provides. The converter never edits the game or mod
+folders. Contract and limitations: `docs/CONVERTER.md`.
+
+### 7.5 Agent API
 
 ```powershell
 py -3.13 tools/niflod/converter.py api model.nif --session out/session
@@ -371,7 +392,7 @@ py -3.13 tools/niflod/texture_tool.py api texture.dds --session out/tex_session
 One JSON request per line, one JSON response per line. The API must remain
 deterministic and must not be bypassed by direct binary edits.
 
-### 7.5 Recipe rules
+### 7.6 Recipe rules
 
 - Source SHA-256 mismatch is a hard error.
 - Normalized mesh hash mismatch is a hard error.
@@ -403,9 +424,10 @@ and the model viewer renders an Errors section. A failed report never presents
 4. `python -B -m unittest discover -s tools/assets -v`;
 5. `python -B -m unittest discover -s tools/niflod/tests -v`;
 6. `python -B -m unittest discover -s tools/niflod/texture/tests -v`;
-7. `git diff --check`;
-8. separate line-ending check:
-   `python tools/niflod/tools/normalize_eol.py --check tools/niflod docs`.
+7. `python -B -m unittest discover -s tools/converter/tests -v`;
+8. `git diff --check`;
+9. separate line-ending check:
+   `python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter docs`.
 
 CI does not build the 3DS binary and does not run an emulator. Phase 10 will
 extend it without making 3DS builds mandatory when devkitPro is unavailable.

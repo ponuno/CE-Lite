@@ -1,0 +1,19 @@
+{
+  "author": "",
+  "created": "1970-01-01T00:00:00Z",
+  "index_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "license": "",
+  "min_converter_version": "0.1.0",
+  "name": "example-empty-pack",
+  "pack_version": 1,
+  "recipe_count": 0,
+  "supported_source_formats": [
+    "nif",
+    "dds",
+    "png",
+    "tga"
+  ],
+  "target_game": "fnv",
+  "target_platform": "n3ds-fnv",
+  "version": "1"
+}

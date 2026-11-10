@@ -43,6 +43,7 @@ There is no root `README.md`. The closest user-facing entry points are
 | `REPOSITORY-MAP.md` | **Canonical** | This file |
 | `BUILD-AND-TEST.md` | **Canonical** | Build, test, emulator, CI and debug-switch commands |
 | `ASSET-PIPELINE.md` | **Canonical** | Deterministic pipeline, AI boundary, status/hash rules |
+| `CONVERTER.md` | **Canonical** | Converter CLI, VFS, recipe packs, fallback profiles, overlay |
 | `formats/F3M.md` | **Canonical** | F3M1/F3M2 binary contract |
 | `formats/G5M.md` | **Canonical** | G5M1 game-data contract |
 | `formats/W5M.md` | **Canonical** | W5M1 world-index contract |
@@ -283,7 +284,31 @@ needed.
 
 ---
 
-## 6. `tools/decompcc/`, `tools/stitch/`, `tools/dataextract/`
+## 6. `tools/converter/` — deterministic conversion frontend
+
+| File | Responsibility |
+|---|---|
+| `ce_convert.py`, `__main__.py`, `ce-convert.cmd` | CLI entry points |
+| `cli.py` | `resolve`, `scan`, `profile`, `plan`, `build`, `validate`, `verify`, `package`, `report`, `rollback`, `pack` |
+| `vfs.py` | Data/mod/MO2 layers, loose-over-BSA resolution, provenance |
+| `graph.py` | Asset graph keyed by virtual path and source hash |
+| `recipe_pack.py` | Manifest validation, index hash, approved-only selection |
+| `plan.py` | Exact-hash recipe decisions, fallback eligibility, manual review |
+| `profiles.py` | `safe`, `balanced`, `aggressive` fallback policies |
+| `build.py` | Transactional build orchestration and content-addressed cache keys |
+| `overlay.py` | Overlay writer and integrity rehash |
+| `checks.py` | `validate` and deterministic recipe `verify` |
+| `report.py` | Portable `conversion_report.json` and `index.html` |
+| `package.py` | Per-asset F3M/T3X runtime staging and manifest |
+| `cache.py` | Content-addressed output cache |
+| `examples/recipe-pack/` | Empty portable pack template |
+| `tests/` | Resolver, pack, planner, build, BSA, validate/verify tests |
+
+Canonical contract: `docs/CONVERTER.md`.
+
+---
+
+## 7. `tools/decompcc/`, `tools/stitch/`, `tools/dataextract/`
 
 | Path | Role | Constraints |
 |---|---|---|
@@ -308,7 +333,7 @@ change.
 
 ---
 
-## 7. `tools/emu/`, `tools/fnvemu/`
+## 8. `tools/emu/`, `tools/fnvemu/`
 
 | Path | Role |
 |---|---|
@@ -324,7 +349,7 @@ Emulator support must not be removed. Emulator timing is not hardware timing.
 
 ---
 
-## 8. Entry point index
+## 9. Entry point index
 
 ### Runtime
 
@@ -348,6 +373,7 @@ Emulator support must not be removed. Emulator timing is not hardware timing.
 | `convert_world.py` | W5M1 + per-cell F3M/G5M + LOD + textures |
 | `convert_textures.py` | `.t3x`, resized DDS/TGA |
 | `convert_model.py` | Model F3M |
+| `tools/converter/ce_convert.py` | Resolved VFS, plan, transactional overlay, report |
 
 ### Optimization tooling
 
@@ -360,7 +386,7 @@ Emulator support must not be removed. Emulator timing is not hardware timing.
 
 ---
 
-## 9. Forbidden, generated and external paths
+## 10. Forbidden, generated and external paths
 
 ### Do not modify
 
@@ -391,12 +417,13 @@ platform/3dsviewer/build/, fnvviewer.3dsx, fnvviewer.elf
 platform/test/test_plat
 platform/fnvload/build/, fnvload.elf, fnvload.3dsx, fnvload.map, *.o
 tools/niflod/outputs/, tools/niflod/variants/
+build/, build-*/, .ce-convert-cache/, converter overlay/runtime trees
 world build trees, candidate directories, validation reports
 ```
 
 ---
 
-## 10. Planned file moves
+## 11. Planned file moves
 
 Moves are not done in one commit. Each row gets a compatibility step.
 
@@ -425,7 +452,7 @@ keeps the old file compiling until the forwarding header is proven.
 
 ---
 
-## 11. Ownership summary
+## 12. Ownership summary
 
 | Area | Owner responsibility |
 |---|---|

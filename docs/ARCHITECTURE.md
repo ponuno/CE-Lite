@@ -229,6 +229,12 @@ data and writes the files the 3DS runtime consumes.
 produces candidates and recipes, exports optimized NIF/DDS copies, and writes
 validation/metrics reports. It reuses `tools/assets/nif.py` for NIF parsing.
 
+**`tools/converter` is the build frontend.** It resolves the virtual file
+system (Data plus ordered mods, or an MO2 profile), selects portable recipes by
+content hash, applies safe fallbacks, validates replacements and writes a
+transactional overlay. It never edits the source install. Contract:
+`docs/CONVERTER.md`.
+
 ### 4.2 Deterministic core vs AI layer
 
 The deterministic core must provide:

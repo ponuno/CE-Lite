@@ -7,3 +7,7 @@ tools/niflod/outputs/*
 !tools/niflod/outputs/README.md
 tools/niflod/variants/*
 !tools/niflod/variants/README.md
+
+# converter generated artifacts
+/build/
+.ce-convert-cache/
