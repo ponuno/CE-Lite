@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  niflod-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r tools/niflod/requirements.txt
+
+      - name: Asset tests
+        run: python -B -m unittest discover -s tools/assets -v
+
+      - name: NIF LOD tests
+        run: python -B -m unittest discover -s tools/niflod/tests -v
+
+      - name: Texture tests
+        run: python -B -m unittest discover -s tools/niflod/texture/tests -v
+
+      - name: Whitespace check
+        run: git diff --check
+
+  eol-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check line endings
+        run: python tools/niflod/tools/normalize_eol.py --check tools/niflod docs

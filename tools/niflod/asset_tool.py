@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from .agent_api import AgentSession
 from .asset_graph import (load_graph, save_graph, scan_assets,
@@ -41,8 +43,11 @@ def _dump(obj, path):
 
 
 def _recipe_index(recipes_dir: str):
+    """Return (model_recipes, texture_recipes, loaded, by_name) indexes."""
     models = {}
     textures = {}
+    loaded = {}
+    by_name = {}
     for root, _dirs, files in os.walk(recipes_dir):
         for name in files:
             if not name.lower().endswith(".json"):
@@ -54,13 +59,19 @@ def _recipe_index(recipes_dir: str):
                 sha = recipe.get("source_sha256")
                 if not sha:
                     continue
+                source_name = os.path.basename(
+                    str(recipe.get("source") or "")).lower()
+                if source_name:
+                    by_name[source_name] = path
                 if "operations" in recipe and "lods" in recipe:
                     models[sha] = path
+                    loaded[sha] = recipe
                 elif "semantic" in recipe and "operations" in recipe:
                     textures[sha] = path
+                    loaded[sha] = recipe
             except Exception:  # noqa: BLE001
                 continue
-    return models, textures
+    return models, textures, loaded, by_name
 
 
 def _output_hash_index(recipes_dir: str) -> dict[str, str]:
@@ -84,7 +95,11 @@ def _output_hash_index(recipes_dir: str) -> dict[str, str]:
 
 def cmd_scan(args):
     graph = scan_assets(args.inputs, game=args.game or "",
-                        hash_files=not args.no_hash)
+                        hash_files=not args.no_hash,
+                        include_bsa=args.include_bsa,
+                        hash_bsa=args.hash_bsa,
+                        cache_path=args.cache,
+                        jobs=args.jobs)
     save_graph(graph, args.out)
     print(json.dumps(graph_summary(graph), indent=2))
     return 0
@@ -93,7 +108,11 @@ def cmd_scan(args):
 def cmd_profile(args):
     graph = (load_graph(args.graph) if args.graph
              else scan_assets(args.inputs, game=args.game or "",
-                              hash_files=not args.no_hash))
+                              hash_files=not args.no_hash,
+                              include_bsa=args.include_bsa,
+                              hash_bsa=args.hash_bsa,
+                              cache_path=args.cache,
+                              jobs=args.jobs))
     profile = load_profile(args.profile)
     report = profile_graph(graph, profile)
     save_profile(report, args.out)
@@ -104,92 +123,205 @@ def cmd_profile(args):
     return 0
 
 
-def cmd_candidates(args):
-    nifs = _files(args.inputs, (".nif",))[:args.limit]
-    os.makedirs(args.out, exist_ok=True)
+def generate_candidates(inputs, out, game="", profile="static_prop",
+                        ratios=None, scales=None, limit=5, size=384):
+    nifs = _files(inputs, (".nif",))[:limit]
+    os.makedirs(out, exist_ok=True)
     results = []
     for path in nifs:
-        session_dir = os.path.join(args.out, os.path.splitext(
+        session_dir = os.path.join(out, os.path.splitext(
             os.path.basename(path))[0] + "_session")
-        session = AgentSession(path, session_dir, game=args.game or "",
-                               profile=args.profile, size=args.size)
+        session = AgentSession(path, session_dir, game=game,
+                               profile=profile, size=size)
         result = session.dispatch({
             "operation": "candidates",
-            "ratios": args.ratios,
-            "weight_scales": args.scales,
+            "ratios": ratios,
+            "weight_scales": scales,
         })
         results.append({"path": path, "result": result})
-    _dump(results, os.path.join(args.out, "candidates.json"))
-    print(json.dumps({"assets": len(results),
-                      "candidates": sum(r["result"].get("count", 0)
-                                        for r in results)}, indent=2))
+    _dump(results, os.path.join(out, "candidates.json"))
+    return {"assets": len(results),
+            "candidates": sum(r["result"].get("count", 0)
+                              for r in results)}
+
+
+def cmd_candidates(args):
+    summary = generate_candidates(
+        args.inputs, args.out, game=args.game or "", profile=args.profile,
+        ratios=args.ratios, scales=args.scales, limit=args.limit,
+        size=args.size)
+    print(json.dumps(summary, indent=2))
     return 0
 
 
-def cmd_optimize(args):
-    model_recipes, texture_recipes = _recipe_index(args.recipes)
-    inputs = _files(args.inputs, (".nif", ".dds", ".png", ".tga"))
-    os.makedirs(args.out, exist_ok=True)
-    root = args.inputs[0] if args.inputs else ""
-    processed = applied = no_recipe = mismatches = 0
-    errors = []
-    source_bytes = output_bytes = 0
-    for path in inputs:
-        processed += 1
-        from .model import sha256_file
+def _recipe_accounting(recipe: dict) -> dict:
+    result = recipe.get("result") or {}
+    return {
+        "triangles_before": result.get("triangles_before") or 0,
+        "triangles_after": result.get("triangles_after") or 0,
+        "source_bytes": result.get("source_bytes") or 0,
+        "output_bytes": result.get("output_bytes") or 0,
+    }
+
+
+def _backup_tree(path: str) -> str | None:
+    if not os.path.isdir(path):
+        return None
+    backup = path.rstrip("\\/") + ".bak"
+    if os.path.exists(backup):
+        shutil.rmtree(backup)
+    shutil.copytree(path, backup)
+    return backup
+
+
+def _optimize_one(path: str, rel: str, sha: str, kind: str,
+                  recipes: dict, out_dir: str, game: str) -> dict:
+    display = rel if not os.path.isabs(rel) else os.path.basename(rel)
+    out_path = os.path.join(out_dir, os.path.dirname(display))
+    if kind == "model":
+        report = apply_recipe_file(path, recipes[sha], out_path, game=game)
+    else:
+        report = apply_texture_recipe(path, recipes[sha], out_path, game=game)
+    return {"path": path, "kind": kind, "status": report.get("status"),
+            "output": report.get("output"), "report": report}
+
+
+def optimize_inputs(inputs, recipes_dir: str, out_dir: str, game: str = "",
+                    dry_run: bool = False, backup: bool = False,
+                    jobs: int = 1) -> dict:
+    """Apply recipes by source hash. No recipe, no change."""
+    model_recipes, texture_recipes, loaded, by_name = _recipe_index(
+        recipes_dir)
+    recipe_map = {**model_recipes, **texture_recipes}
+    files = _files(inputs, (".nif", ".dds", ".png", ".tga"))
+    root = inputs[0] if inputs else ""
+    from .model import sha256_file
+    plan = []
+    manual_review = []
+    input_shas = set()
+    for path in files:
         sha = sha256_file(path)
-        rel = os.path.relpath(path, root) if os.path.isdir(root) else \
-            os.path.basename(path)
-        out_dir = os.path.join(args.out, os.path.dirname(rel))
-        try:
-            if path.lower().endswith(".nif"):
-                recipe = model_recipes.get(sha)
-                if not recipe:
-                    no_recipe += 1
-                    continue
-                report = apply_recipe_file(path, recipe, out_dir,
-                                           game=args.game or "")
-                applied += 1
-                source_bytes += os.path.getsize(path)
-                output_bytes += report["output"]["bytes"]
-            else:
-                recipe = texture_recipes.get(sha)
-                if not recipe:
-                    no_recipe += 1
-                    continue
-                report = apply_texture_recipe(path, recipe, out_dir,
-                                              game=args.game or "")
-                applied += 1
-                source_bytes += os.path.getsize(path)
-                output_bytes += report["output"]["bytes"]
-        except Exception as exc:  # noqa: BLE001
-            if "does not match recipe" in str(exc):
-                mismatches += 1
-            else:
-                errors.append({"path": path, "error": str(exc)})
+        input_shas.add(sha)
+        if sha not in recipe_map:
+            if os.path.basename(path).lower() in by_name:
+                manual_review.append({
+                    "path": path,
+                    "reason": ("recipe exists for this asset name but the "
+                               "source hash differs; manual review"),
+                    "recipe": by_name[os.path.basename(path).lower()],
+                })
+            continue
+        rel = (os.path.relpath(path, root) if os.path.isdir(root)
+               else os.path.basename(path))
+        kind = "model" if path.lower().endswith(".nif") else "texture"
+        plan.append({"path": path, "rel": rel, "sha": sha, "kind": kind})
+    stale = []
+    for sha, recipe in loaded.items():
+        if sha not in input_shas:
+            stale.append({
+                "recipe": recipe_map.get(sha),
+                "asset_id": recipe.get("asset_id"),
+                "source": recipe.get("source"),
+                "reason": "source asset not found in the scanned inputs",
+            })
+    backup_path = None
+    if backup and not dry_run:
+        backup_path = _backup_tree(out_dir)
+    results = []
+    if dry_run:
+        for item in plan:
+            results.append({"path": item["path"], "kind": item["kind"],
+                            "status": "would_apply"})
+    else:
+        os.makedirs(out_dir, exist_ok=True)
+        recipe_paths = {item["sha"]: recipe_map[item["sha"]]
+                        for item in plan}
+        jobs = max(1, int(jobs or 1))
+
+        def run(item):
+            try:
+                return _optimize_one(item["path"], item["rel"], item["sha"],
+                                     item["kind"], recipe_paths, out_dir,
+                                     game)
+            except Exception as exc:  # noqa: BLE001
+                mismatch = "does not match recipe" in str(exc)
+                return {"path": item["path"], "kind": item["kind"],
+                        "status": "hash_mismatch" if mismatch else "error",
+                        "error": str(exc), "sha": item["sha"]}
+
+        if jobs > 1 and len(plan) > 1:
+            with ThreadPoolExecutor(max_workers=jobs) as executor:
+                results = list(executor.map(run, plan))
+        else:
+            results = [run(item) for item in plan]
+    applied = [r for r in results if r["status"] in ("passed", "failed")]
+    mismatches = [r for r in results if r["status"] == "hash_mismatch"]
+    mismatch_count = (len(mismatches) + len([m for m in manual_review
+                                             if "hash differs" in
+                                             m["reason"]]))
+    failed = [r for r in results if r["status"] == "failed"]
+    errors = [r for r in results if r["status"] == "error"]
+    for item in failed:
+        manual_review.append({"path": item["path"],
+                              "reason": "output validation failed; manual review"})
+    for item in mismatches:
+        manual_review.append({"path": item["path"],
+                              "reason": "hash mismatch; manual review"})
+    for item in errors:
+        manual_review.append({"path": item["path"],
+                              "reason": item.get("error", "error")})
+    source_bytes = sum(os.path.getsize(r["path"]) for r in applied)
+    output_bytes = sum((r.get("output") or {}).get("bytes", 0)
+                       for r in applied)
+    accounting = {"triangles_before": 0, "triangles_after": 0}
+    for item in plan:
+        if item["kind"] != "model":
+            continue
+        result = _recipe_accounting(loaded[item["sha"]])
+        accounting["triangles_before"] += result["triangles_before"]
+        accounting["triangles_after"] += result["triangles_after"]
     report = {
         "input": os.path.abspath(root) if root else "",
-        "recipes": os.path.abspath(args.recipes),
-        "processed": processed,
-        "applied": applied,
-        "no_recipe": no_recipe,
-        "hash_mismatches": mismatches,
+        "recipes": os.path.abspath(recipes_dir),
+        "dry_run": dry_run,
+        "backup": backup_path,
+        "processed": len(files),
+        "planned": len(plan),
+        "applied": len(applied),
+        "no_recipe": len(files) - len(plan),
+        "hash_mismatches": mismatch_count,
+        "validation_failed": len(failed),
         "errors": errors,
         "source_bytes": source_bytes,
         "output_bytes": output_bytes,
         "disk_saving": ((1.0 - output_bytes / source_bytes)
                         if source_bytes else 0.0),
+        "triangle_saving": (accounting["triangles_before"]
+                            - accounting["triangles_after"]),
+        "triangles_before": accounting["triangles_before"],
+        "triangles_after": accounting["triangles_after"],
+        "stale_recipes": stale,
+        "manual_review": manual_review,
+        "items": results,
     }
-    _dump(report, os.path.join(args.out, "optimize_report.json"))
+    if not dry_run:
+        _dump(report, os.path.join(out_dir, "optimize_report.json"))
+    return report
+
+
+def cmd_optimize(args):
+    report = optimize_inputs(
+        args.inputs, args.recipes, args.out, game=args.game or "",
+        dry_run=args.dry_run, backup=args.backup, jobs=args.jobs)
     print(json.dumps(report, indent=2))
     return 0
 
 
-def cmd_validate(args):
+def validate_inputs(inputs, recipes_dir: str | None, out_dir: str) -> dict:
     from .model import sha256_file
-    nifs = _files(args.inputs, (".nif",))
-    textures = _files(args.inputs, (".dds", ".png", ".tga"))
-    output_index = _output_hash_index(args.recipes) if args.recipes else {}
+    nifs = _files(inputs, (".nif",))
+    textures = _files(inputs, (".dds", ".png", ".tga"))
+    output_index = _output_hash_index(recipes_dir) if recipes_dir else {}
     results = []
     manual = []
     recipe_matches = 0
@@ -204,7 +336,7 @@ def cmd_validate(args):
             recipe_matches += 1
         if not health.get("ok"):
             manual.append({"path": path, "reason": "NIF import failed"})
-        elif args.recipes and not recipe:
+        elif recipes_dir and not recipe:
             manual.append({"path": path,
                            "reason": "output hash has no matching recipe"})
         results.append(item)
@@ -216,7 +348,7 @@ def cmd_validate(args):
                 "bytes": os.path.getsize(path)}
         if recipe:
             recipe_matches += 1
-        elif args.recipes:
+        elif recipes_dir:
             manual.append({"path": path,
                            "reason": "texture hash has no matching recipe"})
         results.append(item)
@@ -225,10 +357,16 @@ def cmd_validate(args):
               "failed": len([m for m in manual if "import failed" in
                              m["reason"]]),
               "manual_review": manual, "assets": results}
-    _dump(report, os.path.join(args.out, "validation_report.json"))
-    print(json.dumps({"processed": len(results),
-                      "recipe_matches": recipe_matches,
-                      "manual_review": len(manual)}, indent=2))
+    _dump(report, os.path.join(out_dir, "validation_report.json"))
+    return report
+
+
+def cmd_validate(args):
+    report = validate_inputs(args.inputs, args.recipes, args.out)
+    print(json.dumps({"processed": report["processed"],
+                      "recipe_matches": report["recipe_matches"],
+                      "manual_review": len(report["manual_review"])},
+                     indent=2))
     return 0
 
 
@@ -286,8 +424,7 @@ th{{color:#94a3b2}} a{{color:#63b3ed}} code{{background:#0d1116;padding:2px 5px}
 </body></html>"""
 
 
-def cmd_report(args):
-    base = args.inputs[0] if args.inputs else "."
+def build_report(base: str, out: str) -> dict:
     graph_path = os.path.join(base, "asset_graph.json")
     profile_path = os.path.join(base, "profile_report.json")
     optimize_path = os.path.join(base, "optimize_report.json")
@@ -303,16 +440,49 @@ def cmd_report(args):
         from .profiling import top_recommendations
         report["recommendations"] = top_recommendations(report["profile"])
         report["manual_review"] = report["profile"].get("manual_review", [])
-    os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "report.json"), "w",
+    manual = list(report.get("manual_review", []))
+    for key in ("optimize", "validation"):
+        for item in report.get(key, {}).get("manual_review", []):
+            if item not in manual:
+                manual.append(item)
+    report["manual_review"] = manual
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "report.json"), "w",
               encoding="utf-8") as f:
         json.dump(report, f, indent=2)
-    with open(os.path.join(args.out, "index.html"), "w",
+    with open(os.path.join(out, "index.html"), "w",
               encoding="utf-8") as f:
         f.write(_html_report(report))
+    return report
+
+
+def cmd_report(args):
+    base = args.inputs[0] if args.inputs else "."
+    report = build_report(base, args.out)
     print(json.dumps({"report": os.path.abspath(
         os.path.join(args.out, "index.html")),
         "summary": report.get("profile", {}).get("totals", {})}, indent=2))
+    return 0
+
+
+def cmd_pipeline(args):
+    from .pipeline import run_pipeline
+    report = run_pipeline(
+        args.inputs, args.out, game=args.game or "",
+        profile=args.profile, include_bsa=args.include_bsa,
+        hash_bsa=args.hash_bsa, hash_files=not args.no_hash,
+        jobs=args.jobs, recipes_dir=args.recipes, limit=args.limit,
+        ratios=args.ratios, scales=args.scales, size=args.size,
+        skip_candidates=args.skip_candidates, dry_run=args.dry_run,
+        backup=args.backup, use_cache=not args.no_cache)
+    print(json.dumps({
+        "out": report["out"],
+        "graph": report["graph"],
+        "stages": {name: stage.get("status")
+                   for name, stage in report["stages"].items()},
+        "manual_review": len(report["manual_review"]),
+        "report": report["artifacts"]["report"],
+    }, indent=2))
     return 0
 
 
@@ -323,10 +493,17 @@ def build_parser():
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("scan", help="build asset graph")
-    p.add_argument("inputs", nargs="+")
+    p.add_argument("inputs", nargs="*")
     p.add_argument("--out", required=True)
     p.add_argument("--game", default="")
     p.add_argument("--no-hash", action="store_true")
+    p.add_argument("--include-bsa", action="store_true",
+                   help="index NIF/DDS/KF entries from game BSA archives")
+    p.add_argument("--hash-bsa", action="store_true",
+                   help="hash BSA entries too (slow; off by default)")
+    p.add_argument("--cache", default=None,
+                   help="mtime+size graph cache JSON")
+    p.add_argument("--jobs", type=int, default=1)
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("profile", help="profile an asset graph/folder")
@@ -336,6 +513,10 @@ def build_parser():
     p.add_argument("--game", default="")
     p.add_argument("--profile", default="static_prop")
     p.add_argument("--no-hash", action="store_true")
+    p.add_argument("--include-bsa", action="store_true")
+    p.add_argument("--hash-bsa", action="store_true")
+    p.add_argument("--cache", default=None)
+    p.add_argument("--jobs", type=int, default=1)
     p.set_defaults(func=cmd_profile)
 
     p = sub.add_parser("generate-candidates",
@@ -355,6 +536,11 @@ def build_parser():
     p.add_argument("--recipes", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--game", default="")
+    p.add_argument("--dry-run", action="store_true",
+                   help="report recipe matches without writing anything")
+    p.add_argument("--backup", action="store_true",
+                   help="copy the existing output tree to <out>.bak first")
+    p.add_argument("--jobs", type=int, default=1)
     p.set_defaults(func=cmd_optimize)
 
     p = sub.add_parser("validate", help="validate output assets")
@@ -367,6 +553,27 @@ def build_parser():
     p.add_argument("inputs", nargs="*")
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("pipeline", help="scan -> profile -> candidates -> "
+                                       "optimize -> validate -> report")
+    p.add_argument("inputs", nargs="*")
+    p.add_argument("--out", required=True)
+    p.add_argument("--game", default="")
+    p.add_argument("--profile", default="static_prop")
+    p.add_argument("--include-bsa", action="store_true")
+    p.add_argument("--hash-bsa", action="store_true")
+    p.add_argument("--no-hash", action="store_true")
+    p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--recipes", default=None)
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--ratios", type=float, nargs="*", default=None)
+    p.add_argument("--scales", type=float, nargs="*", default=None)
+    p.add_argument("--size", type=int, default=384)
+    p.add_argument("--skip-candidates", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--backup", action="store_true")
+    p.add_argument("--no-cache", action="store_true")
+    p.set_defaults(func=cmd_pipeline)
     return ap
 
 

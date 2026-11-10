@@ -18,12 +18,15 @@ import numpy as np  # noqa: E402
 import helpers  # noqa: E402
 from niflod.asset_graph import scan_assets, summary  # noqa: E402
 from niflod.asset_tool import main as asset_tool_main  # noqa: E402
+from niflod.asset_tool import optimize_inputs, validate_inputs  # noqa: E402
 from niflod.collision import analyze_collision, suggest_collision  # noqa: E402
+from niflod.importer import import_nif  # noqa: E402
 from niflod.material_analysis import analyze_materials  # noqa: E402
-from niflod.model import Material, Model  # noqa: E402
+from niflod.model import Material, Model, sha256_file  # noqa: E402
+from niflod.pipeline import run_pipeline  # noqa: E402
 from niflod.planner import plan_asset  # noqa: E402
 from niflod.profiling import profile_graph  # noqa: E402
-from niflod.recipes import load_profile  # noqa: E402
+from niflod.recipes import apply_recipe_file, load_profile, make_recipe  # noqa: E402
 from niflod.texture.dds_write import write_dds  # noqa: E402
 
 
@@ -105,6 +108,179 @@ class AssetGraphTests(unittest.TestCase):
             ["report", out, "--out", os.path.join(out, "report")]), 0)
         self.assertTrue(os.path.isfile(os.path.join(out, "report",
                                                     "index.html")))
+
+    def test_scan_cache_is_reused(self):
+        cache = os.path.join(self.temp.name, "cache.json")
+        first = scan_assets([self.root], cache_path=cache, jobs=2)
+        second = scan_assets([self.root], cache_path=cache, jobs=2)
+        self.assertEqual(first["sources"]["cache_hits"], 0)
+        self.assertEqual(second["sources"]["cache_hits"],
+                         first["sources"]["loose"])
+        self.assertEqual(first["counts"], second["counts"])
+        self.assertEqual({k: (v["sha256"], v["bytes"], v["path"])
+                          for k, v in first["nodes"].items()},
+                         {k: (v["sha256"], v["bytes"], v["path"])
+                          for k, v in second["nodes"].items()})
+
+    def test_scan_bsa_entries(self):
+        game = os.path.join(self.temp.name, "game")
+        data = os.path.join(game, "Data")
+        os.makedirs(data)
+        nif_bytes = helpers.make_nif(texture="textures/test/shared.dds")
+        tex_path = os.path.join(self.root, "textures", "test", "shared.dds")
+        with open(tex_path, "rb") as f:
+            tex_bytes = f.read()
+        helpers.write_bsa(os.path.join(data, "test.bsa"), {
+            "meshes/m0.nif": nif_bytes,
+            "textures/test/shared.dds": tex_bytes,
+        })
+        graph = scan_assets([], game=game, include_bsa=True, hash_bsa=True)
+        self.assertEqual(graph["counts"]["models"], 1)
+        self.assertEqual(graph["counts"]["textures"], 1)
+        model = next(n for n in graph["nodes"].values()
+                     if n["kind"] == "model")
+        self.assertEqual(model["source"]["type"], "bsa")
+        self.assertEqual(model["meta"]["triangles"], 128)
+        self.assertTrue(model["sha256"])
+        texture = next(n for n in graph["nodes"].values()
+                       if n["kind"] == "texture")
+        self.assertEqual(texture["used_by_models"], [model["path"]])
+        self.assertEqual(texture["meta"]["width"], 16)
+
+
+class EolNormalizerTests(unittest.TestCase):
+    def test_safe_normalization_and_binary_skip(self):
+        script = os.path.join(_TOOLS, "niflod", "tools")
+        if script not in sys.path:
+            sys.path.insert(0, script)
+        import normalize_eol  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            text = os.path.join(td, "a.py")
+            with open(text, "wb") as f:
+                f.write(b"a\r\nb\rc\n")
+            check = normalize_eol.normalize_file(text, check=True)
+            self.assertTrue(check["changed"])
+            with open(text, "rb") as f:
+                self.assertEqual(f.read(), b"a\r\nb\rc\n")
+            result = normalize_eol.normalize_file(text)
+            self.assertEqual(result["status"], "changed")
+            with open(text, "rb") as f:
+                self.assertEqual(f.read(), b"a\nb\nc\n")
+            binary = os.path.join(td, "b.bin")
+            with open(binary, "wb") as f:
+                f.write(b"\x00\r\n")
+            skipped = normalize_eol.normalize_file(binary)
+            self.assertEqual(skipped["status"], "skipped_binary")
+            with open(binary, "rb") as f:
+                self.assertEqual(f.read(), b"\x00\r\n")
+
+
+class BatchPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = os.path.join(self.temp.name, "assets")
+        tex = os.path.join(self.root, "textures", "test", "shared.dds")
+        _texture(tex)
+        self.source = helpers.write_nif(
+            os.path.join(self.root, "m0.nif"),
+            texture="textures/test/shared.dds")
+
+    def _write_recipe(self, recipes_dir: str) -> dict:
+        os.makedirs(recipes_dir, exist_ok=True)
+        model = import_nif(self.source)
+        recipe = make_recipe(
+            model, "static_prop", load_profile("static_prop"),
+            [{"type": "simplify",
+              "settings": {"target_ratio": 0.5, "silhouette_weight": 8}}],
+            {"triangles_before": 128, "triangles_after": 60},
+            {"status": "pending"})
+        path = os.path.join(recipes_dir, "m0.recipe.json")
+        # First apply once to learn the deterministic output hash.
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(recipe, f, indent=2)
+        probe = apply_recipe_file(self.source, path,
+                                  os.path.join(self.temp.name, "probe"))
+        recipe["result"]["output_sha256"] = probe["output_sha256"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(recipe, f, indent=2)
+        return recipe
+
+    def test_optimize_dry_run_writes_nothing(self):
+        recipes = os.path.join(self.temp.name, "recipes")
+        self._write_recipe(recipes)
+        out = os.path.join(self.temp.name, "optimized")
+        report = optimize_inputs([self.root], recipes, out, dry_run=True)
+        self.assertTrue(report["dry_run"])
+        self.assertEqual(report["planned"], 1)
+        self.assertEqual(report["applied"], 0)
+        self.assertFalse(os.path.exists(out))
+
+    def test_optimize_backup_and_stale_recipe(self):
+        recipes = os.path.join(self.temp.name, "recipes")
+        self._write_recipe(recipes)
+        late = {
+            "source_sha256": "f" * 64, "asset_id": "gone",
+            "source": "gone.nif", "operations": [],
+            "lods": [],
+        }
+        with open(os.path.join(recipes, "gone.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(late, f)
+        out = os.path.join(self.temp.name, "optimized")
+        os.makedirs(out)
+        with open(os.path.join(out, "marker.txt"), "w") as f:
+            f.write("old")
+        report = optimize_inputs([self.root], recipes, out, backup=True)
+        self.assertEqual(report["applied"], 1)
+        self.assertTrue(os.path.isfile(os.path.join(out + ".bak",
+                                                    "marker.txt")))
+        self.assertEqual(len(report["stale_recipes"]), 1)
+        self.assertEqual(report["manual_review"], [])
+        self.assertGreater(report["disk_saving"], 0)
+
+    def test_hash_mismatch_goes_to_manual_review(self):
+        recipes = os.path.join(self.temp.name, "recipes")
+        recipe = self._write_recipe(recipes)
+        recipe["source_sha256"] = "0" * 64
+        path = os.path.join(recipes, "m0.recipe.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(recipe, f)
+        out = os.path.join(self.temp.name, "optimized")
+        report = optimize_inputs([self.root], recipes, out)
+        self.assertEqual(report["applied"], 0)
+        self.assertEqual(report["hash_mismatches"], 1)
+        self.assertEqual(len(report["manual_review"]), 1)
+
+    def test_pipeline_with_recipe_and_savings(self):
+        recipes = os.path.join(self.temp.name, "recipes")
+        self._write_recipe(recipes)
+        out = os.path.join(self.temp.name, "build")
+        report = run_pipeline(
+            [self.root], out, recipes_dir=recipes, skip_candidates=True,
+            jobs=2)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["stages"]["scan"]["status"], "ok")
+        self.assertEqual(report["stages"]["optimize"]["applied"], 1)
+        self.assertEqual(report["stages"]["validate"]["status"], "ok")
+        self.assertIsNotNone(report["savings"])
+        self.assertGreater(report["savings"]["triangles"]["saved"], 0)
+        self.assertEqual(report["manual_review"], [])
+        self.assertTrue(os.path.isfile(os.path.join(
+            out, "pipeline_report.json")))
+        self.assertTrue(os.path.isfile(os.path.join(
+            out, "report", "index.html")))
+
+    def test_pipeline_dry_run_skips_work(self):
+        out = os.path.join(self.temp.name, "build")
+        report = run_pipeline([self.root], out, dry_run=True,
+                              skip_candidates=True)
+        self.assertEqual(report["stages"]["candidates"]["status"], "skipped")
+        self.assertEqual(report["stages"]["optimize"]["status"], "skipped")
+        self.assertEqual(report["stages"]["validate"]["status"], "skipped")
+        self.assertFalse(os.path.exists(os.path.join(out, "optimized")))
+
 
 
 if __name__ == "__main__":

@@ -185,3 +185,63 @@ def write_nif(path: str, mesh: MeshData | None = None, **kwargs) -> str:
     with open(path, "wb") as f:
         f.write(make_nif(mesh, **kwargs))
     return path
+
+
+def write_bsa(path: str, entries: dict[str, bytes], version: int = 104) -> str:
+    """Write a minimal uncompressed BSA that ``tools/assets/bsa.py`` reads.
+
+    ``entries`` maps inner paths with either slash style to file bytes. The
+    fixture is deliberately small: one folder table, no compression and no
+    embedded file names.
+    """
+    import os
+
+    folders: dict[str, list[tuple[str, bytes]]] = {}
+    for inner, data in entries.items():
+        rel = inner.replace("\\", "/").lstrip("/")
+        folder, name = os.path.split(rel)
+        folders.setdefault(folder.lower(), []).append((name, data))
+    names = [name for folder in sorted(folders)
+             for name, _data in folders[folder]]
+    name_table = b"".join(name.encode("cp1252", "replace") + b"\0"
+                          for name in names)
+    header = struct.Struct("<4sIIIIIIII")
+    folder_rec = struct.Struct("<QII")
+    file_rec = struct.Struct("<QII")
+
+    folder_items = [(folder, folders[folder]) for folder in sorted(folders)]
+    block_sizes = []
+    for folder, files in folder_items:
+        block_sizes.append(len(_bstring(folder)) + file_rec.size * len(files))
+    block_offsets = []
+    cursor = header.size + folder_rec.size * len(folder_items)
+    for size in block_sizes:
+        block_offsets.append(cursor)
+        cursor += size
+    data_start = cursor + len(name_table)
+    data_offset = data_start
+    blocks = []
+    folder_records = []
+    for (folder, files), block_offset in zip(folder_items, block_offsets):
+        body = bytearray(_bstring(folder))
+        for name, data in files:
+            body += file_rec.pack(0, len(data), data_offset)
+            data_offset += len(data)
+        blocks.append(bytes(body))
+        folder_records.append(folder_rec.pack(
+            0, len(files), block_offset + len(name_table)))
+    folder_name_len = sum(len(_bstring(folder))
+                          for folder, _files in folder_items)
+    out = bytearray()
+    out += header.pack(b"BSA\0", version, data_start, 0x3,
+                       len(folder_items), len(names), folder_name_len,
+                       len(name_table), 0)
+    out += b"".join(folder_records)
+    out += b"".join(blocks)
+    out += name_table
+    for _folder, files in folder_items:
+        for _name, data in files:
+            out += data
+    with open(path, "wb") as f:
+        f.write(bytes(out))
+    return path

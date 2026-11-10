@@ -147,6 +147,10 @@ The batch entry point is `asset_tool_entry.py` (`asset-tool.cmd`):
 # 1. map models/textures/animations and hashes
 py -3.13 tools/niflod/asset_tool_entry.py scan extracted/ --out build/asset_graph.json
 
+# index game BSAs as well (no extraction needed; entries stay lazy)
+py -3.13 tools/niflod/asset_tool_entry.py scan --game "D:/FNV/Data" `
+    --include-bsa --out build/game_graph.json
+
 # 2. profile cost: triangles, draw calls, texture VRAM, collision, animation
 py -3.13 tools/niflod/asset_tool_entry.py profile --graph build/asset_graph.json `
     --out build/profile_report.json --profile static_prop
@@ -157,17 +161,42 @@ py -3.13 tools/niflod/asset_tool_entry.py generate-candidates extracted/ `
 
 # 4. apply approved recipes by source hash (no AI)
 py -3.13 tools/niflod/asset_tool_entry.py optimize extracted/ `
-    --recipes build/recipes --out build/optimized
+    --recipes build/recipes --out build/optimized --dry-run
+py -3.13 tools/niflod/asset_tool_entry.py optimize extracted/ `
+    --recipes build/recipes --out build/optimized --backup
 
 # 5. validate outputs and build a report dashboard
 py -3.13 tools/niflod/asset_tool_entry.py validate build/optimized --out build/validation
 py -3.13 tools/niflod/asset_tool_entry.py report build --out build/report
+
+# or run the whole chain once
+py -3.13 tools/niflod/asset_tool_entry.py pipeline extracted/ --out build `
+    --jobs 4 --recipes build/recipes --limit 5
 ```
+
+`pipeline` writes `asset_graph.json`, `profile_report.json`,
+`pipeline_report.json` and `report/index.html`, and records byte/triangle/VRAM/
+draw-call savings by profiling the optimized outputs. With `--recipes` it also
+writes `profile_optimized.json`, `asset_graph_optimized.json` and
+`validation_report.json`. `--dry-run` stops before candidates/optimization.
+`--skip-candidates` is useful when an external agent already has candidates.
+
+Scan behaviour:
+
+- loose files are hashed by default (`--no-hash` disables it);
+- `--include-bsa` indexes NIF/DDS/TGA/KF entries from `game/Data/*.bsa`;
+  BSA entries are hashed only with `--hash-bsa` (reading every entry is slow);
+- `--jobs N` parses models in parallel and keeps a deterministic node/edge
+  order; `--cache graph_cache.json` reuses metadata for unchanged files
+  (mtime+size, no absolute paths inside the cache).
 
 The graph stores original path, SHA-256, size, type, material IDs, texture
 references, LOD links, animation/collision costs and reverse `used_by_models`
-references. The profile report shows hotspots (triangles, draw calls, texture
-VRAM, collision) and a manual-review queue.
+references. BSA nodes additionally carry `source: {type: "bsa", archive,
+inner, compressed}`. The profile report shows hotspots (triangles, draw calls,
+texture VRAM, collision) and a manual-review queue. Optimize queues hash
+mismatches, import errors and stale recipes (`source_sha256` not present in the
+scanned inputs) instead of touching them.
 
 Single-asset analysis:
 
@@ -346,6 +375,10 @@ tools/niflod/
   metrics.py      counts and render/attribute errors
   validator.py    acceptance checks, NIF health, re-import validation
   recipes.py      profiles, recipes, apply/verify/export-lods
+  asset_graph.py  loose/BSA graph, hashes, mtime+size cache
+  profiling.py    cost hotspots and manual-review recommendations
+  pipeline.py     scan -> profile -> candidates -> optimize -> validate -> report
+  asset_tool.py   batch `asset-tool` commands
   agent_api.py    JSON-lines session for the external agent
   cli.py          `converter` commands
   texture/        DDS/PNG/TGA analyze, resize, mips, metrics, recipes, atlas
@@ -369,7 +402,9 @@ tools/niflod/
   rewrite the world's references.
 - Impostors are simple crossed/single quads, not octahedral atlases yet.
 - Character LOD is policy-only; NiSkinInstance decimation is not implemented.
-- Asset Graph scans loose files by default; hashing every BSA entry is not enabled.
+- Asset Graph scans loose files by default; `--include-bsa` indexes archives,
+  but BSA entries are hashed only with `--hash-bsa` and are not extracted or
+  rewritten in place.
 - Collision output is analysis/policy only; bhk rewriting is not implemented.
 - Batch `generate-candidates` is intentionally limited; run it on hotspots, not
   blindly on a whole game.
@@ -386,10 +421,31 @@ tools/niflod/
 - OCR is optional (`pytesseract`). Text regions supplied by the external agent
   are still measured and protected.
 
+## Data safety and CI
+
+- `tools/niflod/variants/` and `tools/niflod/outputs/` hold generated artifacts
+  and stay out of git. Never edit them as source; rebuild from a recipe.
+- Line endings are fixed by `.gitattributes` (LF for text, binary for
+  `*.nif`/`*.dds`/`*.png`/`*.bsa`/...). Use the safe normalizer below instead of
+  rewriting files with `open(path, "wb").write(open(path, "rb").read())`, which
+  truncates the file first:
+
+```powershell
+py -3.13 tools/niflod/tools/normalize_eol.py --check tools/niflod docs
+py -3.13 tools/niflod/tools/normalize_eol.py tools/niflod docs --dry-run
+py -3.13 tools/niflod/tools/normalize_eol.py tools/niflod docs --backup
+```
+
+- Use `py -3.13` locally. The repository's default `python` may be devkitPro's
+  build without numpy/Pillow.
+- GitHub Actions (`.github/workflows/ci.yml`) runs all three suites on Python
+  3.13 and checks whitespace/line endings on every push and pull request.
+
 ## Tests
 
 ```powershell
 py -3.13 -B -m unittest discover -s tools/niflod/tests
+py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
 python -B -m unittest discover -s tools/assets   # existing asset tests
 ```
 

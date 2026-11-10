@@ -7,6 +7,19 @@ remote `git@github.com:ponuno/CE-Lite.git`.
 Основная документация: `tools/niflod/README.md`, `docs/NIFLOD.md`,
 промпт агента: `docs/AGENT_PROMPT.md`.
 
+## 0. Статус выполнения
+
+- **M0 — сделано**: `.gitattributes`, безопасный
+  `tools/niflod/tools/normalize_eol.py`, `--dry-run`/`--backup` для batch
+  `optimize`/`apply-folder`, GitHub Actions на Python 3.13, предупреждения в
+  README.
+- **M1 — сделано**: `scan --include-bsa/--hash-bsa`, кэш графа по mtime+size,
+  `--jobs N` с детерминированным порядком, `asset-tool pipeline`,
+  `manual_review` по hash mismatch/import error/validation fail, stale recipes,
+  отчёт экономии bytes/triangles/draw calls/VRAM.
+- **Следующий milestone — M2** (material batching, atlas и UV rewrite), если не
+  решено иначе.
+
 ## 1. Где мы сейчас
 
 Инструмент — детерминированный asset pipeline, ИИ только анализирует и
@@ -57,7 +70,7 @@ tools/niflod/texture/tests             16 OK
 Порядок учитывает уже сделанное и твой приоритет «draw calls и реальная
 стоимость важнее слепого decimate».
 
-### M0. Стабилизация и защита данных (1–2 дня)
+### M0. Стабилизация и защита данных (1–2 дня) — сделано
 
 Задачи:
 
@@ -71,7 +84,7 @@ tools/niflod/texture/tests             16 OK
 
 Приёмка: CI зелёный; `git diff --check` чистый; тесты 154+.
 
-### M1. Asset Graph: BSA, кэш, полный batch (3–5 дней)
+### M1. Asset Graph: BSA, кэш, полный batch (3–5 дней) — сделано
 
 Сейчас `asset_graph.py` сканирует loose-файлы. Нужно:
 
@@ -256,7 +269,8 @@ py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
 ```
 
 3. Не трогать `tools/decompcc/cc1_target.json`.
-4. Начать с M0/M1: `.gitattributes`, CI, BSA scan, `asset-tool pipeline`.
+4. M0/M1 уже сделаны; следующий этап — M2: material batching, atlas, UV
+   rewrite в NIF, проверка draw calls/UV seams.
 5. После каждого этапа — коммит + push в `origin/main`.
 
 ## 8. Шаблон первого сообщения для нового чата

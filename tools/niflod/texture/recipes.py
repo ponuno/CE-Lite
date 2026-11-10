@@ -323,12 +323,21 @@ def _recipe_index(recipes_dir: str) -> tuple[dict[str, str], dict[str, str]]:
 
 
 def apply_folder(input_dir: str, recipes_dir: str, out_dir: str,
-                 game: str = "") -> dict:
+                 game: str = "", dry_run: bool = False,
+                 backup: bool = False) -> dict:
     by_sha, by_stem = _recipe_index(recipes_dir)
-    os.makedirs(out_dir, exist_ok=True)
     out_abs = os.path.abspath(out_dir)
+    backup_path = None
+    if backup and not dry_run and os.path.isdir(out_dir):
+        backup_path = out_dir.rstrip("\\/") + ".bak"
+        if os.path.exists(backup_path):
+            shutil.rmtree(backup_path)
+        shutil.copytree(out_dir, backup_path)
+    if not dry_run:
+        os.makedirs(out_dir, exist_ok=True)
     processed = 0
     applied = 0
+    planned = 0
     no_recipe = 0
     mismatches = 0
     errors = []
@@ -356,6 +365,11 @@ def apply_folder(input_dir: str, recipes_dir: str, out_dir: str,
                     no_recipe += 1
                     items.append({"path": path, "status": "no_recipe"})
                 continue
+            if dry_run:
+                planned += 1
+                items.append({"path": path, "status": "would_apply",
+                              "recipe": recipe})
+                continue
             try:
                 report = apply_texture_recipe(path, recipe, out_dir,
                                               game=game, write_copy=False)
@@ -371,7 +385,10 @@ def apply_folder(input_dir: str, recipes_dir: str, out_dir: str,
                 errors.append({"path": path, "error": str(exc)})
     report = {
         "processed": processed,
+        "planned": planned,
         "applied": applied,
+        "dry_run": dry_run,
+        "backup": backup_path,
         "no_recipe": no_recipe,
         "hash_mismatches": mismatches,
         "errors": errors,
@@ -380,7 +397,8 @@ def apply_folder(input_dir: str, recipes_dir: str, out_dir: str,
         "disk_saving": (1.0 - output_bytes / source_bytes) if source_bytes else 0.0,
         "items": items,
     }
-    with open(os.path.join(out_dir, "batch_report.json"), "w",
-              encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+    if not dry_run:
+        with open(os.path.join(out_dir, "batch_report.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
     return report

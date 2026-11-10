@@ -220,6 +220,39 @@ class BatchTests(unittest.TestCase):
             report = tex_recipes.apply_folder(input_dir, recipes_dir, out_dir)
             self.assertEqual(report["hash_mismatches"], 1)
 
+    def test_apply_folder_dry_run_and_backup(self):
+        with tempfile.TemporaryDirectory() as td:
+            input_dir = os.path.join(td, "input")
+            recipes_dir = os.path.join(td, "recipes")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(input_dir)
+            os.makedirs(recipes_dir)
+            path = os.path.join(input_dir, "a.dds")
+            write_dds(path, [make_rgba(64, 64)], "dxt1")
+            image = load_texture(path)
+            metrics = tex_metrics.compare(image.rgba, image.rgba,
+                                          source_bytes=100, output_bytes=100)
+            recipe = tex_recipes.make_texture_recipe(
+                image, "diffuse", [{"type": "resize", "width": 32,
+                                    "height": 32}], metrics)
+            with open(os.path.join(recipes_dir, "a.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(recipe, f)
+            dry = tex_recipes.apply_folder(input_dir, recipes_dir, out_dir,
+                                           dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["planned"], 1)
+            self.assertEqual(dry["applied"], 0)
+            self.assertFalse(os.path.exists(out_dir))
+            os.makedirs(out_dir)
+            with open(os.path.join(out_dir, "marker.txt"), "w") as f:
+                f.write("old")
+            report = tex_recipes.apply_folder(input_dir, recipes_dir, out_dir,
+                                              backup=True)
+            self.assertEqual(report["applied"], 1)
+            self.assertTrue(os.path.isfile(
+                os.path.join(out_dir + ".bak", "marker.txt")))
+
 
 class TextureLodTests(unittest.TestCase):
     def test_plan_and_export(self):

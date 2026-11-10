@@ -69,7 +69,8 @@
 ## Asset Graph, профилирование и batch
 
 - `asset_graph.py` — NIF → meshes/materials/textures/animations/collision/LOD,
-  SHA-256, размеры, `used_by_models`, LOD-связи.
+  SHA-256, размеры, `used_by_models`, LOD-связи; loose-файлы и BSA-архивы,
+  кэш метаданных по mtime+size, параллельный разбор (`--jobs`).
 - `profiling.py` — triangles/vertices/draw calls/texture VRAM/animation/
   collision/streaming size, hotspots и рекомендации.
 - `material_analysis.py` — material batches, near-duplicates, alpha modes,
@@ -78,15 +79,28 @@
   принимает внешний агент.
 - `collision.py` — анализ bhk и collision-LOD policy (без записи collision в NIF).
 - `asset_tool.py` — `scan/profile/generate-candidates/optimize/validate/report`.
+- `pipeline.py` — вся цепочка одной командой, с отчётом экономии и очередью
+  ручной проверки.
 
 ```powershell
-py -3.13 tools/niflod/asset_tool_entry.py scan extracted/ --out build/asset_graph.json
+py -3.13 tools/niflod/asset_tool_entry.py scan extracted/ --out build/asset_graph.json `
+    --cache build/graph_cache.json --jobs 4
+py -3.13 tools/niflod/asset_tool_entry.py scan --game "D:/FNV/Data" --include-bsa `
+    --out build/game_graph.json
 py -3.13 tools/niflod/asset_tool_entry.py profile --graph build/asset_graph.json --out build/profile_report.json
 py -3.13 tools/niflod/asset_tool_entry.py generate-candidates extracted/ --out build/candidates --limit 5
-py -3.13 tools/niflod/asset_tool_entry.py optimize extracted/ --recipes build/recipes --out build/optimized
-py -3.13 tools/niflod/asset_tool_entry.py validate build/optimized --out build/validation
+py -3.13 tools/niflod/asset_tool_entry.py optimize extracted/ --recipes build/recipes --out build/optimized --dry-run
+py -3.13 tools/niflod/asset_tool_entry.py optimize extracted/ --recipes build/recipes --out build/optimized --backup
+py -3.13 tools/niflod/asset_tool_entry.py validate build/optimized --out build/validation --recipes build/recipes
 py -3.13 tools/niflod/asset_tool_entry.py report build --out build/report
+py -3.13 tools/niflod/asset_tool_entry.py pipeline extracted/ --out build --jobs 4 --recipes build/recipes
 ```
+
+`pipeline` пишет `pipeline_report.json` с этапами, экономией
+bytes/triangles/draw calls/VRAM, stale-рецептами и `manual_review`
+(hash mismatch, import error, validation fail). `--dry-run` останавливается до
+кандидатов и оптимизации; `--skip-candidates` полезен, если кандидаты уже
+сделаны внешним агентом.
 
 ## Быстрый запуск
 
@@ -147,7 +161,7 @@ python -B -m unittest discover -s tools/assets
    переключения — вне инструмента.
 9. **OCR** — `pytesseract` опционален; внешний агент может передать регионы
    через API, инструмент проверит пиксельную ошибку и (при OCR) строку.
-10. **Asset Graph** — сканирует loose-файлы; полный обход BSA с хэшами пока
-    не включён.
+10. **Asset Graph** — `--include-bsa` индексирует архивы, но BSA-записи
+    хэшируются только с `--hash-bsa` и не извлекаются автоматически.
 11. **Collision** — анализ и policy; запись bhk collision-LOD в NIF не
     реализована.

@@ -124,10 +124,12 @@ def cmd_verify(args):
 
 def cmd_folder(args):
     report = tex_recipes.apply_folder(args.input, args.recipes, args.output,
-                                      game=args.game)
+                                      game=args.game, dry_run=args.dry_run,
+                                      backup=args.backup)
     print(json.dumps({k: report[k] for k in
-                      ("processed", "applied", "no_recipe", "hash_mismatches",
-                       "disk_saving", "errors")}, indent=2))
+                      ("processed", "planned", "applied", "no_recipe",
+                       "hash_mismatches", "disk_saving", "errors")},
+                     indent=2))
     return 0
 
 
@@ -291,6 +293,8 @@ def build_parser():
     p.add_argument("--recipes", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--game", default="")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--backup", action="store_true")
     p.set_defaults(func=cmd_folder)
 
     p = sub.add_parser("deps", help="scan NIF->texture dependencies")
