@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CELite locopt</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">CE</span>
+      <div>
+        <h1>locopt</h1>
+        <p>deterministic location budgets</p>
+      </div>
+    </div>
+    <div id="location-chip" class="chip">loading…</div>
+    <div id="status-chips" class="chips"></div>
+    <div class="spacer"></div>
+    <button id="refresh" class="btn ghost" title="Refresh (R)">Refresh</button>
+    <button id="toggle-logs" class="btn ghost" title="Toggle job log">Log</button>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="tab active">Overview <kbd>1</kbd></button>
+    <button data-tab="candidates" class="tab">Candidates <kbd>C</kbd></button>
+    <button data-tab="profiling" class="tab">Profiling <kbd>P</kbd></button>
+    <button data-tab="agent" class="tab">Agent <kbd>A</kbd></button>
+    <button data-tab="validation" class="tab">Validation</button>
+    <button data-tab="runtime" class="tab">Runtime</button>
+    <button data-tab="recipe" class="tab">Recipe</button>
+  </nav>
+
+  <main id="main">
+    <div id="error-banner" class="banner error hidden"></div>
+    <section id="tab-overview" class="panel active"></section>
+    <section id="tab-candidates" class="panel"></section>
+    <section id="tab-profiling" class="panel"></section>
+    <section id="tab-agent" class="panel"></section>
+    <section id="tab-validation" class="panel"></section>
+    <section id="tab-runtime" class="panel"></section>
+    <section id="tab-recipe" class="panel"></section>
+  </main>
+
+  <aside id="log-panel" class="log-panel">
+    <div class="log-head">
+      <strong>Job log</strong>
+      <input id="log-filter" placeholder="filter…" aria-label="Filter job log">
+      <label class="inline"><input id="log-autoscroll" type="checkbox" checked> auto</label>
+      <button id="log-clear" class="btn small ghost">clear</button>
+    </div>
+    <div id="log-lines" class="log-lines" aria-live="polite"></div>
+  </aside>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="modal-title">Details</strong>
+        <button id="modal-close" class="btn small ghost">close</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <span>AI comments are explanatory only; counts and validation are deterministic.</span>
+    <span id="footer-meta"></span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
