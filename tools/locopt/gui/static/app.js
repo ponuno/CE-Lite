@@ -824,6 +824,7 @@ function renderRecipe() {
       <pre id="recipe-json" class="mono" style="white-space:pre-wrap;max-height:520px;overflow:auto">loading…</pre>
     </div>
     <div class="stack">
+      <div class="card"><h2>Operation diff</h2><pre id="recipe-diff" class="mono" style="white-space:pre-wrap">loading…</pre></div>
       <div class="card"><h2>Build command</h2>
         <pre class="mono" style="white-space:pre-wrap" id="build-command">py -3.13 tools/converter/ce_convert.py build "&lt;Data&gt;" --recipes &lt;recipe-pack&gt; --out build</pre>
         <button class="btn small" id="copy-command">Copy command</button>
@@ -848,6 +849,13 @@ async function loadRecipe() {
     const recipe = await response.json();
     const pre = $("#recipe-json");
     if (pre) pre.textContent = JSON.stringify(recipe, null, 2);
+    const diff = $("#recipe-diff");
+    if (diff) {
+      const operations = recipe.operations || [];
+      diff.textContent = operations.length
+        ? operations.map((op) => `+ ${op.type}  ${JSON.stringify(op.parameters || {})}`).join("\n")
+        : "no operations (baseline preserved)";
+    }
     const cmd = $("#build-command");
     if (cmd) {
       const pack = ((data.files || {}).pack) || "build/locopt-pack";
