@@ -92,6 +92,36 @@
    `tools/niflod/README.md`; им и надо упрощать модели без `_lod.nif`.
    Запуск: `py -3.13 tools/niflod/converter.py ...`.
 
+## Текущее состояние (2026-11-11, M5j + M6: двери мира и HUD)
+
+**Главное:** world-game режим теперь играбелен по дверям. `convert_world.py`
+резолвит `XTEL` в `DOOR_SAME_CELL`/`DOOR_EXTERIOR`/`DOOR_INTERIOR` и собирает
+`interiors/<formid>.f3m` + `.game` для всех интерьеров, достижимых дверями
+региона (Goodsprings: 11 интерьеров). Runtime умеет `world_find_door`,
+`enter_interior`/`leave_interior`, `world_release_cells` и
+`world_draw_interior`; игрок в мире переведён на fixed step 60 Гц (загрузка
+интерьера давала `dt = 0.25` и протаскивала капсулу сквозь пол).
+
+**M6 HUD:** HP/AP/ammo-заглушки, prompt, FPS; `L` — отладочные строки,
+`START` — пауза (`START` продолжить, `SELECT` выйти), HUD раз в 60 кадров,
+прицел по умолчанию (`nocrosshair.txt` — opt-out).
+
+**Проверено в Azahar** (Vulkan, 100 % CPU, JIT off, `autoplay.txt = doors`,
+спавн у двери салуна): цикл салун ↔ улица три раза, внутри `grounded 1`,
+linear free 13,7 МиБ в интерьере и 7,3 МиБ в мире, без падений. Двери
+работают и в обратную сторону; `waiting_world` держит игрока, пока
+destination-ячейка не станет resident.
+
+**Сборка:** `2026-11-11T00:09:59Z-f3560831b2ca`, `fnvload.3dsx` SHA256
+`07DBF9DC3170CE04F4CF8709E2C8CA772DC2A72E817A5B5BEF6BE1108503403E`.
+Ассеты: `D:\fnv-world-lod` (30 ячеек + 11 интерьеров + 36 LOD-блоков);
+копия на карте — `H:\3ds\fnvviewer\world`, бинарник — `H:\3ds\fnvload.3dsx`.
+На карте включены `worldonly.txt`, `worldgame.txt` и `spawn.txt` у двери
+салуна; `autoplay.txt`/`maxframes.txt` удалены для ручной игры.
+
+**Осталось до конца stage 5:** полный WastelandNV, `WTHR`/`CLMT`, вода
+`NNAM`, object LOD, M7 — прогон на железе.
+
 ## Текущее состояние (2026-11-10, M5g)
 
 **Стриминг стал плавнее и перестал оставлять дыры.** LOD-ковёр больше не

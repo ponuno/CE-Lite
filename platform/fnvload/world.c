@@ -18,6 +18,7 @@
 #include "game_data.h"
 #include "world.h"
 #include "collision.h"
+#include "interact.h"
 
 #define WORLD_INDEX_MAGIC "W5M1"
 #define WORLD_INDEX_VERSION 1
@@ -587,6 +588,56 @@ const G5mCell* world_find_cell(int gx, int gy)
     return NULL;
 }
 
+bool world_interior_paths(u32 form_id, char* scene, size_t scene_size,
+                          char* game, size_t game_size)
+{
+    char rel[64];
+    snprintf(rel, sizeof rel, "interiors/%08X.f3m", (unsigned)form_id);
+    join_path(scene, scene_size, s_dir, rel);
+    snprintf(rel, sizeof rel, "interiors/%08X.game", (unsigned)form_id);
+    join_path(game, game_size, s_dir, rel);
+    return true;
+}
+
+const G5mDoor* world_find_door(const float eye[3], float yaw, float pitch,
+                               float max_dist, float* out_distance,
+                               const G5mCell** out_cell)
+{
+    const G5mDoor* best = NULL;
+    const G5mCell* best_cell = NULL;
+    float best_t = max_dist;
+    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+    {
+        WorldCellSlot* slot = &s_resident[i];
+        if (!slot->loaded || slot->lod_file || !slot->scene ||
+            slot->scene->cell_count == 0)
+            continue;
+        float t;
+        const G5mDoor* door = interact_find_door_cell(
+            &slot->scene->cells[0], eye, yaw, pitch, best_t, &t);
+        if (door)
+        {
+            best_t = t;
+            best = door;
+            best_cell = &slot->scene->cells[0];
+        }
+    }
+    if (out_distance) *out_distance = best_t;
+    if (out_cell) *out_cell = best_cell;
+    return best;
+}
+
+void world_release_cells(void)
+{
+    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+        unload_slot(&s_resident[i]);
+    for (int i = 0; i < WORLD_MAX_LOD; ++i)
+        unload_lod_slot(&s_lod_resident[i]);
+    s_center_valid = false;
+    s_prev_eye_valid = false;
+    s_vel[0] = s_vel[1] = 0.0f;
+}
+
 /* Floor division: C truncates toward zero, which maps -17/4 to -4 but the
  * LOD block containing cell -17 starts at -20.  The whole Goodsprings region
  * is at negative grid coordinates, so this used to select the wrong block. */
@@ -873,4 +924,25 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
     }
     if (s_dbg_fog && !s_dbg_no_fog) f3m_fog_end();
     trace_sync("end");
+}
+
+void world_draw_interior(C3D_RenderTarget* target, F3mCell* cell,
+                         const float eye[3], float yaw_deg, float pitch_deg)
+{
+    (void)target;
+    if (!cell) return;
+    f3m_stats_reset();
+    f3m_camera_begin(eye, yaw_deg, pitch_deg, 60000.0f);
+
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+    f3m_draw_cell_pass(cell, false, -1);
+
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    f3m_draw_cell_pass(cell, true, 1);
+    f3m_draw_cell_pass(cell, true, 0);
 }

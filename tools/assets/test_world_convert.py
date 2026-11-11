@@ -44,6 +44,13 @@ class WorldConvertTests(unittest.TestCase):
         self.assertTrue(convert_world.lod_path("D:/world", -20, 4)
                         .replace("\\", "/").endswith("lod/-20_4.f3m"))
 
+    def test_interior_paths_are_derived_from_form_id(self):
+        scene, game = convert_world.interior_paths("D:/world", 0x106185)
+        self.assertTrue(scene.replace("\\", "/")
+                        .endswith("interiors/00106185.f3m"))
+        self.assertTrue(game.replace("\\", "/")
+                        .endswith("interiors/00106185.game"))
+
     def test_read_f3m_bounds_reads_header_only(self):
         mesh = convert_cell.nif_mod.Mesh()
         mesh.vertices = [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0), (7.0, 8.0, 9.0)]
@@ -82,6 +89,55 @@ class WorldConvertTests(unittest.TestCase):
         self.assertAlmostEqual(mesh_right.vertices[0][2], 150.0)
         self.assertAlmostEqual(mesh_left.vertices[16][2], 100.0)
         self.assertAlmostEqual(mesh_right.vertices[16][2], 200.0)
+
+    def test_collect_interiors_follows_region_doors(self):
+        class Cell:
+            def __init__(self, form_id, gx, gy, interior=False):
+                self.form_id = form_id
+                self.grid_x = gx
+                self.grid_y = gy
+                self.is_interior = interior
+
+        class Ref:
+            def __init__(self, form_id, base_id, x, y, dest=None):
+                self.form_id = form_id
+                self.base_id = base_id
+                self.x = x
+                self.y = y
+                self.teleport = None
+                if dest is not None:
+                    self.teleport = type("T", (), {
+                        "dest_id": dest, "x": 10.0, "y": 20.0, "z": 30.0,
+                        "rz": 0.5})()
+
+        class Form:
+            signature = "DOOR"
+
+        class Fake:
+            def __init__(self):
+                self.refs_by_id = {}
+                self.by_id = {}
+
+            def form(self, form_id):
+                return Form() if form_id == 0xAA else None
+
+            def ref(self, form_id):
+                return self.by_id.get(form_id)
+
+            def cell_of_ref(self, ref):
+                return getattr(ref, "cell", None)
+
+        esm = Fake()
+        door = Ref(1, 0xAA, 100.0, 200.0, dest=2)
+        dest = Ref(2, 0xBB, 0.0, 0.0)
+        dest.cell = Cell(0x106185, 0, 0, interior=True)
+        esm.refs_by_id = {1: door, 2: dest}
+        esm.by_id = {1: door, 2: dest}
+        cell = Cell(0xDAEB9, 0, 0)
+        found = convert_world.collect_interiors(esm, [cell])
+        self.assertIn(0x106185, found)
+        self.assertEqual(found[0x106185]["pos"], (10.0, 20.0, 30.0))
+        self.assertEqual(found[0x106185]["doors"], 1)
 
     def test_signature_changes_with_budget(self):
         class Args:

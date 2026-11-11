@@ -351,16 +351,28 @@ static bool resolve_mesh(const G5mShape* shape, float pos[3], float radius,
     return moved;
 }
 
+/* Interior scenes have one cell that answers every grid query; without this
+ * the 3x3 neighbour walk would test its whole triangle soup nine times. */
+static bool seen_cell(const G5mCell* seen[9], int count, const G5mCell* cell)
+{
+    for (int i = 0; i < count; ++i)
+        if (seen[i] == cell) return true;
+    return false;
+}
+
 static bool resolve_floors(float pos[3], float radius, float height)
 {
     int gx = (int)floorf(pos[0] / 4096.0f);
     int gy = (int)floorf(pos[1] / 4096.0f);
     float best_z = -1e30f;
+    const G5mCell* seen[9];
+    int seen_count = 0;
     for (int dx = -1; dx <= 1; ++dx)
         for (int dy = -1; dy <= 1; ++dy)
         {
             const G5mCell* cell = find_cell(gx + dx, gy + dy);
-            if (!cell) continue;
+            if (!cell || seen_cell(seen, seen_count, cell)) continue;
+            seen[seen_count++] = cell;
             for (int si = 0; si < cell->shape_count; ++si)
             {
                 const G5mShape* shape = &cell->shapes[si];
@@ -424,11 +436,14 @@ static bool resolve_static(float pos[3], float radius, float height)
     for (int pass = 0; pass < COLLISION_PASSES; ++pass)
     {
         bool moved = false;
+        const G5mCell* seen[9];
+        int seen_count = 0;
         for (int dx = -1; dx <= 1; ++dx)
             for (int dy = -1; dy <= 1; ++dy)
             {
                 const G5mCell* cell = find_cell(gx + dx, gy + dy);
-                if (!cell) continue;
+                if (!cell || seen_cell(seen, seen_count, cell)) continue;
+                seen[seen_count++] = cell;
                 for (int i = 0; i < cell->shape_count; ++i)
                 {
                     const G5mShape* shape = &cell->shapes[i];

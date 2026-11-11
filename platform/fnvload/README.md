@@ -63,8 +63,9 @@ make
 - Ассеты: `sdmc:/3ds/fnvviewer/area.f3m` (F3M2, `--stream`) и
   `sdmc:/3ds/fnvviewer/area.game` (`G5M1`, `convert_area.py --game-data`).
 - Управление: circle pad — ходьба, C-stick/D-pad — обзор, B — прыжок,
-  X — присед, Y — бег/шаг, START — выход. Нижний экран — отладочный HUD
-  (FPS, позиция, resident cells, linear free).
+  X — присед, Y — бег/шаг, START — пауза (START продолжить, SELECT выйти),
+  L — отладочные строки. Нижний экран — HUD (HP/AP/ammo-заглушки, FPS,
+  prompt; позиция/resident/linear free — по L).
 - В этой итерации работают terrain heightfield + bhk static shapes
   (`G5M`), двери (`XTEL`) и переход exterior ↔ interior: луч 128 units,
   prompt «A: open» на нижнем экране, короткий чёрный fade, загрузка
@@ -85,6 +86,15 @@ make
 - `sdmc:/3ds/fnv/worldonly.txt` — пропускает стадии 0–3 и запускает
   free-fly просмотр каталога мира. Строка с `/` в файле задаёт каталог,
   иначе используется `sdmc:/3ds/fnvviewer/world/`.
+- `sdmc:/3ds/fnv/worldgame.txt` — тот же каталог, но с капсулой игрока,
+  гравитацией и коллизией по resident-ячейкам. Двери активны: луч 128 units,
+  prompt «A: open», переход в `interiors/<formid>.f3m` и обратно.
+- `interiors/` собирает `convert_world.py` для всех интерьеров, достижимых
+  дверями региона (по умолчанию; `--no-interiors` отключает). Это те же
+  `G5M1`-сайдкары с коллизией и обратными дверями.
+- START — пауза (START продолжить, SELECT выйти), L — показать/скрыть
+  отладочные строки HUD. Прицел включён по умолчанию; `nocrosshair.txt`
+  убирает его для A/B.
 - Ассеты собирает `tools/assets/convert_world.py`: `world.idx` (W5M1),
   `cells/<gx>_<gy>.f3m` + `.game`, `lod/<bx>_<by>.f3m`, общий
   `textures/`. Runtime держит плюс-образный ring из 5 ячеек

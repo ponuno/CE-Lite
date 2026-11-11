@@ -48,9 +48,15 @@ Layout (version 2)::
                 u16 indices[index_count]
         f32 lod_aabb[6]
 
-Doors whose destination cell is not part of this file store
-``dest_scene = dest_cell = -1``; the runtime can then load another scene or
-fall back to ``dest_pos``.  A future ``--interior`` pass will link scenes.
+Door destinations use ``dest_scene`` to tell the runtime what to load:
+
+* ``DOOR_SAME_CELL`` — the destination is another reference in the same scene;
+* ``DOOR_EXTERIOR`` — another exterior cell of the world catalog;
+* ``DOOR_INTERIOR`` — an interior cell converted to ``interiors/<formid>``;
+* ``DOOR_UNKNOWN`` — not resolved (old files, missing REFR).
+
+``dest_cell`` is the destination cell's form ID for the world/interior cases
+and the cell index inside the scene for ``DOOR_SAME_CELL``.
 
 Version 2 adds the world AABB (``bounds[6]``) to every static shape so the
 runtime broadphase does not have to transform vertices at load time.
@@ -78,6 +84,11 @@ SHAPE_SPHERE = 2
 SHAPE_CAPSULE = 3
 SHAPE_CONVEX = 4
 SHAPE_TRIANGLE_MESH = 5
+
+DOOR_UNKNOWN = -1
+DOOR_SAME_CELL = 0
+DOOR_EXTERIOR = 1
+DOOR_INTERIOR = 2
 
 DOOR_RECORD = struct.Struct("<I3f f 6f i i 3f f I")
 SCENE_HEADER = struct.Struct("<IiiI f 3f f I")
@@ -110,6 +121,27 @@ class GameDoor:
     def __repr__(self) -> str:
         return (f"GameDoor(0x{self.form_id:08X} at {self.pos!r} -> "
                 f"scene {self.dest_scene}, cell {self.dest_cell})")
+
+
+def door_destination(esm, ref, scene_cell_ids=()):
+    """Resolve an ``XTEL`` door into ``(dest_scene, dest_cell)``.
+
+    ``scene_cell_ids`` are the cells already present in the scene being
+    written; a destination among them is ``DOOR_SAME_CELL``.  Everything else
+    is classified by the destination cell itself, so the runtime can pick the
+    world catalog or ``interiors/<formid>`` without parsing ESM at run time.
+    """
+    if ref is None or getattr(ref, "teleport", None) is None:
+        return DOOR_UNKNOWN, DOOR_UNKNOWN
+    dest_ref = esm.ref(ref.teleport.dest_id)
+    dest_cell = esm.cell_of_ref(dest_ref) if dest_ref is not None else None
+    if dest_cell is None:
+        return DOOR_UNKNOWN, DOOR_UNKNOWN
+    if dest_cell.form_id in scene_cell_ids:
+        return DOOR_SAME_CELL, dest_cell.form_id
+    if dest_cell.is_interior:
+        return DOOR_INTERIOR, dest_cell.form_id
+    return DOOR_EXTERIOR, dest_cell.form_id
 
 
 class GameShape:

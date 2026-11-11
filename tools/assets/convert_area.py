@@ -510,19 +510,17 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                 game_cell = game_cells_by_grid.get((0, 0))
             if game_cell is None:
                 continue
-            dest_ref = esm.ref(ref.teleport.dest_id)
-            dest_cell = esm.cell_of_ref(dest_ref) if dest_ref else None
-            dest_scene = 0 if (dest_cell is not None and
-                               dest_cell.form_id in cell_index) else -1
-            dest_cell_index = (cell_index[dest_cell.form_id]
-                               if dest_scene == 0 else -1)
+            dest_scene, dest_cell_id = game_data.door_destination(
+                esm, ref, cell_index)
+            if dest_scene == game_data.DOOR_SAME_CELL:
+                dest_cell_id = cell_index[dest_cell_id]
             game_cell.doors.append(game_data.GameDoor(
                 form_id=ref.form_id,
                 pos=(ref.x, ref.y, ref.z),
                 yaw=ref.rz,
                 aabb=game_data.door_aabb((ref.x, ref.y, ref.z), ref.rz),
                 dest_scene=dest_scene,
-                dest_cell=dest_cell_index,
+                dest_cell=dest_cell_id,
                 dest_pos=(ref.teleport.x, ref.teleport.y, ref.teleport.z),
                 dest_yaw=ref.teleport.rz,
             ))

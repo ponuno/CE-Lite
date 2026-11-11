@@ -710,6 +710,40 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   (1,0 млн tris) до бюджета 30 FPS.
 
 
+### Stage 5 M5j + M6: двери мира, интерьеры и HUD (2026-11-11)
+
+- **Двери в per-cell мире.** `game_data.door_destination()` резолвит `XTEL`
+  в `DOOR_SAME_CELL`/`DOOR_EXTERIOR`/`DOOR_INTERIOR` и `dest_cell` (form ID).
+  `convert_world.py` пишет это в `cells/<gx>_<gy>.game`; `convert_area.py`
+  использует тот же helper (в area-режиме `game.c` по-прежнему переключает
+  сцены сам).
+- **Интерьеры.** `convert_world.py` собирает все интерьеры, достижимые
+  дверями региона, в `interiors/<formid>.f3m` + `.game` (Goodsprings: 11;
+  `--no-interiors` отключает, `--interior-max-texture 128` по умолчанию).
+  Это те же `G5M1`-сайдкары с коллизией и обратными дверями.
+- **Runtime.** `world_find_door` ищет дверь по resident-ячейкам;
+  `enter_interior`/`leave_interior` освобождают кольцо мира
+  (`world_release_cells`), грузят интерьер и переключают collision source;
+  `world_draw_interior` рисует одну ячейку без неба/LOD. `waiting_world`
+  держит игрока, пока destination-ячейка не станет resident.
+- **Fixed step.** Игрок в мире обновляется шагом 1/60 с (до 4 шагов за
+  кадр). Без этого загрузка интерьера давала `dt = 0.25`, гравитация
+  протаскивала капсулу сквозь пол (наблюдалось падение с 3460 до −20000).
+- **Collision dedupe.** Интерьер отвечает на все grid-запросы, поэтому
+  3×3-обход в `resolve_static`/`resolve_floors` пропускает уже проверенную
+  ячейку (иначе 310 shapes × 9).
+- **M6 HUD.** HP/AP/ammo-заглушки, prompt, FPS; `L` — debug-строки,
+  `START` — пауза (`START` resume, `SELECT` quit), HUD раз в 60 кадров,
+  прицел по умолчанию (`nocrosshair.txt` — opt-out). `autoplay.txt = doors`
+  — unattended-цикл дверей.
+- **Проверено в Azahar:** цикл салун ↔ улица три раза, `grounded 1` внутри,
+  linear free 13,7 МиБ в интерьере / 7,3 МиБ в мире, без падений.
+- **Тесты:** `python -B -m unittest discover -s tools/assets` — 115
+  (добавлены `door_destination`, `collect_interiors`, `interior_paths`).
+- **Сборка:** `2026-11-11T00:09:59Z-f3560831b2ca`, `fnvload.3dsx` SHA256
+  `07DBF9DC3170CE04F4CF8709E2C8CA772DC2A72E817A5B5BEF6BE1108503403E`.
+  Ассеты — `D:\fnv-world-lod`; копия на карте — `H:\3ds\fnvviewer\world`.
+
 1. **Стадия 3 закрыта (эмулятор).** На 3DS stage 3 теперь доходит до настоящего ESM; следующий
    прогон на железе должен пройти `LoadDataFiles` (проверено на эмуляторе с ESM-only корнем):
    - после успеха — ассеты: BSA/текстуры/модели (`Fallout - Meshes.bsa` 1 ГБ, `Fallout - Misc.bsa`

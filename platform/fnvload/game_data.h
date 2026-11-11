@@ -26,6 +26,12 @@ extern "C" {
 #define G5M_SHAPE_CONVEX 4
 #define G5M_SHAPE_TRIANGLE_MESH 5
 
+/* Door destination kinds (G5mDoor.dest_scene). */
+#define G5M_DOOR_UNKNOWN -1
+#define G5M_DOOR_SAME_CELL 0
+#define G5M_DOOR_EXTERIOR 1
+#define G5M_DOOR_INTERIOR 2
+
 typedef struct
 {
     u32 form_id;

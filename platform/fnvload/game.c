@@ -80,6 +80,26 @@ static bool autoplay_look(void)
     return v != 0;
 }
 
+/* Returns true to resume, false to quit. */
+static bool pause_loop(void)
+{
+    hud_pause(true);
+    while (aptMainLoop())
+    {
+        hidScanInput();
+        u32 down = hidKeysDown();
+        if (down & KEY_START)
+        {
+            hud_pause(false);
+            return true;
+        }
+        if (down & KEY_SELECT)
+            return false;
+        gspWaitForVBlank();
+    }
+    return false;
+}
+
 static void snap_to_ground(float pos[3])
 {
     float ground;
@@ -226,7 +246,13 @@ int game_run(const char* scene_path, const char* game_path,
         hidScanInput();
         u32 held = hidKeysHeld();
         u32 down = hidKeysDown();
-        if (down & KEY_START) break;
+        if (down & KEY_START)
+        {
+            if (!pause_loop()) break;
+            last = os_ticks();
+            continue;
+        }
+        if (down & KEY_L) hud_set_debug(!hud_debug());
         if (max_frames > 0 && frames >= max_frames) break;
 
         if (auto_play)
@@ -376,7 +402,7 @@ int game_run(const char* scene_path, const char* game_path,
 
         if (dt > 0.0f)
             fps = fps * 0.9f + (1.0f / dt) * 0.1f;
-        if ((frames % 15) == 0)
+        if ((frames % 60) == 0)
             hud_update(player.pos, player.yaw * (180.0f / 3.14159265f),
                        player.grounded, player.crouched, player.running,
                        stream_resident_count(), frames, fps,

@@ -11,9 +11,23 @@
 #include "hud.h"
 #include "collision.h"
 #include "player.h"
+#include "interact.h"
 
 #define WORLD_LOOK_SPEED 1.7f
 #define WORLD_MOVE_SPEED 600.0f
+#define WORLD_DOOR_DIST 128.0f
+#define WORLD_DOOR_COOLDOWN 30
+#define WORLD_PI 3.14159265f
+#define WORLD_FIXED_DT (1.0f / 60.0f)
+
+/* Collision source while an interior is loaded: one cell, no grid. */
+static const G5mCell* s_interior_cell;
+static const G5mCell* interior_cell_source(int gx, int gy)
+{
+    (void)gx;
+    (void)gy;
+    return s_interior_cell;
+}
 
 /* Optional frame cap for automated shutdown/perf runs:
  * sdmc:/3ds/fnv/maxframes.txt = N. */
@@ -108,6 +122,122 @@ static bool autoplay_pan(void)
     return v != 0;
 }
 
+/* "doors": stand still, rotate slowly and press A every 30 frames.  Used to
+ * verify the exterior -> interior -> exterior cycle without a human. */
+static bool autoplay_doors(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "doors"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
+/* Crosshair is on by default now that the world path is stable; the debug
+ * file keeps the old opt-out for A/B runs. */
+static bool crosshair_enabled(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 1;
+        FILE* f = fopen("sdmc:/3ds/fnv/nocrosshair.txt", "rb");
+        if (f)
+        {
+            v = 0;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
+/* Returns true to resume, false to quit. */
+static bool pause_loop(void)
+{
+    hud_pause(true);
+    while (aptMainLoop())
+    {
+        hidScanInput();
+        u32 down = hidKeysDown();
+        if (down & KEY_START)
+        {
+            hud_pause(false);
+            return true;
+        }
+        if (down & KEY_SELECT)
+            return false;
+        gspWaitForVBlank();
+    }
+    return false;
+}
+
+static bool enter_interior(const char* dir, u32 form_id, const float pos[3],
+                           float yaw, F3mCell* cell, G5mScene** scene)
+{
+    char scene_path[640], game_path[640];
+    world_interior_paths(form_id, scene_path, sizeof scene_path,
+                         game_path, sizeof game_path);
+    plat_log("world: enter interior 0x%08X at %.1f %.1f %.1f yaw %.3f\n",
+             (unsigned)form_id, pos[0], pos[1], pos[2], yaw);
+    /* The world ring and the interior must not compete for linear memory. */
+    world_release_cells();
+    C3D_FrameSync();
+    f3m_texture_cache_collect();
+    if (!f3m_load_scene(scene_path, dir))
+    {
+        plat_log("world: interior scene missing: %s\n", scene_path);
+        f3m_free_scene();
+        return false;
+    }
+    memset(cell, 0, sizeof *cell);
+    if (!f3m_load_cell_into(0, cell))
+    {
+        plat_log("world: interior geometry failed: %s\n", scene_path);
+        f3m_free_scene();
+        return false;
+    }
+    *scene = game_data_read_scene(game_path);
+    if (!*scene || (*scene)->cell_count == 0)
+    {
+        plat_log("world: interior game data failed: %s\n", game_path);
+        if (*scene) game_data_scene_free(*scene);
+        *scene = NULL;
+        f3m_unload_cell(cell);
+        f3m_free_scene();
+        return false;
+    }
+    s_interior_cell = &(*scene)->cells[0];
+    collision_set_cell_source(interior_cell_source);
+    plat_log("world: interior 0x%08X: %d meshes, %d doors, %d shapes, "
+             "cell %d,%d, linear free %u\n", (unsigned)form_id,
+             cell->mesh_count, (*scene)->cells[0].door_count,
+             (*scene)->cells[0].shape_count, (*scene)->cells[0].gx,
+             (*scene)->cells[0].gy, (unsigned)linearSpaceFree());
+    return true;
+}
+
+static void leave_interior(F3mCell* cell, G5mScene** scene)
+{
+    collision_set_cell_source(world_find_cell);
+    s_interior_cell = NULL;
+    if (*scene)
+    {
+        game_data_scene_free(*scene);
+        *scene = NULL;
+    }
+    f3m_unload_cell(cell);
+    f3m_free_scene();
+}
+
 /* Debug override: sdmc:/3ds/fnv/spawn.txt = "x y z yaw_deg [pitch_deg]". */
 static bool read_spawn_override(float pos[3], float* yaw_rad, float* pitch_rad)
 {
@@ -197,11 +327,11 @@ int world_run(const char* dir, int max_frames)
     }
     float eye[3] = { pos[0], pos[1], pos[2] };
     bool player_mode = world_game_enabled();
-    /* Free-fly streams cells without their .game collision data, but the
-     * spawn still needs the terrain height once.  Force .game on while the
-     * spawn cell arrives, then switch it off for the rest of the run.  In
-     * player mode collision stays on. */
-    if (!player_mode) world_set_game_data(true);
+    /* The spawn warm-up needs the terrain height from .game.  In player mode
+     * collision stays on; free-fly turns it off again after the snap.  This
+     * must happen before the first world_update: otherwise cells load without
+     * their .game sidecar and the spawn never finds the ground. */
+    world_set_game_data(true);
     /* Warm the ring until the spawn cell is resident, then put the camera on
      * the terrain.  The index spawn is a hint; LAND is the authority.
      * Cells stream mesh-by-mesh now, so give the loader enough frames to
@@ -244,21 +374,37 @@ int world_run(const char* dir, int max_frames)
                  feet[0], feet[1], feet[2], ground);
     }
 
+    /* M5 world-game doors: the world catalog is exterior-only, so a door with
+     * an interior destination swaps the ring for interiors/<formid>.f3m. */
+    F3mCell interior_cell;
+    memset(&interior_cell, 0, sizeof interior_cell);
+    G5mScene* interior_scene = NULL;
+    bool in_interior = false;
+    bool waiting_world = false;
+    u32 interior_id = 0;
+    int door_cooldown = 0;
+    float saved_pos[3] = { 0.0f, 0.0f, 0.0f };
+    float saved_yaw = 0.0f;
+    bool crosshair = crosshair_enabled();
+
     bool auto_play = autoplay();
     bool auto_turn = autoplay_turn();
     bool auto_look = autoplay_look();
     bool auto_pan = autoplay_pan();
+    bool auto_doors = autoplay_doors();
     if (auto_play && max_frames <= 0) max_frames = 1800;
     if (max_frames <= 0) max_frames = read_max_frames();
     if (auto_play || max_frames > 0)
         plat_log("world: autoplay: %s (max %d frames)\n",
-                 auto_play ? (auto_pan ? "panning"
+                 auto_play ? (auto_doors ? "door cycle"
+                            : auto_pan ? "panning"
                             : auto_look ? "looking around"
                                         : "flying forward")
                            : "manual",
                  max_frames);
     unsigned long long freq = os_tick_freq();
     unsigned long long last = os_ticks();
+    float accum = 0.0f;
     float fps = 0.0f;
     /* Worst frame in the current 300-frame window: a streaming hitch shows
      * up here even when the average FPS looks fine. */
@@ -276,7 +422,15 @@ int world_run(const char* dir, int max_frames)
         hidScanInput();
         u32 held = hidKeysHeld();
         u32 down = hidKeysDown();
-        if (down & KEY_START) break;
+        if (down & KEY_START)
+        {
+            if (!player_mode) break;
+            if (!pause_loop()) break;
+            last = os_ticks();
+            accum = 0.0f;
+            continue;
+        }
+        if (down & KEY_L) hud_set_debug(!hud_debug());
         if (max_frames > 0 && frames >= max_frames) break;
 
         unsigned long long now = os_ticks();
@@ -287,7 +441,13 @@ int world_run(const char* dir, int max_frames)
 
         if (auto_play)
         {
-            if (auto_pan)
+            if (auto_doors)
+            {
+                held |= KEY_CSTICK_RIGHT;
+                if ((frames % 30) == 0)
+                    down |= KEY_A;
+            }
+            else if (auto_pan)
             {
                 /* stationary slow pan; movement handled below */
             }
@@ -299,6 +459,8 @@ int world_run(const char* dir, int max_frames)
                 if (auto_turn && (frames % 240) < 120)
                     held |= KEY_CSTICK_RIGHT;
             }
+            if (!auto_doors && player_mode && (frames % 120) == 0)
+                down |= KEY_A;
         }
 
         circlePosition pad;
@@ -312,10 +474,27 @@ int world_run(const char* dir, int max_frames)
         float length = sqrtf(mx * mx + my * my);
         if (length > 1.0f) { mx /= length; my /= length; }
         if (length < 0.15f) mx = my = 0.0f;
+        if (auto_play && auto_doors) mx = my = 0.0f;
 
         if (player_mode)
         {
-            player_update(&player, dt, held, down, mx, my);
+            if (!waiting_world)
+            {
+                /* Fixed step: a streaming hitch or a scene load must not turn
+                 * one gravity step into a 187-unit drop through the floor. */
+                accum += dt;
+                if (accum > 0.25f) accum = 0.25f;
+                int steps = 0;
+                while (accum >= WORLD_FIXED_DT && steps < 4)
+                {
+                    player_update(&player, WORLD_FIXED_DT, held,
+                                  steps == 0 ? down : 0, mx, my);
+                    accum -= WORLD_FIXED_DT;
+                    ++steps;
+                }
+                if (steps == 4 && accum >= WORLD_FIXED_DT)
+                    accum = 0.0f;
+            }
             player_eye(&player, eye);
             yaw = player.yaw;
             pitch = player.pitch;
@@ -351,9 +530,138 @@ int world_run(const char* dir, int max_frames)
             eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2];
         }
 
+        if (door_cooldown > 0) --door_cooldown;
+        const G5mDoor* door = NULL;
+        float door_dist = 0.0f;
+        if (player_mode && !waiting_world && door_cooldown == 0)
+        {
+            if (in_interior && interior_scene)
+                door = interact_find_door_cell(&interior_scene->cells[0], eye,
+                                               player.yaw, player.pitch,
+                                               WORLD_DOOR_DIST, &door_dist);
+            else if (!in_interior)
+                door = world_find_door(eye, player.yaw, player.pitch,
+                                       WORLD_DOOR_DIST, &door_dist, NULL);
+        }
+        char prompt[64] = {0};
+        if (door)
+            snprintf(prompt, sizeof prompt, "%s",
+                     door->locked ? "Locked" : "A: open");
+        if (door && !door->locked && (down & KEY_A))
+        {
+            float dest[3] = { door->dest_pos[0], door->dest_pos[1],
+                              door->dest_pos[2] };
+            float dest_yaw = door->dest_yaw + WORLD_PI;
+            if (in_interior)
+            {
+                if (door->dest_scene == G5M_DOOR_INTERIOR &&
+                    (u32)door->dest_cell != interior_id)
+                {
+                    u32 next_id = (u32)door->dest_cell;
+                    leave_interior(&interior_cell, &interior_scene);
+                    in_interior = false;
+                    if (enter_interior(dir, next_id, dest, dest_yaw,
+                                       &interior_cell, &interior_scene))
+                    {
+                        player_init(&player, dest, dest_yaw);
+                        player_eye(&player, eye);
+                        in_interior = true;
+                        interior_id = next_id;
+                    }
+                    else
+                    {
+                        player_init(&player, saved_pos, saved_yaw);
+                        player_eye(&player, eye);
+                        waiting_world = true;
+                    }
+                }
+                else
+                {
+                    plat_log("world: leave interior 0x%08X -> %.1f %.1f %.1f\n",
+                             (unsigned)interior_id, dest[0], dest[1], dest[2]);
+                    leave_interior(&interior_cell, &interior_scene);
+                    in_interior = false;
+                    player_init(&player, dest, dest_yaw);
+                    player_eye(&player, eye);
+                    waiting_world = true;
+                }
+                door_cooldown = WORLD_DOOR_COOLDOWN;
+                last = os_ticks();
+                accum = 0.0f;
+                continue;
+            }
+            if (door->dest_scene == G5M_DOOR_INTERIOR)
+            {
+                /* enter_interior() unloads the world ring, so the door (owned
+                 * by a resident .game scene) must be copied out first. */
+                u32 dest_id = (u32)door->dest_cell;
+                saved_pos[0] = player.pos[0];
+                saved_pos[1] = player.pos[1];
+                saved_pos[2] = player.pos[2];
+                saved_yaw = player.yaw;
+                if (enter_interior(dir, dest_id, dest, dest_yaw,
+                                   &interior_cell, &interior_scene))
+                {
+                    player_init(&player, dest, dest_yaw);
+                    player_eye(&player, eye);
+                    in_interior = true;
+                    interior_id = dest_id;
+                    plat_log("world: entered interior 0x%08X\n",
+                             (unsigned)interior_id);
+                }
+                else
+                {
+                    /* Keep the player where the door was; the ring reloads. */
+                    player_init(&player, saved_pos, saved_yaw);
+                    player_eye(&player, eye);
+                    waiting_world = true;
+                }
+                door_cooldown = WORLD_DOOR_COOLDOWN;
+                last = os_ticks();
+                accum = 0.0f;
+                continue;
+            }
+            if (door->dest_scene == G5M_DOOR_EXTERIOR ||
+                door->dest_scene == G5M_DOOR_SAME_CELL)
+            {
+                plat_log("world: door 0x%08X -> %.1f %.1f %.1f\n",
+                         (unsigned)door->form_id, dest[0], dest[1], dest[2]);
+                player_init(&player, dest, dest_yaw);
+                player_eye(&player, eye);
+                waiting_world = true;
+                door_cooldown = WORLD_DOOR_COOLDOWN;
+                last = os_ticks();
+                accum = 0.0f;
+                continue;
+            }
+            plat_log("world: door 0x%08X has no destination (scene %d)\n",
+                     (unsigned)door->form_id, door->dest_scene);
+        }
+
         unsigned long long update_start = os_ticks();
-        world_update(eye);
+        if (!in_interior)
+            world_update(eye);
         unsigned long long update_end = os_ticks();
+
+        if (waiting_world && !in_interior)
+        {
+            int gx = (int)floorf(player.pos[0] / 4096.0f);
+            int gy = (int)floorf(player.pos[1] / 4096.0f);
+            if (world_find_cell(gx, gy))
+            {
+                float ground = 0.0f;
+                if (collision_terrain_height(player.pos[0], player.pos[1],
+                                             &ground) &&
+                    player.pos[2] < ground + 200.0f)
+                    player.pos[2] = ground;
+                player.vel[0] = player.vel[1] = player.vel[2] = 0.0f;
+                player_eye(&player, eye);
+                pos[0] = eye[0]; pos[1] = eye[1]; pos[2] = eye[2];
+                waiting_world = false;
+                plat_log("world: destination cell %d,%d resident, resume\n",
+                         gx, gy);
+            }
+        }
 
         bool trace = world_trace_enabled();
         if (trace) plat_log("world: frame %d begin\n", frames);
@@ -361,8 +669,13 @@ int world_run(const char* dir, int max_frames)
         unsigned long long draw_start = os_ticks();
         C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
         C3D_FrameDrawOn(target);
-        world_draw(target, eye, yaw * (180.0f / 3.14159265f),
-                   pitch * (180.0f / 3.14159265f));
+        if (in_interior)
+            world_draw_interior(target, &interior_cell, eye,
+                                yaw * (180.0f / 3.14159265f),
+                                pitch * (180.0f / 3.14159265f));
+        else
+            world_draw(target, eye, yaw * (180.0f / 3.14159265f),
+                       pitch * (180.0f / 3.14159265f));
         unsigned long long draw_end = os_ticks();
         {
             const F3mStats* fs = f3m_stats();
@@ -373,16 +686,6 @@ int world_run(const char* dir, int max_frames)
             all_meshes += fs->meshes; all_culled += fs->culled;
             all_tev += fs->tev_updates; all_texbind += fs->tex_binds;
             ++win_stat_frames; ++all_stat_frames;
-        }
-        /* The crosshair is optional: it is drawn after the last trace point,
-         * and was never verified on PICA200 hardware.  Enable it with
-         * sdmc:/3ds/fnv/crosshair.txt once the world itself is stable. */
-        static int crosshair = -1;
-        if (crosshair < 0)
-        {
-            FILE* cf = fopen("sdmc:/3ds/fnv/crosshair.txt", "rb");
-            crosshair = cf != NULL;
-            if (cf) fclose(cf);
         }
         if (crosshair)
         {
@@ -417,18 +720,20 @@ int world_run(const char* dir, int max_frames)
                        player_mode ? player.grounded : true,
                        player_mode ? player.crouched : false,
                        player_mode ? player.running : false,
-                       world_resident_count(), frames, fps,
-                       (unsigned)linearSpaceFree(), NULL);
+                       in_interior ? 1 : world_resident_count(), frames, fps,
+                       (unsigned)linearSpaceFree(),
+                       prompt[0] ? prompt : NULL);
         if ((frames % 300) == 0)
         {
             float avg_update = timing_frames ? update_ms_sum / timing_frames : 0.0f;
             float avg_draw = timing_frames ? draw_ms_sum / timing_frames : 0.0f;
             plat_log("world: frame %d pos %.1f %.1f %.1f, cell %d,%d, "
-                     "resident %d, lod %d, textures %d, linear free %u, "
-                     "vram free %u, fps %.1f, worst %.1f ms\n",
+                     "resident %d, lod %d, interior %d, textures %d, "
+                     "linear free %u, vram free %u, fps %.1f, worst %.1f ms\n",
                      frames, pos[0], pos[1], pos[2], world_center_gx(),
                      world_center_gy(), world_resident_count(),
-                     world_resident_lod_count(), f3m_texture_cache_count(),
+                     world_resident_lod_count(), in_interior ? 1 : 0,
+                     f3m_texture_cache_count(),
                      (unsigned)linearSpaceFree(),
                      (unsigned)vramSpaceFree(), fps, worst_dt * 1000.0f);
             plat_log("world: submit avg %.1f draws, %.0f tris, %.1f meshes, "
@@ -468,6 +773,8 @@ int world_run(const char* dir, int max_frames)
                  100.0 * (double)all_culled / (double)all_meshes,
                  (double)all_tev / all_stat_frames,
                  (double)all_texbind / all_stat_frames);
+    if (in_interior)
+        leave_interior(&interior_cell, &interior_scene);
     world_free();
     f3m_gpu_shutdown(target);
     return frames;

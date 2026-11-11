@@ -413,5 +413,23 @@ Runtime:
   Azahar: 1800 кадров, 5 resident + 9 LOD, ~26–35 FPS, без дыр и крэшей.
   Осталось: крупные меши читаются с SD 50–350 мс — чанковые чтения или
   фоновый prefetch.
-- **Дальше:** полный WastelandNV, погодные `WTHR`, вода `NNAM`, world-game
-  режим с дверями, затем M6 HUD и M7 железо.
+- **M5j — двери в мире и интерьеры (2026-11-11):** `convert_world.py`
+  резолвит `XTEL` в `DOOR_SAME_CELL`/`DOOR_EXTERIOR`/`DOOR_INTERIOR` и
+  пишет `dest_cell` (form ID). Для всех интерьеров, достижимых дверями
+  региона, он собирает `interiors/<formid>.f3m` + `.game` (11 интерьеров
+  Goodsprings, `--no-interiors` отключает). Runtime: `world_find_door` по
+  resident-ячейкам, `enter_interior`/`leave_interior`, `world_release_cells`
+  (интерьер и кольцо не конкурируют за linear), `world_draw_interior`.
+  Игрок в мире переведён на fixed step 60 Гц: после загрузки интерьера
+  `dt` достигал 0.25 с, и гравитация протаскивала капсулу сквозь пол.
+  `collision.c` дедуплицирует ячейки в 3×3-обходе (интерьер отвечает на все
+  grid-запросы). Проверено в Azahar: цикл салун ↔ улица три раза,
+  `grounded 1` внутри, linear free 13,7 МиБ в интерьере и 7,3 МиБ в мире.
+- **M6 — HUD и пауза (2026-11-11):** нижний экран показывает HP/AP/ammo-
+  заглушки, FPS, prompt и управление; `L` скрывает/показывает отладочные
+  строки (pos/cell/resident/linear free). `START` — пауза (`START`
+  продолжить, `SELECT` выйти), HUD обновляется раз в 60 кадров. Прицел
+  включён по умолчанию (`nocrosshair.txt` — opt-out). `autoplay.txt = doors`
+  — unattended-цикл дверей (стоять, вращаться, A каждые 30 кадров).
+- **Дальше:** полный WastelandNV, погодные `WTHR`, вода `NNAM`, object LOD,
+  затем M7 железо.

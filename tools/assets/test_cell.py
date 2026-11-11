@@ -461,9 +461,10 @@ class GameSceneTests(unittest.TestCase):
         door = game_cell.doors[0]
         self.assertEqual(door.form_id, 0x2000)
         self.assertEqual(door.pos, (100.0, 200.0, 300.0))
-        # Destination cell is not part of this area.
-        self.assertEqual(door.dest_scene, -1)
-        self.assertEqual(door.dest_cell, -1)
+        # Destination cell is not part of this area: it is another exterior
+        # cell, so the runtime can load it from the world catalog.
+        self.assertEqual(door.dest_scene, game_data.DOOR_EXTERIOR)
+        self.assertEqual(door.dest_cell, 0x9998)
         self.assertEqual(door.dest_pos, (500.0, 600.0, 700.0))
         self.assertEqual(scene.spawn, (1.0, 2.0, 1003.0))
         self.assertAlmostEqual(scene.spawn_yaw, 0.5)

@@ -47,6 +47,68 @@ def make_scene():
     return scene
 
 
+class _FakeCell:
+    def __init__(self, form_id, interior=False):
+        self.form_id = form_id
+        self.is_interior = interior
+
+
+class _FakeRef:
+    def __init__(self, form_id, dest_id=None, cell=None):
+        self.form_id = form_id
+        self.teleport = None
+        if dest_id is not None:
+            self.teleport = type("T", (), {"dest_id": dest_id})()
+        self.cell = cell
+
+
+class _FakeEsm:
+    def __init__(self):
+        self.refs = {}
+        self.cells = {}
+
+    def add(self, ref, cell):
+        self.refs[ref.form_id] = ref
+        self.cells[ref.form_id] = cell
+
+    def ref(self, form_id):
+        return self.refs.get(form_id)
+
+    def cell_of_ref(self, ref):
+        return self.cells.get(ref.form_id) if ref else None
+
+
+class DoorDestinationTests(unittest.TestCase):
+    def test_same_cell(self):
+        esm = _FakeEsm()
+        dest = _FakeRef(2, cell=_FakeCell(0x10))
+        esm.add(dest, _FakeCell(0x10))
+        door = _FakeRef(1, dest_id=2)
+        self.assertEqual(game_data.door_destination(esm, door, {0x10}),
+                         (game_data.DOOR_SAME_CELL, 0x10))
+
+    def test_exterior_and_interior(self):
+        esm = _FakeEsm()
+        ext = _FakeRef(2, cell=_FakeCell(0x20))
+        esm.add(ext, _FakeCell(0x20))
+        door = _FakeRef(1, dest_id=2)
+        self.assertEqual(game_data.door_destination(esm, door),
+                         (game_data.DOOR_EXTERIOR, 0x20))
+        inside = _FakeRef(3, cell=_FakeCell(0x30, interior=True))
+        esm.add(inside, _FakeCell(0x30, interior=True))
+        door2 = _FakeRef(4, dest_id=3)
+        self.assertEqual(game_data.door_destination(esm, door2),
+                         (game_data.DOOR_INTERIOR, 0x30))
+
+    def test_unresolved(self):
+        esm = _FakeEsm()
+        door = _FakeRef(1, dest_id=99)
+        self.assertEqual(game_data.door_destination(esm, door),
+                         (game_data.DOOR_UNKNOWN, game_data.DOOR_UNKNOWN))
+        self.assertEqual(game_data.door_destination(esm, None),
+                         (game_data.DOOR_UNKNOWN, game_data.DOOR_UNKNOWN))
+
+
 class G5mTests(unittest.TestCase):
     def test_roundtrip(self):
         scene = make_scene()

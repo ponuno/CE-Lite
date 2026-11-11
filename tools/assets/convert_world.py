@@ -113,6 +113,11 @@ def lod_path(out: str, bx: int, by: int) -> str:
     return os.path.join(out, "lod", f"{bx}_{by}.f3m")
 
 
+def interior_paths(out: str, form_id: int):
+    base = os.path.join(out, "interiors", f"{form_id:08X}")
+    return base + ".f3m", base + ".game"
+
+
 # ---- terrain edges ----------------------------------------------------------
 
 class TerrainEdges:
@@ -347,17 +352,15 @@ def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
             form = esm.form(ref.base_id)
             if form is None or form.signature != "DOOR":
                 continue
-            dest = esm.ref(ref.teleport.dest_id)
-            dest_cell = esm.cell_of_ref(dest) if dest is not None else None
-            same_cell = dest_cell is not None and \
-                dest_cell.form_id == cell.form_id
+            dest_scene, dest_cell_id = game_data.door_destination(
+                esm, ref, {cell.form_id})
             game_cell.doors.append(game_data.GameDoor(
                 form_id=ref.form_id,
                 pos=(ref.x, ref.y, ref.z),
                 yaw=ref.rz,
                 aabb=game_data.door_aabb((ref.x, ref.y, ref.z), ref.rz),
-                dest_scene=0 if same_cell else -1,
-                dest_cell=0 if same_cell else -1,
+                dest_scene=dest_scene,
+                dest_cell=dest_cell_id,
                 dest_pos=(ref.teleport.x, ref.teleport.y, ref.teleport.z),
                 dest_yaw=ref.teleport.rz,
             ))
@@ -376,6 +379,112 @@ def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
 
 
 GAME = None
+
+
+# ---- interiors --------------------------------------------------------------
+
+def collect_interiors(esm: esm_mod.EsmFile, cells) -> dict[int, dict]:
+    """Find interior cells reachable through doors of the converted region.
+
+    The result maps the interior cell form ID to the first exterior door
+    destination (feet position/yaw) so the interior scene has a sensible
+    fallback spawn even though the runtime always uses the door's ``XTEL``.
+    """
+    wanted = {(cell.grid_x, cell.grid_y) for cell in cells}
+    found: dict[int, dict] = {}
+    for ref in esm.refs_by_id.values():
+        if ref.teleport is None:
+            continue
+        gx = math.floor(ref.x / CELL_SIZE)
+        gy = math.floor(ref.y / CELL_SIZE)
+        if (gx, gy) not in wanted:
+            continue
+        form = esm.form(ref.base_id)
+        if form is None or form.signature != "DOOR":
+            continue
+        dest_scene, dest_cell = game_data.door_destination(esm, ref)
+        if dest_scene != game_data.DOOR_INTERIOR:
+            continue
+        entry = found.setdefault(dest_cell, {
+            "pos": (ref.teleport.x, ref.teleport.y, ref.teleport.z),
+            "yaw": ref.teleport.rz,
+            "doors": 0,
+        })
+        entry["doors"] += 1
+    return found
+
+
+def interior_options(args, base, out: str, scene_path: str):
+    opts = SimpleNamespace(**vars(base))
+    opts.max_texture = args.interior_max_texture
+    opts.max_normal = args.interior_max_normal
+    opts.max_refs = 0
+    opts.max_model_triangles = 0
+    opts.max_cell_triangles = 0
+    opts.mesh_bin = 0.0
+    opts.decimate = 0.0
+    opts.use_lod = False
+    opts.include_land = False
+    opts.include_water = False
+    opts.bake_terrain = False
+    opts.radius = 0.0
+    opts.center = None
+    opts.flip_v = True
+    opts.scene_path = scene_path
+    opts.camera_path = None
+    opts.report_path = None
+    opts.write_scene = True
+    opts.baked_textures = {}
+    opts.terrain_tiles = None
+    opts.mesh_filter = None
+    opts.out_dir = out
+    return opts
+
+
+def convert_interior_cell(esm: esm_mod.EsmFile, game: GameFiles, cell, out: str,
+                          esm_path: str, args, base, entry: dict,
+                          cache: dict, signature: str) -> dict:
+    """Convert one interior cell to ``interiors/<formid>.f3m`` + ``.game``."""
+    scene_path, game_path = interior_paths(out, cell.form_id)
+    key = f"0x{cell.form_id:08X}"
+    entry_cache = cache.setdefault("interiors", {})
+    cached = entry_cache.get(key)
+    if (not args.rebuild and cached is not None and
+            cached.get("signature") == signature and
+            os.path.isfile(scene_path) and os.path.isfile(game_path)):
+        return {"cell": cell.edid, "form_id": key, "cached": True,
+                "scene": scene_path, "game": game_path}
+
+    opts = interior_options(args, base, out, scene_path)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        result = convert_cell.convert_cell_core(
+            esm, game, cell, out, esm_path, opts)
+    report = result.report
+    item = {"cell": cell, "scene": {"meshes": result.batches},
+            "report": report}
+    spawn = entry.get("pos", (0.0, 0.0, 0.0))
+    spawn_yaw = float(entry.get("yaw", 0.0))
+    gscene = convert_area.build_game_scene(
+        esm, [item], None, spawn, spawn_yaw, [],
+        no_doors=args.no_doors, game=game,
+        no_collision=args.no_collision)
+    game_data.write_g5m(game_path, [gscene])
+    entry_cache[key] = {
+        "signature": signature,
+        "edid": cell.edid,
+        "bounds_min": report.get("bounds_min"),
+        "bounds_max": report.get("bounds_max"),
+        "vertices": report.get("scene", {}).get("vertices", 0),
+        "triangles": report.get("scene", {}).get("triangles", 0),
+        "doors": sum(len(c.doors) for c in gscene.cells),
+        "shapes": sum(len(c.shapes) for c in gscene.cells),
+    }
+    return {"cell": cell.edid, "form_id": key, "cached": False,
+            "scene": scene_path, "game": game_path,
+            "doors": entry_cache[key]["doors"],
+            "shapes": entry_cache[key]["shapes"],
+            "triangles": entry_cache[key]["triangles"]}
 
 
 # ---- spawn ------------------------------------------------------------------ ------------------------------------------------------------------
@@ -439,6 +548,9 @@ def conversion_signature(esm_path: str, args) -> str:
         "no_water": args.no_water,
         "no_normal_maps": args.no_normal_maps,
         "no_textures": args.no_textures,
+        "interiors": not getattr(args, "no_interiors", False),
+        "interior_max_texture": getattr(args, "interior_max_texture", 128),
+        "interior_max_normal": getattr(args, "interior_max_normal", 64),
     }, sort_keys=True)
 
 
@@ -570,6 +682,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not write bhk collision shapes")
     ap.add_argument("--no-doors", action="store_true",
                     help="do not write REFR.XTEL door links")
+    ap.add_argument("--no-interiors", action="store_true",
+                    help="do not convert interior cells reachable from the "
+                         "region's doors")
+    ap.add_argument("--interior-max-texture", type=int, default=128,
+                    help="largest interior diffuse texture side (default 128)")
+    ap.add_argument("--interior-max-normal", type=int, default=64,
+                    help="largest interior normal-map side (default 64)")
     ap.add_argument("--no-lod", action="store_true",
                     help="do not build baked level-4 terrain LOD")
     ap.add_argument("--lod-rings", type=int, default=1,
@@ -817,6 +936,35 @@ def main(argv: list[str] | None = None) -> int:
         index.cells.append(world_index.WorldCell(
             gx, gy, lo, hi, flags))
 
+    # ---- interiors ----------------------------------------------------------
+    interior_report = []
+    if not args.no_interiors and not args.no_doors:
+        reachable = collect_interiors(esm, cells)
+        if reachable:
+            os.makedirs(os.path.join(out, "interiors"), exist_ok=True)
+            print(f"interiors: {len(reachable)} reachable cells")
+            for number, (form_id, entry) in enumerate(
+                    sorted(reachable.items()), 1):
+                cell = esm.cell_by_formid(form_id)
+                if cell is None:
+                    errors.append(f"interior 0x{form_id:08X}: cell not found")
+                    continue
+                isig = f"{sig}|interior|0x{form_id:08X}"
+                try:
+                    info = convert_interior_cell(
+                        esm, GAME, cell, out, esm_path, args, base, entry,
+                        cache, isig)
+                except Exception as exc:
+                    errors.append(f"interior 0x{form_id:08X}: "
+                                  f"{type(exc).__name__}: {exc}")
+                    print(f"  [{number}/{len(reachable)}] 0x{form_id:08X} "
+                          f"{cell.edid}: failed {type(exc).__name__}: {exc}")
+                    continue
+                interior_report.append(info)
+                print(f"  [{number}/{len(reachable)}] 0x{form_id:08X} "
+                      f"{cell.edid}: {'cached' if info['cached'] else 'wrote'}"
+                      f"{'' if info['cached'] else ' %d doors, %d shapes' % (info['doors'], info['shapes'])}")
+
     # Save the cell cache after every run so a crash keeps finished cells.
     save_json(cache_path, cache)
 
@@ -879,6 +1027,8 @@ def main(argv: list[str] | None = None) -> int:
         "cells": len(index.cells),
         "cache_hits": cache_hits,
         "cells_skipped_empty": skipped_empty,
+        "interiors": interior_report,
+        "interior_count": len(interior_report),
         "lod_blocks": lod_count,
         "spawn": list(spawn_pos),
         "spawn_yaw": spawn_yaw,

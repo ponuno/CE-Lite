@@ -4,6 +4,7 @@
 #include <3ds.h>
 #include <citro3d.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "render_f3m.h"
 #include "game_data.h"
@@ -83,6 +84,22 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
 
 /* Collision source over resident cells (see collision_set_cell_source). */
 const G5mCell* world_find_cell(int gx, int gy);
+
+/* Door interaction across resident (non-LOD) cells.  ``out_cell`` receives the
+ * cell that owns the door, which is needed to resolve same-cell links. */
+const G5mDoor* world_find_door(const float eye[3], float yaw, float pitch,
+                               float max_dist, float* out_distance,
+                               const G5mCell** out_cell);
+
+/* Interior catalog: convert_world writes interiors/<formid>.f3m + .game. */
+bool world_interior_paths(u32 form_id, char* scene, size_t scene_size,
+                          char* game, size_t game_size);
+/* Drop every resident cell/LOD block but keep the index (used when entering an
+ * interior so the two scenes never compete for linear memory). */
+void world_release_cells(void);
+/* Draw one interior cell without sky/LOD (opaque, then transparent). */
+void world_draw_interior(C3D_RenderTarget* target, F3mCell* cell,
+                         const float eye[3], float yaw_deg, float pitch_deg);
 
 /* Free-fly mode for assets/streaming tests (worldonly.txt). */
 int world_run(const char* dir, int max_frames);
