@@ -21,17 +21,23 @@ IMPOBJ    := build/imports.o
 BUILDID   := build/build_id.o
 GAMESRC   := render_f3m stream game_data collision player hud interact game render_test world world_run read_delay \
              game_pause game_state save_format save_player save_inventory save_world \
-             save_quests save_physics save_metadata save_game save_debug \
-             save_physics_bridge \
+             save_quests save_physics save_metadata save_npc save_game save_debug \
+             save_physics_bridge npc \
+             item combat inventory_runtime \
              pipboy pipboy_theme pipboy_text pipboy_draw pipboy_assets \
              pipboy_input pipboy_state pipboy_notify pipboy_settings pipboy_inventory \
              pipboy_stat pipboy_items pipboy_data pipboy_map \
              top_ui top_ui_theme top_ui_draw top_ui_text top_ui_crosshair top_ui_prompt \
              top_ui_feedback top_ui_status top_ui_markers top_ui_dialogue top_ui_assets \
+             ui_textures ui_font_data ui_icon_data \
              physics_shapes physics_events physics_objects physics_broadphase \
              physics_solver physics physics_interaction physics_projectiles \
-             physics_save physics_debug event_log
-GAMEOBJ   := $(GAMESRC:%=build/%.o) build/meshview_shbin.o
+             physics_save physics_debug event_log \
+             perf_report render_sort tex_budget lod_select tex_pack
+UI_BIN    := build/ui_font_monofonto_t3x.o build/ui_font_fixedsys_t3x.o \
+             build/ui_icons_t3x.o build/ui_compass_t3x.o
+GAMEOBJ   := $(GAMESRC:%=build/%.o) build/meshview_shbin.o \
+             build/meshview_nobump_shbin.o $(UI_BIN)
 .DELETE_ON_ERROR:
 
 all: fnvload.3dsx
@@ -69,7 +75,7 @@ build/%.o: %.c
 	@mkdir -p build
 	$(PREFIX)gcc $(CFLAGS) -Ibuild -Iplatform/src -c $< -o $@
 
-$(GAMEOBJ): $(wildcard *.h) build/meshview_shbin.h
+$(GAMEOBJ): $(wildcard *.h) build/meshview_shbin.h build/meshview_nobump_shbin.h
 
 $(IMPOBJ): platform/src/imports.c
 	@mkdir -p build
@@ -97,6 +103,32 @@ build/meshview_shbin.h: build/meshview_shbin.s
 
 build/meshview_shbin.o: build/meshview_shbin.s
 	$(PREFIX)as -march=armv6k $< -o $@
+
+# No-bump vertex shader variant: same uniforms and outputs, but the normal and
+# tangent transform plus the quaternion build are dropped.  Bound per mesh when
+# the bump unit is off, which is every mesh in the measured Goodsprings route.
+build/meshview_nobump.shbin: meshview_nobump.v.pica
+	@mkdir -p build
+	$(DEVKITPRO)/tools/bin/picasso -o $@ $<
+
+build/meshview_nobump_shbin.s: build/meshview_nobump.shbin
+	@mkdir -p build
+	$(DEVKITPRO)/tools/bin/bin2s -a 4 -H build/meshview_nobump_shbin.h $< > $@
+
+build/meshview_nobump_shbin.h: build/meshview_nobump_shbin.s
+	@test -f $@ || $(DEVKITPRO)/tools/bin/bin2s -a 4 -H $@ build/meshview_nobump.shbin > /dev/null
+
+build/meshview_nobump_shbin.o: build/meshview_nobump_shbin.s
+	$(PREFIX)as -march=armv6k $< -o $@
+
+# UI atlases are already tiled/swizzled by tex3ds (tools/ui/build_ui_assets.py).
+build/ui_%_t3x.s: ui/%.t3x
+	@mkdir -p build
+	$(DEVKITPRO)/tools/bin/bin2s -a 4 -H build/ui_$*_t3x.h $< > $@
+
+build/ui_%_t3x.o: build/ui_%_t3x.s
+	$(PREFIX)as -march=armv6k $< -o $@
+
 
 $(BUILDID): FORCE tools/gen_build_id.py
 	@mkdir -p build

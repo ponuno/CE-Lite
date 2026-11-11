@@ -8,6 +8,8 @@ Related documents:
 
 - `docs/PHYSICS.md` — dynamic-object physics: modules, step order, converter
   rules and game-loop wiring.
+- `docs/NPC.md` — placed actors: converter policy, runtime module, behaviour,
+  interaction and the `NPCS` save section.
 - `docs/REPOSITORY-MAP.md` — where every current file lives.
 - `docs/BUILD-AND-TEST.md` — how to build and test the current baseline.
 - Historical/handoff notes: `docs/CONTEXT.md`, `docs/NIFLOD.md`,
@@ -153,41 +155,52 @@ working: `renderonly.txt`, `gameonly.txt`, `worldonly.txt`, `play.txt`,
 | `game_data.c/.h` | G5M1 reader, terrain, doors, static shapes | `runtime/` or `streaming/` |
 | `collision.c/.h` | Terrain height, capsule vs static shapes, floor resolution, `collision_physics_query()` static-world adapter | `collision/` |
 | `physics*.c/.h` | Dynamic-object physics: shapes, events, body pool, broadphase, solver, world step, interaction, projectiles, save, debug draw | `physics/` |
+| `npc.c/.h` | Placed-actor pool: spawn from G5M v4, idle wander, capsule ray, damage/death, talk lines, save bridge | `actors/` |
 | `player.c/.h` | Capsule player, input, gravity, fixed-step motion | `player/` |
 | `interact.c/.h` | Door ray/AABB, prompt selection | `player/` or `runtime/` |
 | `hud.c/.h` | Bottom-screen debug HUD | `hud/` |
 | `game.c/.h` | Stage-5 loop, exterior/interior transition, fade | `runtime/` |
 | `world_run.c` | Free-fly M5 viewer, autoplay, profiling log | `runtime/` / `diagnostics/` |
+| `perf_report.c/.h` | Unified per-frame record, 256-frame ring, average/worst/1% low, memory trend, `perf:` and `perf_summary:` lines | `diagnostics/` |
+| `render_sort.c/.h` | Material key, stable submission order, opaque vs transparent policy, state-transition counting | `render/` |
+| `tex_budget.c/.h` | VRAM/linear byte accounting, priority + LRU eviction, pinning, over-budget reporting | `render/` |
+| `lod_select.c/.h` | Projected pixel size, five levels with dead band, sub-pixel cull | `render/` |
 | `render_test.c/.h` | Stage-4 debug viewer | `diagnostics/` or stable debug entry |
 | `read_delay.c/.h` | Reproducible SD read delay injection | `diagnostics/` |
 | `os_3ds.c` | 3DS virtual memory, threads, game root, log | `runtime/` |
 
 ### 3.4 Renderer responsibilities today
 
-`render_f3m.c` is a 2,171-line module that currently owns all of the following:
+`render_f3m.c` is a 3,192-line module that currently owns all of the following.
+The four helper modules above are called from it; none of them calls back into
+the renderer.
 
 1. **F3M parsing and lifetime** — F3M1 scenes, F3M2 containers, v1–v5 vertex
    decoding, packed/quantized vertex fix-up, mesh bounds.
 2. **Texture cache** — path-keyed table, refcounts, collect/flush, `.t3x`
    import, VRAM/linear fallback, texture lifetime deferred to a safe frame
-   point.
+   point, byte accounting and priority/LRU eviction through `tex_budget.c`.
 3. **GPU setup** — citro3d init, render target, shader program, attribute
    layout, fixed-function light environment, LUT, fog LUT.
 4. **Camera and projection** — look-at, 55° vertical FOV, 5:3 aspect,
    world-space frustum capture, sun direction in view space.
 5. **Culling** — whole-cell conservative frustum test, per-mesh AABB/sphere
-   test, distance rejection for small props.
+   test, distance rejection for small props, sub-pixel rejection through
+   `lod_select.c`.
 6. **Sky** — procedural gradient dome, optional WastelandNV cloud plane.
 7. **TEV/material state** — lit/unlit, textured/untextured, alpha test,
    blend, two-sided cull, detail-map stage, bump mode.
 8. **Pass ordering** — opaque textured before untextured; transparent water
-   first, then other transparent geometry.
+   first, then other transparent geometry; within a pass, opaque meshes submit
+   in material-key order and transparent meshes back-to-front, both through
+   `render_sort.c`.
 9. **Debug geometry** — crosshair.
 10. **Statistics** — meshes, draws, triangles, culled, textured, blended, TEV
-    updates, texture binds.
+    updates, texture binds, state changes (emitted and unsorted), LOD culls.
 11. **Debug switches** — `nocull`, `nostate`, `nodist`, `drawtrace`,
     `batchcolors`, `notex`, `noalpha`, `notrans`, `nomip`, `nocollect`,
-    `texrefs`, `loadtrace`, `nodetail`, `nonormal`, `nocloudsky`.
+    `texretain`, `nosort`, `lodpx`, `texrefs`, `loadtrace`, `nodetail`,
+    `nonormal`, `nocloudsky`.
 
 This is why Phase 3 splits the file. The split must be mechanical first:
 the public `render_f3m.h` interface and the emitted GPU commands stay the same.
@@ -201,13 +214,18 @@ the public `render_f3m.h` interface and the emitted GPU commands stay the same.
 - Cells are unloaded before new ones are loaded to avoid a heap peak.
 - The ring centre has 512-unit hysteresis and prefetch aims 3 seconds ahead of
   the current motion.
-- The texture cache is refcounted and path-keyed, but there is **no byte
-  budget, no LRU ordering, no priority and no pinning**.
+- The texture cache is refcounted and path-keyed. `tex_budget.c` adds byte
+  accounting (VRAM and linear pools), priority classes, pinning and LRU
+  eviction; eviction only runs in retention mode (`texretain.txt`), so the
+  default lifetime rule is unchanged.
 - Geometry is allocated per mesh; there are no arenas yet.
-- `world_run.c` reports FPS, worst frame, resident/LOD counts, texture cache
-  count, linear free, VRAM free, draws, triangles, meshes, culled, TEV
-  updates, texture binds, CPU update/draw time, GPU drawing/processing time
-  and command-buffer usage every 300 frames.
+- `perf_report.c` aggregates the per-frame record over a 256-frame ring and
+  emits `perf:` every 300 frames plus a `perf_summary:` at the end of the run:
+  FPS average/worst/1% low, resident/LOD counts, texture cache bytes, linear
+  and VRAM free, draws, triangles, meshes, culled, LOD culls, TEV updates,
+  texture binds, state changes, CPU update/draw time, GPU drawing/processing
+  time, command-buffer usage, streaming stalls, physics step time and the
+  memory trend.
 
 ### 3.6 Collision and player today
 
@@ -220,6 +238,10 @@ the public `render_f3m.h` interface and the emitted GPU commands stay the same.
 - Dynamic bodies (`physics*.c`) run on the same 60 Hz step. They are
   platform-neutral and reach static collision only through
   `collision_physics_query()`. See `docs/PHYSICS.md`.
+- Placed actors (`npc.c`) spawn from the G5M v4 cell, wander inside a home
+  radius, face or approach the player, and share the view ray with doors and
+  bodies. They are platform-neutral and reach the terrain through an
+  `NpcGroundFn` callback. See `docs/NPC.md`.
 - This is a vertical slice, not a complete game.
 
 ---
@@ -451,22 +473,23 @@ Gates:
 
 | Area | State | Risk |
 |---|---|---|
-| Shader variants | One heavy vertex shader for all mesh types | GPU cost on simple meshes |
-| Renderer split | Monolithic `render_f3m.c` | Hard to test, high merge risk |
+| Shader variants | One heavy vertex shader for all mesh types; variants specified with gates in `docs/RENDERING.md` §1.1 but not shipped | GPU cost on simple meshes; each variant needs an unmeasured lighting change |
+| Renderer split | Monolithic `render_f3m.c` (3,192 lines) with four extracted helpers | Hard to test, high merge risk |
 | Frame state cache | Per-pass locals only | Redundant state across passes/cells |
-| Material sorting | Pass-local loops, no material key | Draw calls and state changes not minimized |
-| Texture cache | Refcount only | No byte budget/LRU, can pin memory |
+| Material sorting | Material key + stable sort in `render_sort.c`; opaque by key, transparent back-to-front | Win not yet measured on hardware |
+| Texture cache | Refcount + byte budget + priority/LRU in `tex_budget.c`; eviction only in retention mode | Default lifetime rules unchanged, so streaming stays conservative |
 | Memory arenas | Per-mesh allocation | Fragmentation and peak memory |
 | Streaming | Incremental one-mesh load | No per-frame byte budget, no async prefetch |
-| LOD runtime | Tools export policy; runtime does not consume it | Fixed distance heuristics only |
+| LOD runtime | `lod_select.c` computes projected size and a sub-pixel cull; F3M stores one mesh per object so no level switching | Fixed distance heuristics still decide the rest |
 | HLOD/impostors | Offline tools exist | No runtime shader/support |
-| Culling | Cell + mesh frustum + distance | No occlusion/portal/PVS |
+| Culling | Cell + mesh frustum + distance + sub-pixel | No occlusion/portal/PVS |
 | Collision | Terrain + static bhk primitives | No MOPP rebuild |
-| Dynamic physics | Box/sphere/capsule bodies, 64 max, one save file | No ragdolls/vehicles/cloth; convex hulls approximated as boxes; one static mesh per query |
-| Player slice | Movement, doors, HUD | No full game loop, inventory, scripts |
+| Dynamic physics | Box/sphere/capsule bodies, 64 max, one save file, `safe`/`balanced`/`performance` budgets, broadphase timing | No ragdolls/vehicles/cloth; convex hulls approximated as boxes; one static mesh per query; hitscan gunplay does not spawn projectiles |
+| Placed actors | 64 max, idle wander, capsule ray, damage/death, save state | No skeleton/animation, navmesh, factions, combat AI or enemy fire |
+| Player slice | Movement, aim/sprint/crouch, doors, pickup, inventory, weapons, gunplay, HUD | No V.A.T.S., perks, critical/limb damage, weapon animation or scripts |
 | Skinning | Read-only analysis + policy | No skin-aware decimation |
 | Weather/water | Fixed clear-day sky + simple water | No WTHR/NNAM |
-| Profiling | Per-window log counters | Missing the full per-frame schema |
+| Profiling | `perf_report.c` emits the full per-frame schema with 1% low and memory trend | No hardware run yet; `linear_largest` is not reported because libctru exposes no query |
 | A/B measurement | Azahar numbers exist | Not enough New 3DS hardware runs |
 | Oblivion NIF | Unsupported | Reader only handles 20.2.0.7 |
 

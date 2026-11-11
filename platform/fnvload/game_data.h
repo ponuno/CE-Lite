@@ -32,9 +32,10 @@ extern "C" {
 #define G5M_DOOR_EXTERIOR 1
 #define G5M_DOOR_INTERIOR 2
 
-/* Version 3 added the per-cell dynamic-object section.  Readers accept both. */
+/* Version 3 added the per-cell dynamic-object section.  Version 4 added the
+ * per-cell NPC section.  Readers accept 2, 3 and 4. */
 #define G5M_VERSION_MIN 2
-#define G5M_VERSION_MAX 3
+#define G5M_VERSION_MAX 4
 
 /* On-disk body types.  Must match PhysicsBodyType in physics_objects.h. */
 #define G5M_BODY_STATIC 0
@@ -68,6 +69,18 @@ extern "C" {
 #define G5M_ACTION_DAMAGE 0x80u
 
 #define G5M_DYNAMIC_RECORD_SIZE 108
+
+/* On-disk NPC flags.  Must match NPC_FLAG_* in npc.h. */
+#define G5M_NPC_HOSTILE 0x0001u
+#define G5M_NPC_ESSENTIAL 0x0002u
+#define G5M_NPC_DEAD 0x0004u
+#define G5M_NPC_FRIENDLY 0x0008u
+#define G5M_NPC_TRADER 0x0010u
+#define G5M_NPC_GUARD 0x0020u
+#define G5M_NPC_PERSISTENT 0x0040u
+
+#define G5M_NPC_NAME_MAX 32
+#define G5M_NPC_RECORD_SIZE 72
 
 typedef struct
 {
@@ -116,6 +129,19 @@ typedef struct
 typedef struct
 {
     u32 form_id;
+    u32 base_form_id;
+    u32 flags;
+    float pos[3];
+    float yaw;
+    float health;
+    float radius;
+    float height;
+    char name[G5M_NPC_NAME_MAX];
+} G5mNpc;
+
+typedef struct
+{
+    u32 form_id;
     int gx, gy;
     u32 flags;
     float terrain[G5M_TERRAIN_POINTS];
@@ -125,6 +151,8 @@ typedef struct
     G5mShape* shapes;
     int dynamic_count;
     G5mDynamic* dynamics;
+    int npc_count;
+    G5mNpc* npcs;
 } G5mCell;
 
 typedef struct

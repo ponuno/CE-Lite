@@ -49,6 +49,14 @@ class ContentCache:
             if sha256_file(output) != expected:
                 self.misses += 1
                 return None
+            cached_ext = os.path.splitext(str(meta["output_name"]))[1].lower()
+            wanted_ext = os.path.splitext(destination)[1].lower()
+            if cached_ext and wanted_ext and cached_ext != wanted_ext:
+                # Never hand back a payload in a container the caller did not
+                # ask for: a PNG copied to ``texture.dds`` would corrupt the
+                # overlay while still passing the extension guard downstream.
+                self.misses += 1
+                return None
             os.makedirs(os.path.dirname(os.path.abspath(destination)) or ".",
                         exist_ok=True)
             shutil.copyfile(output, destination)
@@ -62,10 +70,18 @@ class ContentCache:
         if not self.enabled or not os.path.isfile(output):
             return False
         base, meta_path = self._paths(key)
+        new_extension = os.path.splitext(output)[1].lower()
         if os.path.isfile(meta_path):
-            return False
+            try:
+                existing = load_json(meta_path)
+            except Exception:  # noqa: BLE001 - treat unreadable meta as absent
+                existing = {}
+            existing_extension = os.path.splitext(
+                str(existing.get("output_name") or ""))[1].lower()
+            if existing_extension == new_extension:
+                return False
         os.makedirs(base, exist_ok=True)
-        extension = os.path.splitext(output)[1].lower()
+        extension = new_extension
         output_name = "output" + extension
         temp_dir = base + ".tmp"
         if os.path.isdir(temp_dir):

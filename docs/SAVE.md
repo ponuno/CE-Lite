@@ -43,9 +43,15 @@ valid.  Known sections with an unsupported version fail with
 |---|---:|---|
 | `PLAYER` | 1 | FormID, world/cell, position, quaternion, HP/AP/radiation, flags, status effects |
 | `INVENTORY` | 1 | base FormID, instance ID, count, condition, equipped/favourite/owned flags |
+
+The runtime inventory/combat bridge (`docs/CHARACTER-CONTROLS.md`) treats an
+ammo entry as the reserve.  The loaded magazine is part of `CombatState` and is
+not a separate section; a load fills it from the saved reserve.  Weapon
+condition is stored in the equipped entry's `condition` field.
 | `QUEST` | 1 | quest FormID, stage, completed/failed/active flags |
 | `WORLD` | 1 | reference FormID, cell, state flags/value, optional transform |
 | `DYNAMIC_OBJECTS` | 1 | logical body state (FormID, cell, flags, state, transform, velocity) |
+| `NPCS` | 1 | placed-actor state (FormID, cell, flags including dead, health, position, yaw) |
 | `TIME` | 1 | absolute game seconds and day |
 | `METADATA` | 1 | level, XP, caps, SPECIAL, play time, location |
 
@@ -55,7 +61,8 @@ physics-driven references set `SAVE_REF_FLAG_HAS_TRANSFORM` and add 28 bytes
 record persistent references or references that differ from their baseline.
 
 Limits are compile-time ceilings (`SAVE_MAX_INVENTORY`,
-`SAVE_MAX_WORLD_REFERENCES`, `SAVE_MAX_QUESTS`, `SAVE_MAX_DYNAMIC_OBJECTS`).
+`SAVE_MAX_WORLD_REFERENCES`, `SAVE_MAX_QUESTS`, `SAVE_MAX_DYNAMIC_OBJECTS`,
+`SAVE_MAX_NPCS`).
 The reader validates every count against them before touching an output array,
 so a corrupted file cannot cause an overrun or unbounded allocation.
 
@@ -193,7 +200,7 @@ make -C platform/fnvload/tests run
 ```
 
 They cover header/section round trips, player/inventory/quest/world/dynamic
-round trips, CRC and truncation failures, unknown sections, unsupported
+and NPC round trips, CRC and truncation failures, unknown sections, unsupported
 versions, unreasonable section sizes, missing references, missing worlds,
 corrupt files leaving the live state intact, atomic replacement failure,
 no-space, multiple slots, autosave, the save hooks and the dynamic-object

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -61,14 +62,17 @@ def _relative_recipe_map(pack) -> dict[str, object]:
 
 
 def _cache_key(kind: str, source_sha: str, recipe_sha: str,
-               tool_version: str) -> str:
-    return sha256_json({
+               tool_version: str, *extra: str) -> str:
+    value = {
         "type": kind,
         "source_sha256": source_sha,
         "recipe_sha256": recipe_sha,
         "tool_version": tool_version,
         "converter_version": CONVERTER_VERSION,
-    })
+    }
+    if extra:
+        value["extra"] = list(extra)
+    return sha256_json(value)
 
 
 def _write_recipe_copy(recipe_dir: str, kind: str, source_sha: str,
@@ -150,14 +154,46 @@ def _apply_model_recipe(source: str, entry, out_dir: str, game: str,
     }
 
 
+def _texture_recipe_path(entry, extension: str, out_dir: str) -> str:
+    """Return a recipe whose output container matches the source file.
+
+    Authored recipes may request a portable ``.png`` preview, but an overlay
+    can only replace a source file with the same extension.  Re-encode into
+    the source container instead of failing the asset; the authored recipe is
+    left untouched and the derived copy is what gets recorded in the build.
+    """
+    wanted = (extension or ".dds").lower().lstrip(".")
+    current = str(entry.recipe.get("output_extension") or "").lower().lstrip(".")
+    if not current or current == wanted:
+        return entry.path
+    recipe = json.loads(json.dumps(entry.recipe))
+    recipe["output_extension"] = "." + wanted
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, "_converter_recipe" + extension + ".json")
+    dump_json(recipe, target, sort_keys=True)
+    return target
+
+
+def _stored_texture_recipe(recipe: dict, extension: str, output_path: str,
+                           output_sha: str) -> dict:
+    value = json.loads(json.dumps(recipe))
+    value["output_extension"] = extension
+    result = dict(value.get("result") or {})
+    result["output_sha256"] = output_sha
+    result["output_bytes"] = os.path.getsize(output_path)
+    result["status"] = "passed"
+    value["result"] = result
+    return value
+
+
 def _apply_texture_recipe(source: str, entry, out_dir: str, game: str,
                           cache: ContentCache) -> dict:
     from niflod import TOOL_VERSION
     from niflod.texture.recipes import apply_texture_recipe
 
+    extension = os.path.splitext(source)[1].lower() or ".dds"
     key = _cache_key("texture_recipe", entry.source_sha256,
-                     entry.content_sha256, TOOL_VERSION)
-    extension = os.path.splitext(source)[1] or ".dds"
+                     entry.content_sha256, TOOL_VERSION, extension)
     candidate = os.path.join(out_dir, "texture" + extension)
     cached = cache.lookup(key, candidate)
     if cached:
@@ -167,11 +203,12 @@ def _apply_texture_recipe(source: str, entry, out_dir: str, game: str,
             "output_sha256": cached.get("output_sha256", ""),
             "output_bytes": cached.get("output_bytes", 0),
             "validation": cached.get("validation") or {"status": "passed"},
-            "recipe": entry.recipe,
+            "recipe": cached.get("recipe") or entry.recipe,
             "recipe_path": entry.path,
             "cache": "hit",
         }
-    report = apply_texture_recipe(source, entry.path, out_dir, game=game,
+    recipe_path = _texture_recipe_path(entry, extension, out_dir)
+    report = apply_texture_recipe(source, recipe_path, out_dir, game=game,
                                   write_copy=False)
     output = report.get("output") or {}
     output_path = output.get("path") if isinstance(output, dict) else None
@@ -187,11 +224,13 @@ def _apply_texture_recipe(source: str, entry, out_dir: str, game: str,
             "cache": "miss",
         }
     output_sha = sha256_file(output_path)
+    recipe = _stored_texture_recipe(entry.recipe, extension, output_path,
+                                    output_sha)
     meta = {
         "recipe_sha256": entry.content_sha256,
         "validation": report.get("metrics") or {"status": "passed"},
         "output_sha256": output_sha,
-        "recipe": entry.recipe,
+        "recipe": recipe,
     }
     cache.store(key, output_path, meta)
     return {
@@ -200,7 +239,7 @@ def _apply_texture_recipe(source: str, entry, out_dir: str, game: str,
         "output_sha256": output_sha,
         "output_bytes": os.path.getsize(output_path),
         "validation": meta["validation"],
-        "recipe": entry.recipe,
+        "recipe": recipe,
         "recipe_path": entry.path,
         "cache": "miss",
     }

@@ -24,21 +24,31 @@ closing that returns to the exact live tab that was selected before.
 ## 2. Layout (320x240)
 
 ```text
-┌────────────────────────────────┐
-│ LVL 20   HP 100/100   AP 50/100│  status strip (22 px)
-│ ▓▓▓▓▓▓▓▓▓░░░  ▓▓▓▓▓░░░░░░░  ⚙ │
-│--------------------------------│
-│                                │
-│          content panel         │  STAT / ITEMS / DATA / MAP
-│                                │
-│--------------------------------│
-│ [STAT] [ITEMS] [DATA] [MAP]    │  tab strip (26 px)
-│ L/R TABS  START SETTINGS TOUCH │  hint strip (16 px)
-└────────────────────────────────┘
+LVL 1  HP 100/100  AP 50/100  XP 0/100   status strip (20 px)
+----------------------------------------
+STATS
+HP 100/100  [meter]
+AP  50/100  [meter]
+XP   0/100  [meter]
+RAD 12      [meter]          (Vault Boy)
+CND 87%     [meter]
+----------------------------------------
+SPECIAL  S5 P5 E5 C5 I5 A5 L5
+EFFECTS  WELL RESTED             SIM
+----------------------------------------
+        STAT   ITEMS   DATA   MAP      tab strip (22 px)
+L/R TABS   START SETTINGS   TOUCH     hint strip (14 px)
 ```
 
-The modal screens keep the status strip, replace the tab strip with a title
-bar, and use the action bar above the hint strip for touch buttons.
+This is the Pip-Boy 3000 page rather than a desktop panel: a flat green
+screen, thin separators, the original Fixedsys face (about 10 px caps) and the
+white icon set from `PipboyImages_Small`. `STATS` and `ITEMS` titles use the
+same face at 2x. The modal inventory/settings screens keep the status strip
+and replace the tab strip with their title/action rows.
+
+The selected tab is bright with a short underline; the unselected tabs are
+dim. There are no filled tab boxes. See `docs/UI-ASSETS.md` for the asset
+pipeline.
 
 ## 3. Module map (`platform/fnvload`)
 
@@ -48,10 +58,10 @@ bar, and use the action bar above the hint strip for touch buttons.
 | `pipboy_state.h/.c` | tabs, modal stack, pause-reason push/pop |
 | `pipboy_input.h/.c` | hit testing, focus movement, layout rects, configurable actions |
 | `pipboy_theme.h/.c` | palette object (green/amber/blue) |
-| `pipboy_text.h/.c` | procedural 3x5 pixel font, wrapping/clipping |
-| `pipboy_font_data.h` | generated glyph art (`tools/gen_pipboy_font.py`) |
+| `pipboy_text.h/.c` | original Fixedsys alpha atlas, wrapping/clipping |
+| `ui_assets.h`, `ui_font_data.c` | generated font metrics + alpha atlases |
 | `pipboy_draw.h/.c` | software 2D primitives into the linear BGR8 framebuffer, bars, scanlines, focus brackets |
-| `pipboy_assets.h/.c` | procedural status icons |
+| `pipboy_assets.h/.c` | original icon atlas plus a few vector utility marks |
 | `pipboy_notify.h/.c` | bounded notification queue |
 | `pipboy_settings.h/.c` | defaults, versioned persistence, settings screen |
 | `pipboy_inventory.h/.c` | inventory provider vtable + placeholder items, sorting/filtering |
@@ -117,11 +127,12 @@ position/yaw, cell grid, map markers). `pipboy_set_snapshot()` copies strings,
 effects and markers into UI-owned storage, so a world transition can free the
 gameplay data immediately after the call.
 
-`game_state.c` builds the snapshot. The stage-5 slice has no combat or inventory
-systems, so HP/AP/XP/SPECIAL are placeholders marked with `placeholder = true`
-and the `SIM` tag in the status strip. They are still runtime state: the clock
-advances, position/location/cell update, distance and door counters grow, and
-warnings are threshold-driven.
+`game_state.c` builds the snapshot. The stage-5 slice now has a runtime item
+catalog, combat state and inventory provider (`item.c`, `combat.c`,
+`inventory_runtime.c`; see `docs/CHARACTER-CONTROLS.md`). Ammo, weapon name,
+weapon condition, location and position are real gameplay values. HP/AP/XP and
+SPECIAL are still simplified: the clock advances, position/location/cell
+update, distance and door counters grow, and warnings are threshold-driven.
 
 The inventory is accessed only through `PipBoyInventoryOps`:
 
@@ -177,8 +188,8 @@ input map. Sensitivity and invert Y are applied to `player_update()`.
 - The framebuffer is stored rotated: logical `(x,y)` maps to
   `fb[(x * 240 + (239 - y)) * 3]` with bytes B,G,R. Alpha < 255 blends with
   the destination (scanlines, flicker).
-- The font is a procedural 3x5 pixel font drawn as merged horizontal runs. It
-  needs no texture atlas, no VRAM and no per-frame allocation.
+- The font is the original Fixedsys alpha atlas, blitted as one mask per
+  glyph.  It needs no VRAM on the lower screen and no per-frame allocation.
 - Icons, frames, bars, scanlines and focus brackets are solid rectangles; the
   whole screen is one clear plus a few thousand small fills.
 - The top screen freezes while a modal is open (simulation is paused); the UI

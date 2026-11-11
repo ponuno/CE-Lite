@@ -41,13 +41,14 @@ item/container, terminal, locked/unavailable. `top_ui_crosshair.c` applies a
 
 ### Interaction prompt
 
-Built from the `TopInteraction` descriptor:
+Built from the `TopInteraction` descriptor and drawn as a single centred line
+with a drop shadow, like the vanilla prompt:
 
 ```text
-A  OPEN DOOR
-A  TALK SUNSET SARSPARILLA
-A  TAKE 10MM PISTOL
-A  ACTIVATE TERMINAL
+[A] OPEN DOOR
+[A] TALK SUNSET SARSPARILLA
+[A] TAKE 10MM PISTOL
+[A] ACTIVATE TERMINAL
 LOCKED
 ```
 
@@ -56,10 +57,22 @@ ray. `top_ui_prompt.c` only chooses the on-screen wording; it has no door logic.
 
 ### Compact status
 
-Top-left: HP value/bar and AP bar. Top-right: weapon name, ammo current/reserve,
-weapon condition. Below them: radiation value, active effect, crouch/run state,
-location and clock. Critical health pulses `CRITICAL`; low ammo and low
-condition use the warning colour. The detailed values remain on the Pip-Boy.
+The status follows the New Vegas HUD rather than a pair of panels:
+
+- bottom-left: `HP` and a thin bracketed meter; bottom-right: the mirrored
+  `AP` meter;
+- bottom-centre: the original scrolling compass strip (`compass_cropped.dds`)
+  with the centre marker above it;
+- bottom-right above AP: weapon name, large current ammo, reserve and a bullet
+  icon;
+- left side: a short `DISCOVERED <location>` banner when the location changes;
+- top-centre: `HIDDEN` + the stealth eye while crouched;
+- radiation/effects sit above the HP meter; critical health blinks
+  `CRITICAL`. Per-frame clock/location text is deliberately absent: the
+  vanilla HUD only announces discoveries.
+
+All text is the original Monofonto Large bitmap face; icons are the original
+white HUD sprites tinted amber. See `docs/UI-ASSETS.md`.
 
 ### Damage feedback
 
@@ -124,10 +137,11 @@ typedef struct TopUiTheme {
 } TopUiTheme;
 ```
 
-`top_ui_theme_apply_pipboy()` derives it from the current Pip-Boy palette, so
-the green/amber/blue setting stays consistent across both screens. The theme
-also has a versioned text serialization (`TOPUI 1`) used by tests and future
-per-screen settings.
+New Vegas keeps the HUD amber even when the Pip-Boy screen is green, so the
+default HUD palette is the amber one and `top_ui_theme_apply_pipboy()` no
+longer copies the lower-screen palette. An explicit `top_ui_theme_set()` still
+overrides it. The theme also has a versioned text serialization (`TOPUI 1`)
+used by tests and future per-screen settings.
 
 ## 4. Pause and input
 
@@ -232,9 +246,9 @@ All top-UI modules and `game.c` were also compiled with devkitARM 15.2.0
 - The converted original UI atlas is not emitted by the conversion pipeline yet.
   The renderer uses procedural fallbacks described by `top_ui_assets.manifest`;
   replacing them only touches `top_ui_assets.c`.
-- The stage-5 slice has no combat, AI or inventory systems, so damage events and
-  the demo dialogue are opt-in test hooks. The renderer consumes snapshots and
-  does not implement combat/quest logic.
+- Player gunplay, item pickup and the runtime inventory now drive the status
+  and hit marker (`docs/CHARACTER-CONTROLS.md`). Actor combat AI and quest
+  logic remain outside this slice; the demo dialogue stays an opt-in hook.
 - `occlusion_test` is stored but not evaluated; there is no depth readback in
   stage 5.
 - The 30-minute Goodsprings hardware soak and the New 3DS/Old 3DS frame-time

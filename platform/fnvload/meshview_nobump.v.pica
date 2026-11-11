@@ -1,0 +1,83 @@
+; Stage 4 vertex shader, no-bump variant.
+;
+; The bump unit is disabled for every mesh that has no normal map, is unlit, or
+; uses the tiled detail path (see the `bump` flag in render_f3m.c).  When it is
+; disabled the lighting unit never reads the normal quaternion, so the normal
+; and tangent transform plus the branchy quaternion build in meshview.v.pica --
+; roughly 50 of its 70 instructions -- is dead work on every vertex.
+;
+; This variant keeps the position, view, UV and colour outputs identical and
+; writes a constant normal quaternion instead.  PICA200 hangs if a declared
+; output is only partially written, so outnq is still written as one full
+; xyzw move.
+
+; Uniforms.  Declared in the same order as meshview.v.pica so both programs
+; resolve the same uniform locations; the caller verifies this at init and
+; falls back to the full shader if it ever stops holding.
+.fvec projection[4], modelView[4]
+.fvec tex1Scale
+.fvec posScale
+.fvec meshOrigin
+
+; Constants
+.constf myconst(0.0, 1.0, 2.0, 0.5)
+.alias  zeros myconst.xxxx ; Vector full of zeros
+.alias  ones  myconst.yyyy ; Vector full of ones
+
+; Identity quaternion.  Never sampled while the bump unit is off.
+.constf ident(0.0, 0.0, 0.0, 1.0)
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+.out outview view
+.out outnq normalquat
+
+; Inputs
+.alias inpos v0
+.alias intex v1
+
+.proc main
+	; Force the w component of inpos to be 1.0.  v5 positions arrive as
+	; normalised int16; floats arrive unchanged because posScale is 1.
+	mov r2, posScale
+	mul r0.xyz, inpos, r2.xxx
+	mov r2, meshOrigin
+	add r0.xyz, r0, r2
+	mov r0.w,   ones
+
+	; r1 = modelView * inpos
+	dp4 r1.x, modelView[0], r0
+	dp4 r1.y, modelView[1], r0
+	dp4 r1.z, modelView[2], r0
+	dp4 r1.w, modelView[3], r0
+
+	; outview = -r1
+	mov outview, -r1
+
+	; outpos = projection * r1
+	dp4 outpos.x, projection[0], r1
+	dp4 outpos.y, projection[1], r1
+	dp4 outpos.z, projection[2], r1
+	dp4 outpos.w, projection[3], r1
+
+	; PICA200 hangs if a declared texture output is only partially written.
+	; Build the coordinate in r3, explicitly zero .zw and write both outputs
+	; as full xyzw moves.
+	mov r3.xy, intex
+	mov r3.zw, zeros
+	mov outtc0, r3
+	mov r2, tex1Scale
+	mul outtc1, r3, r2.x
+
+	; The bump unit is off, so the normal quaternion is never read.
+	mov outnq, ident
+
+	; Output color
+	mov outclr, ones
+
+	; We're finished
+	end
+.end

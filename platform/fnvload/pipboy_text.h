@@ -1,10 +1,8 @@
-/* Procedural 3x5 pixel font for the Pip-Boy.
+/* Pip-Boy text.
  *
- * Glyphs are stored as ASCII art (see pipboy_font_data.h) and rendered as
- * merged horizontal runs of solid rectangles.  This avoids a texture atlas,
- * VRAM use and UV-orientation bugs, and the software renderer fills each run
- * as one contiguous span.  Text is uppercased; characters outside 32..95
- * become '?'. */
+ * Uses the original Fixedsys bitmap face converted from the game
+ * (ui_font_data.c) and blitted as an alpha mask into the software
+ * framebuffer.  Text is uppercased; characters outside 32..126 become '?'. */
 #ifndef PIPBOY_TEXT_H
 #define PIPBOY_TEXT_H
 
@@ -14,8 +12,8 @@
 extern "C" {
 #endif
 
-#define PIPBOY_TEXT_SCALE 2
-#define PIPBOY_TEXT_ADVANCE 4
+#define PIPBOY_TEXT_SCALE 1
+#define PIPBOY_TEXT_ADVANCE 7
 
 int pipboy_text_width(const char* text, int scale);
 int pipboy_text_line_height(int scale);

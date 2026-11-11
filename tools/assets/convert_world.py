@@ -49,6 +49,7 @@ import esm as esm_mod
 import f3m
 import dynamic_objects
 import game_data
+import npc_objects
 import nif as nif_mod
 import terrain_bake
 import world_index
@@ -198,6 +199,7 @@ def base_options(args) -> SimpleNamespace:
     return SimpleNamespace(
         max_texture=args.max_texture,
         max_normal=args.max_normal,
+        max_detail=args.max_detail,
         max_refs=args.max_refs,
         max_model_triangles=args.max_model_triangles,
         max_cell_triangles=args.max_cell_triangles,
@@ -310,7 +312,8 @@ def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
                     refs, collision_cache, game: GameFiles,
                     no_collision: bool, no_doors: bool,
                     shape_stats: dict,
-                    no_dynamic: bool = False) -> game_data.GameScene:
+                    no_dynamic: bool = False,
+                    no_npcs: bool = False) -> game_data.GameScene:
     gx = cell.grid_x
     gy = cell.grid_y
     game_cell = game_data.GameCell(form_id=cell.form_id, gx=gx, gy=gy)
@@ -390,6 +393,9 @@ def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
             ))
         if not no_dynamic:
             dynamic_objects.append_door_bodies(game_cell, shape_stats)
+
+    if not no_npcs:
+        npc_objects.append_npcs(game_cell, esm, cell, shape_stats)
 
     flags = game_data.SCENE_EXTERIOR
     if cell.water_height is not None:
@@ -563,6 +569,7 @@ def conversion_signature(esm_path: str, args) -> str:
         "terrain_texture_size": args.terrain_texture_size,
         "max_texture": args.max_texture,
         "max_normal": args.max_normal,
+        "max_detail": args.max_detail,
         "max_model_triangles": args.max_model_triangles,
         "max_cell_triangles": args.max_cell_triangles,
         "mesh_bin": getattr(args, "mesh_bin", 0.0),
@@ -692,6 +699,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="texture repeats per cell quadrant (default 2.0)")
     ap.add_argument("--terrain-texture-size", type=int, default=128,
                     help="source LAND texture side while baking (default 128)")
+    ap.add_argument("--max-detail", type=int, default=256,
+                    help="largest terrain detail-map side (default 256)")
     ap.add_argument("--keep-terrain-tga", action="store_true",
                     help="keep baked terrain TGAs for inspection")
     ap.add_argument("--no-water", action="store_true",
@@ -710,6 +719,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not write REFR.XTEL door links")
     ap.add_argument("--no-dynamic", action="store_true",
                     help="do not write G5M v3 dynamic physics objects")
+    ap.add_argument("--no-npcs", action="store_true",
+                    help="do not write G5M v4 NPC records")
     ap.add_argument("--no-interiors", action="store_true",
                     help="do not convert interior cells reachable from the "
                          "region's doors")
@@ -940,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
                 esm, result, cell, spawn_pos, spawn_yaw,
                 refs_by_grid.get((gx, gy), []), collision_cache, GAME,
                 args.no_collision, args.no_doors, shape_stats,
-                args.no_dynamic)
+                args.no_dynamic, args.no_npcs)
             game_data.write_g5m(game_path, [scene])
             if want_lod:
                 write_cell_lod(esm, GAME, cell, out, esm_path, args, base,

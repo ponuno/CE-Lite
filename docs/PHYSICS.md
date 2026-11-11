@@ -198,11 +198,13 @@ dynamic section.
 | world load | `physics_load_scene` rebuilds the body set from the G5M dynamic section, then `physics_restore_state` applies the save |
 | fixed step | `physics_world_set_player` + `physics_world_step(FIXED_DT)` inside the existing 60 Hz accumulator loop |
 | interaction | the view ray is cast against doors and dynamic bodies; the nearer hit wins |
-| A | pickup when the body allows it, otherwise activate |
-| R | throw the held body, or the targeted body |
-| L | push the targeted body |
+| A | take a pickable body into the inventory, otherwise activate or push it |
+| ZL | grab the targeted throwable prop, or drop the currently held one |
+| R | throw the held body; with no held body, fire the equipped weapon |
+| ZR | melee / weapon bash (resolved by `combat_melee`) |
 | hold | `physics_interaction_hold` keeps a held body 96 units in front of the eye |
 | HUD | the body feeds `top_ui_set_interaction` as `TOP_INTERACT_ITEM` or `TOP_INTERACT_CONTAINER` |
+| picked refs | `SAVE_REF_PICKED` makes `physics_load_scene` skip the body on the next load |
 | debug draw | `physics_debug_draw` after the cell pass, awake bodies only, when the Pip-Boy debug HUD is on |
 | logging | `physics_debug_format` every 300 frames |
 | save | `sdmc:/3ds/fnv/physics.sav` on a door transition and at shutdown |

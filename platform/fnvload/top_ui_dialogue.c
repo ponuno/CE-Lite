@@ -116,7 +116,7 @@ TopDialogueResult top_dialogue_input(u32 down)
 
 void top_dialogue_draw(const TopDialogue* d, const TopUiTheme* th, u32 frame)
 {
-    float x = 12.0f, y = 104.0f, w = 376.0f, h = 130.0f;
+    float x = 12.0f, y = 92.0f, w = 376.0f, h = 142.0f;
     int i;
     if (!d || !d->active)
         return;
@@ -133,7 +133,7 @@ void top_dialogue_draw(const TopDialogue* d, const TopUiTheme* th, u32 frame)
     top_ui_draw_rect(x + 16.0f, y + 11.0f, 6.0f, 6.0f, th->primary);
     top_ui_draw_rect(x + 12.0f, y + 18.0f, 14.0f, 7.0f, th->primary);
 
-    top_ui_text_draw_clip(d->speaker, x + 38.0f, y + 10.0f, 2,
+    top_ui_text_draw_clip(d->speaker, x + 38.0f, y + 8.0f, 1,
                           th->primary_bright, w - 50.0f);
     top_ui_draw_hline(x + 8.0f, y + 32.0f, w - 16.0f, th->secondary);
 
@@ -144,11 +144,11 @@ void top_dialogue_draw(const TopDialogue* d, const TopUiTheme* th, u32 frame)
 
     for (i = 0; i < d->choice_count; ++i)
     {
-        float cy = y + 66.0f + (float)i * 12.0f;
+        float cy = y + 74.0f + (float)i * 16.0f;
         bool selected = i == d->selected;
         if (selected)
         {
-            top_ui_draw_rect(x + 8.0f, cy - 2.0f, w - 16.0f, 12.0f,
+            top_ui_draw_rect(x + 8.0f, cy - 1.0f, w - 16.0f, 15.0f,
                              th->secondary);
             top_ui_text_draw(">", x + 12.0f, cy, 1, th->primary_bright);
         }
@@ -157,7 +157,7 @@ void top_dialogue_draw(const TopDialogue* d, const TopUiTheme* th, u32 frame)
                               w - 36.0f);
     }
 
-    top_ui_text_draw_right("A SELECT   B BACK", x + w - 8.0f, y + h - 12.0f,
+    top_ui_text_draw_right("A SELECT   B BACK", x + w - 8.0f, y + h - 18.0f,
                            1, th->text_dim);
     (void)frame;
 }

@@ -783,3 +783,41 @@ bool game_state_restore_dynamic_object(const PersistentObjectState* state)
         game_state_emit(GAME_STATE_EVENT_DYNAMIC, NULL);
     return ok;
 }
+
+/* ---- placed actors ------------------------------------------------------- */
+
+void game_state_npc_clear(void)
+{
+    s_state.npc_count = 0;
+    game_state_emit(GAME_STATE_EVENT_NPC, NULL);
+}
+
+bool game_state_npc_set(const SaveNpcState* npc)
+{
+    int i;
+    if (!npc || npc->form_id == 0)
+        return false;
+    for (i = 0; i < s_state.npc_count; ++i)
+    {
+        if (s_state.npcs[i].form_id == npc->form_id)
+        {
+            s_state.npcs[i] = *npc;
+            game_state_emit(GAME_STATE_EVENT_NPC, NULL);
+            return true;
+        }
+    }
+    if (s_state.npc_count >= SAVE_MAX_NPCS)
+        return false;
+    s_state.npcs[s_state.npc_count++] = *npc;
+    game_state_emit(GAME_STATE_EVENT_NPC, NULL);
+    return true;
+}
+
+const SaveNpcState* game_state_npc_find(u32 form_id)
+{
+    int i;
+    for (i = 0; i < s_state.npc_count; ++i)
+        if (s_state.npcs[i].form_id == form_id)
+            return &s_state.npcs[i];
+    return NULL;
+}

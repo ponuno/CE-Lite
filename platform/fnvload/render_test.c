@@ -144,7 +144,10 @@ int render_test_run(const char* scene_path, const char* asset_root, int max_fram
     {
         stream_init();
         init_stream_camera();
-        stream_update(s_cam_eye);
+        /* The ring loads incrementally now; drive it until the camera cell is
+         * resident before the first frame is drawn. */
+        for (int i = 0; i < 600 && stream_resident_count() == 0; ++i)
+            stream_update(s_cam_eye);
         if (stream_resident_count() == 0)
         {
             plat_log("render: stream scene has no resident cells\n");

@@ -152,6 +152,7 @@ const char* os_game_root(void)
 void os_set_game_root(const char* root) { s_root = root; }
 void os_log_write(const char* text, size_t len) { fwrite(text, 1, len, stderr); }
 void os_log_open(void) {}
+void os_log_flush(void) { fflush(stderr); }
 void os_log_console(int enabled) { (void)enabled; }
 void os_clear_top_lcd(void) {}
 void os_fatal_hook(void) {}

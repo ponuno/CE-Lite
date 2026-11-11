@@ -38,6 +38,8 @@ typedef int64_t s64;
 #define KEY_L      (1u << 9)
 #define KEY_X      (1u << 10)
 #define KEY_Y      (1u << 11)
+#define KEY_ZL     (1u << 14)
+#define KEY_ZR     (1u << 15)
 #endif
 
 #endif

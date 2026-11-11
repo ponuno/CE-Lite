@@ -27,6 +27,8 @@ static TopInteraction s_interaction;
 static TopCrosshair s_crosshair;
 static TopUiMetrics s_metrics;
 static u32 s_frame;
+static u32 s_hit_frame;
+static bool s_hit_critical;
 static u32 s_last_warning_frame;
 static float s_fade;
 static bool s_debug;
@@ -79,6 +81,8 @@ bool top_ui_init(void)
     s_snap.max_hp = 1;
     s_snap.max_ap = 1;
     s_frame = 0;
+    s_hit_frame = 0;
+    s_hit_critical = false;
     s_last_warning_frame = 0;
     s_fade = 0.0f;
     s_debug = false;
@@ -157,6 +161,32 @@ void top_ui_damage(int amount, float world_angle, bool critical,
                    bool radiation)
 {
     top_feedback_damage(s_frame, amount, world_angle, critical, radiation);
+}
+
+void top_ui_hitmarker(bool critical)
+{
+    s_hit_frame = s_frame;
+    s_hit_critical = critical;
+}
+
+static void draw_hitmarker(const TopUiTheme* th)
+{
+    u32 color;
+    float cx = (float)TOP_UI_SCREEN_W * 0.5f;
+    float cy = (float)TOP_UI_SCREEN_H * 0.5f;
+    u32 age;
+    if (s_hit_frame == 0)
+        return;
+    age = s_frame - s_hit_frame;
+    if (age >= 12u)
+        return;
+    color = s_hit_critical ? th->critical : th->primary_bright;
+    /* Four short diagonal ticks, like the vanilla hit marker.  The marker
+     * fades by shrinking instead of alpha blending. */
+    top_ui_draw_rect(cx - 9.0f, cy - 9.0f, 4.0f, 2.0f, color);
+    top_ui_draw_rect(cx + 5.0f, cy - 9.0f, 4.0f, 2.0f, color);
+    top_ui_draw_rect(cx - 9.0f, cy + 7.0f, 4.0f, 2.0f, color);
+    top_ui_draw_rect(cx + 5.0f, cy + 7.0f, 4.0f, 2.0f, color);
 }
 
 void top_ui_check_warnings(const TopUiSnapshot* snap, u32 frame)
@@ -336,41 +366,53 @@ const TopUiMetrics* top_ui_metrics(void)
 static void draw_prompt(const TopUiTheme* th)
 {
     char body[96];
-    float w, x, y;
+    char line[128];
+    float w, x;
     bool locked;
     if (!top_prompt_build_body(&s_interaction, body, sizeof body))
         return;
     locked = s_interaction.locked;
-    w = (float)top_ui_text_width(body, 2) + (locked ? 20.0f : 38.0f);
+    if (locked)
+        snprintf(line, sizeof line, "LOCKED");
+    else
+        snprintf(line, sizeof line, "[A] %s", body);
+    w = (float)top_ui_text_width(line, 1);
     if (w > 360.0f)
         w = 360.0f;
-    if (w < 70.0f)
-        w = 70.0f;
     x = ((float)TOP_UI_SCREEN_W - w) * 0.5f;
-    y = 202.0f;
-    top_ui_draw_rect(x, y, w, 20.0f, top_ui_theme_panel(th));
-    top_ui_draw_frame(x, y, w, 20.0f, locked ? th->warning : th->secondary);
-    if (!locked)
-        top_ui_assets_draw_button('A', x + 6.0f, y + 4.0f, 12.0f,
-                                  th->primary_bright, top_ui_theme_panel(th));
-    top_ui_text_draw_clip(body, x + (locked ? 10.0f : 24.0f), y + 5.0f, 2,
-                          locked ? th->warning : th->primary,
-                          w - (locked ? 20.0f : 30.0f));
+    /* Drop shadow only: the vanilla prompt has no panel. */
+    top_ui_text_draw(line, x + 1.0f, 189.0f, 1, 0x000000C0);
+    top_ui_text_draw(line, x, 188.0f, 1,
+                     locked ? th->warning : th->primary_bright);
+}
+
+static void draw_tip(const TopUiTheme* th)
+{
+    static const char* tip =
+        "HOLD AND RELEASE [A] TO THROW GRENADES AND MINES.";
+    /* The vanilla HUD shows short tutorial cards in the upper-left corner. */
+    if (s_frame > 360u || top_dialogue_active())
+        return;
+    top_ui_draw_rect(8.0f, 8.0f, 212.0f, 66.0f, top_ui_theme_panel(th));
+    top_ui_draw_frame(8.0f, 8.0f, 212.0f, 66.0f, th->secondary);
+    top_ui_assets_draw_icon(UI_ICON_VAULTBOY, 12.0f, 14.0f, 44.0f, 44.0f,
+                            th->primary);
+    top_ui_text_draw_wrapped(tip, 58.0f, 14.0f, 154.0f, 4, 1, th->primary);
 }
 
 static void draw_debug(const TopUiTheme* th)
 {
-    top_ui_draw_rect(6, 70, 274, 40, top_ui_theme_panel(th));
-    top_ui_draw_frame(6, 70, 274, 40, th->secondary);
+    top_ui_draw_rect(6, 70, 320, 54, top_ui_theme_panel(th));
+    top_ui_draw_frame(6, 70, 320, 54, th->secondary);
     top_ui_text_drawf(10, 73, 1, th->primary,
                       "TOP UI UPD %u US  DRAW %u US  Q %u  GLYPH %u",
                       s_metrics.update_us, s_metrics.draw_us,
                       s_metrics.quads, s_metrics.text_glyphs);
-    top_ui_text_drawf(10, 83, 1, th->text_dim,
+    top_ui_text_drawf(10, 86, 1, th->text_dim,
                       "MARKERS %u/%u  NOTIFY %u  OVERLAY %d  ALLOC 0",
                       s_metrics.markers, s_metrics.markers_skipped,
                       s_metrics.notifications, s_metrics.overlay);
-    top_ui_text_drawf(10, 93, 1, th->text_dim,
+    top_ui_text_drawf(10, 102, 1, th->text_dim,
                       "STATE %d  PAUSE %d  FADE %d%%",
                       (int)top_crosshair_state(&s_crosshair),
                       (int)game_pause_reason(), (int)(s_fade * 100.0f));
@@ -424,9 +466,11 @@ void top_ui_draw(void)
                                              (float)TOP_UI_SCREEN_W * 0.5f,
                                              (float)TOP_UI_SCREEN_H * 0.5f,
                                              th);
+            draw_hitmarker(th);
             draw_prompt(th);
         }
         top_status_draw(&s_snap, th, s_frame);
+        draw_tip(th);
         top_feedback_draw(th, s_snap.camera_yaw, s_frame);
         if (dialogue)
             top_dialogue_draw(top_dialogue(), th, s_frame);

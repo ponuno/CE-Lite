@@ -189,9 +189,10 @@ static void test_text_wrap(void)
     CHECK(lines == n);
     n = top_ui_text_wrap("AAAAAAAAAAAAAAAAAAAA", 40.0f, 2, out, sizeof out, 2);
     CHECK(n == 2);
-    CHECK(strcmp(out, "AAAAA\nAAAAA") == 0);
-    CHECK(top_ui_text_width("ABC", 2) == 24);
-    CHECK(top_ui_text_line_height(2) == 12);
+    CHECK(strcmp(out, "AA\nAA") == 0);
+    CHECK(top_ui_text_width("A", 2) == 18);
+    CHECK(top_ui_text_width("ABC", 2) == 50);
+    CHECK(top_ui_text_line_height(2) == 32);
 }
 
 static void test_marker_projection(void)

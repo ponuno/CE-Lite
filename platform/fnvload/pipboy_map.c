@@ -183,8 +183,6 @@ int pipboy_map_selected(void)
     return s_map_selected;
 }
 
-#ifndef PIPBOY_HOST
-
 #include "pipboy_draw.h"
 #include "pipboy_text.h"
 #include "pipboy_assets.h"
@@ -346,5 +344,3 @@ void pipboy_map_draw(const PipBoyMapView* v, const PipBoySnapshot* snap)
                                    PIPBOY_TEXT_SCALE, th->warning);
     }
 }
-
-#endif /* !PIPBOY_HOST */

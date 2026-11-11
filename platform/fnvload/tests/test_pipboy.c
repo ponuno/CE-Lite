@@ -391,6 +391,93 @@ static void test_framebuffer(void)
     pipboy_draw_end();
 }
 
+/* Reference rasteriser: the straightforward per-pixel loop the optimised
+ * pipboy_draw_rect replaced.  Used to prove the word-store path is
+ * pixel-identical, including the rotated layout and the clipping. */
+static void ref_rect(u8* fb, float x, float y, float w, float h, u32 color)
+{
+    int x0 = (int)x, y0 = (int)y;
+    int x1 = (int)(x + w), y1 = (int)(y + h);
+    int lx, c, c0, c1;
+    u8 r, g, b, a;
+    if (w <= 0.0f || h <= 0.0f)
+        return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > 320) x1 = 320;
+    if (y1 > 240) y1 = 240;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    r = (u8)((color >> 24) & 0xFF);
+    g = (u8)((color >> 16) & 0xFF);
+    b = (u8)((color >> 8) & 0xFF);
+    a = (u8)(color & 0xFF);
+    c0 = 240 - y1;
+    c1 = 240 - y0;
+    for (lx = x0; lx < x1; ++lx)
+    {
+        u8* base = fb + (size_t)lx * 240 * 3;
+        for (c = c0; c < c1; ++c)
+        {
+            u8* p = base + (size_t)c * 3;
+            if (a == 255)
+            {
+                p[0] = b; p[1] = g; p[2] = r;
+            }
+            else if (a != 0)
+            {
+                u32 ia = 255u - a;
+                p[0] = (u8)((b * a + p[0] * ia) / 255u);
+                p[1] = (u8)((g * a + p[1] * ia) / 255u);
+                p[2] = (u8)((r * a + p[2] * ia) / 255u);
+            }
+        }
+    }
+}
+
+static void test_rect_matches_reference(void)
+{
+    static u8 a[240 * 320 * 3];
+    static u8 b[240 * 320 * 3];
+    u32 seed = 12345u;
+    int iter, mismatches = 0;
+
+    for (iter = 0; iter < 400; ++iter)
+    {
+        float x, y, w, h;
+        u32 color;
+        seed = seed * 1664525u + 1013904223u;
+        x = (float)(int)(seed >> 24) - 20.0f;
+        seed = seed * 1664525u + 1013904223u;
+        y = (float)(int)(seed >> 24) - 20.0f;
+        seed = seed * 1664525u + 1013904223u;
+        w = (float)(int)((seed >> 24) % 360);
+        seed = seed * 1664525u + 1013904223u;
+        h = (float)(int)((seed >> 24) % 280);
+        seed = seed * 1664525u + 1013904223u;
+        color = seed;
+
+        memset(a, 0x5A, sizeof a);
+        memset(b, 0x5A, sizeof b);
+        ref_rect(a, x, y, w, h, color);
+        pipboy_draw_begin(b);
+        pipboy_draw_rect(x, y, w, h, color);
+        pipboy_draw_end();
+        if (memcmp(a, b, sizeof a) != 0)
+            ++mismatches;
+    }
+    CHECK(mismatches == 0);
+
+    /* The clear path uses the same word-store helper over the whole buffer. */
+    memset(a, 0x11, sizeof a);
+    memset(b, 0x11, sizeof b);
+    ref_rect(a, 0, 0, 320, 240, 0x123456FFu);
+    pipboy_draw_begin(b);
+    pipboy_draw_clear(0x123456FFu);
+    pipboy_draw_end();
+    CHECK(memcmp(a, b, sizeof a) == 0);
+}
+
 int main(void)
 {
     test_hit_testing();
@@ -406,6 +493,7 @@ int main(void)
     test_map_coords();
     test_snapshot_update();
     test_framebuffer();
+    test_rect_matches_reference();
     printf("%d checks, %d failed\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }

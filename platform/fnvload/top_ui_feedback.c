@@ -165,17 +165,17 @@ static void draw_notifications(const TopUiTheme* th, u32 frame)
             if (alpha > 255u) alpha = 255u;
         }
         snprintf(text, sizeof text, "%s", note->text);
-        w = (float)top_ui_text_width(text, 2) + 14.0f;
+        w = (float)top_ui_text_width(text, 1) + 8.0f;
         if (w > 214.0f)
             w = 214.0f;
         x = 392.0f - w;
-        y = 54.0f + (float)i * 16.0f;
-        top_ui_draw_rect(x, y, w, 14.0f,
-                         with_alpha(top_ui_theme_panel(th), alpha * 176u / 255u));
-        top_ui_draw_rect(x, y, 2.0f, 14.0f,
-                         with_alpha(note->color, alpha));
-        top_ui_text_draw_clip(text, x + 6.0f, y + 2.0f, 2,
+        y = 52.0f + (float)i * 14.0f;
+        top_ui_text_draw_clip(text, x + 1.0f, y + 1.0f, 1, 0x000000B0,
+                              w - 8.0f);
+        top_ui_text_draw_clip(text, x, y, 1,
                               with_alpha(note->color, alpha), w - 8.0f);
+        top_ui_draw_hline(x, y + 12.0f, w - 4.0f, with_alpha(th->secondary,
+                                                              alpha));
     }
 }
 

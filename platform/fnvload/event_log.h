@@ -29,6 +29,7 @@ typedef enum EventCategory
     EVT_MEM,
     EVT_UI,
     EVT_PHYSICS,
+    EVT_NPC,
     EVT_SAVE,
     EVT_INPUT,
     EVT_ERROR,

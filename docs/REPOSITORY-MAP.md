@@ -58,7 +58,11 @@ There is no root `README.md`. The closest user-facing entry points are
 | `NIFLOD-VERSIONS.md` | Historical | Version migration notes |
 | `PLAN-stage5.md` | Historical (Russian) | Stage-5 playable slice and M5 world plan |
 | `TOP-UI.md` | **Canonical** | Top-screen gameplay HUD: layout, modules, input, pause, tests |
+| `NPC.md` | **Canonical** | Placed actors: converter policy, runtime module, behaviour, save section, tests |
+| `CHARACTER-CONTROLS.md` | **Canonical** | Character controls, item catalog, gunplay, ammo model, pickup persistence |
 | `PLAN-optimization.md` | Historical (Russian) | Render/streaming optimization measurements and plan |
+| `RENDERING.md` | **Canonical** | Shader manifest, material key, state cache, texture budget, LOD policy, variant plan |
+| `OPTIMIZATION-REPORT.md` | **Canonical** | PICA200 optimization pass 1: changes, verification, open items, acceptance gates |
 | `AGENT_PROMPT.md` | **Contract input** | External agent role, rules and JSON API usage |
 | `HANDOFF.md` | Historical | Large handoff log |
 | `continue.md` | Historical | Session log |
@@ -127,6 +131,9 @@ similar 3DS OS code. Any deduplication must preserve both build paths.
 | `physics_save.c/.h` | `PHS1` v1 persistent state | `physics/` |
 | `physics_debug.c/.h` | Debug draw callback, metrics formatting | `physics/` |
 | `player.c/.h` | Player capsule and movement | `player/` |
+| `item.c/.h` | Runtime item catalog: names, categories, weapon/ammo stats | `gameplay/` |
+| `combat.c/.h` | Equipped weapon state, fire/reload/melee, deterministic spread | `gameplay/` |
+| `inventory_runtime.c/.h` | GameState inventory <-> catalog <-> combat <-> Pip-Boy provider | `gameplay/` |
 | `interact.c/.h` | Door ray, prompt | `player/` or `runtime/` |
 | `hud.c/.h` | Compatibility shim: feeds the Pip-Boy debug overlay | `hud/` |
 | `game_pause.c/.h` | Explicit pause-reason stack (inventory/settings/dialogue/dead) | `runtime/` |
@@ -137,10 +144,12 @@ similar 3DS OS code. Any deduplication must preserve both build paths.
 | `save_world.c/.h` | Persistent reference state by FormID and cell | `persistence/` |
 | `save_quests.c/.h` | Quest and game-time sections | `persistence/` |
 | `save_physics.c/.h` | Dynamic-object logical state section | `persistence/` |
+| `save_npc.c/.h` | `NPCS` section: placed-actor flags, health, position, yaw | `persistence/` |
 | `save_metadata.c/.h` | Slot-list summary section | `persistence/` |
 | `save_game.c/.h` | Slot API, atomic replace, verification, load bridge | `persistence/` |
 | `save_debug.c/.h` | Save diagnostics, section summaries | `persistence/` |
 | `save_physics_bridge.c/.h` | Physics world <-> GameState dynamic registry adapter | `persistence/` + `physics/` |
+| `npc.c/.h` | Placed-actor pool: spawn, idle wander, capsule ray, damage, talk, save bridge | `actors/` |
 | `pipboy.c/.h` | Live lower-screen device, input routing, notifications, metrics | `hud/pipboy/` |
 | `pipboy_state.c/.h` | Tabs, modal stack, pause push/pop | `hud/pipboy/` |
 | `pipboy_input.c/.h` | Hit testing, focus movement, layout rects, bindings | `hud/pipboy/` |

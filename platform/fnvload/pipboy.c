@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef PIPBOY_HOST
 #include <3ds.h>
+#endif
 
 #include "plat.h"
 #include "pipboy.h"
@@ -49,6 +51,74 @@ static int s_last_touch_x;
 static int s_last_touch_y;
 static bool s_last_touch_down;
 
+/* Content key for the bottom screen.  The Pip-Boy is rasterised in software
+ * into the BGR8 framebuffer, which costs ~8 ms a frame -- a quarter of the
+ * frame budget spent repainting a picture that only changes when the player
+ * takes damage, fires, or the in-game clock ticks over.  The key covers every
+ * field the renderer reads, so an unchanged key means the previous frame is
+ * still on screen and the whole pass can be skipped.
+ *
+ * The in-game minute is part of the key, which makes it the refresh floor:
+ * one game minute is one real second at the 60x timescale, so anything the
+ * key misses is still corrected within a second. */
+static u32 s_draw_key;
+static bool s_draw_key_valid;
+
+static u32 key_mix(u32 h, u32 v)
+{
+    h ^= v;
+    h *= 16777619u;
+    return h;
+}
+
+static u32 key_string(u32 h, const char* s)
+{
+    if (!s)
+        return key_mix(h, 0xFFFFFFFFu);
+    while (*s)
+        h = key_mix(h, (u8)*s++);
+    return key_mix(h, 0);
+}
+
+static u32 pipboy_draw_key(void)
+{
+    const PipBoySettings* st = pipboy_settings();
+    u32 h = 2166136261u;
+    int i;
+
+    h = key_mix(h, (u32)s_snap.level);
+    h = key_mix(h, (u32)s_snap.hp);
+    h = key_mix(h, (u32)s_snap.max_hp);
+    h = key_mix(h, (u32)s_snap.ap);
+    h = key_mix(h, (u32)s_snap.max_ap);
+    h = key_mix(h, (u32)s_snap.xp);
+    h = key_mix(h, (u32)s_snap.xp_next);
+    h = key_mix(h, (u32)s_snap.radiation);
+    h = key_mix(h, (u32)s_snap.ammo_current);
+    h = key_mix(h, (u32)s_snap.ammo_reserve);
+    h = key_mix(h, (u32)s_snap.weapon_condition);
+    h = key_mix(h, (u32)s_snap.caps);
+    h = key_mix(h, (u32)s_snap.condition);
+    h = key_mix(h, (u32)s_snap.placeholder);
+    h = key_mix(h, (u32)s_snap.cell_gx);
+    h = key_mix(h, (u32)s_snap.cell_gy);
+    /* The clock: minute granularity is the refresh floor. */
+    h = key_mix(h, (u32)(s_snap.game_hours * 60.0f));
+    for (i = 0; i < 7; ++i)
+        h = key_mix(h, (u32)s_snap.special[i]);
+    for (i = 0; i < s_snap.effect_count; ++i)
+        h = key_string(h, s_snap.effects[i].name);
+    h = key_string(h, s_snap.location);
+    h = key_string(h, s_snap.weapon_name);
+    h = key_string(h, s_snap.ammo_type);
+    h = key_mix(h, (u32)pipboy_state_mode());
+    h = key_mix(h, (u32)pipboy_state_tab());
+    h = key_mix(h, (u32)st->scanlines);
+    h = key_mix(h, (u32)st->debug_hud);
+    h = key_mix(h, (u32)pipboy_notify_count());
+    return h;
+}
+
 static const char* const s_tab_names[PIPBOY_TAB_COUNT] =
 {
     "STAT", "ITEMS", "DATA", "MAP"
@@ -69,6 +139,7 @@ static void copy_string(char* dst, size_t size, const char* src)
     snprintf(dst, size, "%s", src);
 }
 
+#ifndef PIPBOY_HOST
 bool pipboy_init(C3D_RenderTarget* top_target)
 {
     (void)top_target; /* the top screen freezes; no 2D pass is needed there */
@@ -134,6 +205,7 @@ bool pipboy_init(C3D_RenderTarget* top_target)
     return true;
 }
 
+#endif
 void pipboy_shutdown(void)
 {
     s_bottom_fb = NULL;
@@ -278,6 +350,7 @@ void pipboy_set_debug_info(const char* line1, const char* line2,
     copy_string(s_debug_lines[2], sizeof s_debug_lines[2], line3);
 }
 
+#ifndef PIPBOY_HOST
 void pipboy_update(void)
 {
     hidScanInput();
@@ -409,67 +482,70 @@ void pipboy_update_input(u32 keys_down, u32 keys_held)
     s_metrics.allocations = 0;
 }
 
+#endif
 static void draw_status_strip(void)
 {
     const PipBoyTheme* th = pipboy_theme_current();
     float hp_f = s_snap.max_hp ? (float)s_snap.hp / (float)s_snap.max_hp : 0.0f;
-    float ap_f = s_snap.max_ap ? (float)s_snap.ap / (float)s_snap.max_ap : 0.0f;
     u32 hp_color = hp_f <= 0.25f ? th->critical
                  : hp_f <= 0.5f ? th->warning : th->primary;
-    int h, m;
-    float hours = s_snap.game_hours;
+    float x = 6.0f;
 
     pipboy_draw_rect(0, 0, PIPBOY_SCREEN_W, PIPBOY_STATUS_H, th->panel);
     pipboy_draw_hline(0, PIPBOY_STATUS_H - 1, PIPBOY_SCREEN_W, th->border);
 
-    pipboy_text_drawf(4, 3, PIPBOY_TEXT_SCALE, th->primary_bright, "LVL %d",
-                      s_snap.level);
-    pipboy_icon_draw(PIPBOY_ICON_HEALTH, 56, 2, 10, hp_color, th->panel);
-    {
-        char hpbuf[24];
-        snprintf(hpbuf, sizeof hpbuf, "HP %d/%d", s_snap.hp, s_snap.max_hp);
-        pipboy_text_draw_right(hpbuf, 150, 3, PIPBOY_TEXT_SCALE, hp_color);
-    }
-    {
-        char apbuf[24];
-        snprintf(apbuf, sizeof apbuf, "AP %d/%d", s_snap.ap, s_snap.max_ap);
-        pipboy_text_draw_right(apbuf, 226, 3, PIPBOY_TEXT_SCALE, th->primary);
-    }
+    pipboy_text_draw("LVL", x, 5, PIPBOY_TEXT_SCALE, th->text_dim);
+    x += (float)pipboy_text_width("LVL ", PIPBOY_TEXT_SCALE);
+    pipboy_text_drawf(x, 5, PIPBOY_TEXT_SCALE, th->primary_bright, "%d", s_snap.level);
+    x += (float)pipboy_text_width("00 ", PIPBOY_TEXT_SCALE);
 
-    if (hours < 0.0f) hours = 0.0f;
-    h = (int)hours % 24;
-    m = (int)((hours - (float)(int)hours) * 60.0f);
-    if (m < 0) m = 0;
-    if (m > 59) m = 59;
-    pipboy_text_drawf(232, 3, PIPBOY_TEXT_SCALE, th->text_dim, "%02d:%02d", h, m);
+    pipboy_text_draw("HP", x, 5, PIPBOY_TEXT_SCALE, th->text_dim);
+    x += (float)pipboy_text_width("HP ", PIPBOY_TEXT_SCALE);
+    pipboy_text_drawf(x, 5, PIPBOY_TEXT_SCALE, hp_color, "%d/%d",
+                      s_snap.hp, s_snap.max_hp);
+    x += (float)pipboy_text_width("000/000 ", PIPBOY_TEXT_SCALE);
+
+    pipboy_text_draw("AP", x, 5, PIPBOY_TEXT_SCALE, th->text_dim);
+    x += (float)pipboy_text_width("AP ", PIPBOY_TEXT_SCALE);
+    pipboy_text_drawf(x, 5, PIPBOY_TEXT_SCALE, th->primary, "%d/%d",
+                      s_snap.ap, s_snap.max_ap);
+    x += (float)pipboy_text_width("000/000 ", PIPBOY_TEXT_SCALE);
+
+    pipboy_text_draw("XP", x, 5, PIPBOY_TEXT_SCALE, th->text_dim);
+    x += (float)pipboy_text_width("XP ", PIPBOY_TEXT_SCALE);
+    pipboy_text_drawf(x, 5, PIPBOY_TEXT_SCALE, th->primary, "%d/%d",
+                      s_snap.xp, s_snap.xp_next);
+
     if (s_snap.placeholder)
-        pipboy_text_draw("SIM", 274, 3, PIPBOY_TEXT_SCALE, th->warning);
-    pipboy_icon_draw(PIPBOY_ICON_GEAR, PIPBOY_SCREEN_W - 20, 2, 16, th->primary, th->panel);
-
-    pipboy_draw_segbar(4, 16, 146, 3, 20, hp_f, hp_color, th->disabled);
-    pipboy_draw_segbar(154, 16, 138, 3, 20, ap_f, th->primary, th->disabled);
+        pipboy_text_draw_right("SIM", PIPBOY_SCREEN_W - 4.0f, 5,
+                               PIPBOY_TEXT_SCALE, th->warning);
 }
 
 static void draw_tab_strip(void)
 {
     const PipBoyTheme* th = pipboy_theme_current();
     int i;
-    pipboy_draw_rect(0, (float)PIPBOY_TAB_Y, PIPBOY_SCREEN_W, PIPBOY_TAB_H, th->panel);
+    pipboy_draw_rect(0, (float)PIPBOY_TAB_Y, PIPBOY_SCREEN_W, PIPBOY_TAB_H,
+                     th->panel);
     pipboy_draw_hline(0, (float)PIPBOY_TAB_Y, PIPBOY_SCREEN_W, th->border);
+    pipboy_draw_hline(0, (float)(PIPBOY_TAB_Y + PIPBOY_TAB_H - 1),
+                      PIPBOY_SCREEN_W, th->border);
     for (i = 0; i < PIPBOY_TAB_COUNT; ++i)
     {
         PipBoyRect r = pipboy_tab_rect(i);
         bool selected = i == (int)pipboy_state_tab();
-        pipboy_draw_rect((float)r.x + 1.0f, (float)r.y + 3.0f,
-                         (float)r.w - 2.0f, (float)r.h - 6.0f,
-                         selected ? th->primary : th->panel);
-        pipboy_draw_frame((float)r.x + 1.0f, (float)r.y + 3.0f,
-                          (float)r.w - 2.0f, (float)r.h - 6.0f,
-                          selected ? th->primary_bright : th->secondary);
-        pipboy_text_draw_center(s_tab_names[i],
-                                (float)r.x + (float)r.w * 0.5f,
-                                (float)r.y + 8.0f, PIPBOY_TEXT_SCALE,
-                                selected ? th->background : th->primary);
+        float cx = (float)r.x + (float)r.w * 0.5f;
+        pipboy_text_draw_center(s_tab_names[i], cx,
+                                (float)PIPBOY_TAB_Y + 5.0f,
+                                PIPBOY_TEXT_SCALE,
+                                selected ? th->primary_bright : th->text_dim);
+        if (selected)
+        {
+            float w = (float)pipboy_text_width(s_tab_names[i],
+                                               PIPBOY_TEXT_SCALE);
+            pipboy_draw_rect(cx - w * 0.5f, (float)PIPBOY_TAB_Y + 16.0f,
+                             w, 2.0f, th->primary);
+        }
     }
 }
 
@@ -492,41 +568,51 @@ static void draw_items_summary(void)
     const PipBoyInventoryOps* ops = pipboy_inventory_ops();
     const PipBoyItem* weapon = find_equipped(PIPBOY_CAT_WEAPONS);
     const PipBoyItem* apparel = find_equipped(PIPBOY_CAT_APPAREL);
-    PipBoyRect open = items_open_rect();
     int weapons = ops->count ? ops->count(PIPBOY_CAT_WEAPONS) : 0;
     int armor = ops->count ? ops->count(PIPBOY_CAT_APPAREL) : 0;
     int aid = ops->count ? ops->count(PIPBOY_CAT_AID) : 0;
     int ammo = ops->count ? ops->count(PIPBOY_CAT_AMMO) : 0;
 
-    pipboy_draw_rect(6, 26, 308, 168, th->panel);
-    pipboy_draw_frame(6, 26, 308, 168, th->border);
-    pipboy_draw_corners(6, 26, 308, 168, th->primary, 10.0f);
-    pipboy_text_draw("ITEMS", 10, 30, PIPBOY_TEXT_SCALE, th->primary_bright);
+    pipboy_text_draw("ITEMS", 10, 24, 2, th->primary_bright);
     if (ops->placeholder)
-        pipboy_text_draw("DEMO", 250, 30, PIPBOY_TEXT_SCALE, th->warning);
+        pipboy_text_draw_right("DEMO", 310, 30, 1, th->text_dim);
+    pipboy_draw_hline(10, 44, 300, th->border);
 
-    pipboy_text_draw("EQUIPPED", 10, 50, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_draw_clip(weapon ? weapon->name : "UNARMED", 10, 62,
-                          PIPBOY_TEXT_SCALE, th->primary, 180.0f);
-    pipboy_text_drawf(10, 76, PIPBOY_TEXT_SCALE, th->text_dim, "AMMO %d/%d",
-                      s_snap.ammo_current, s_snap.ammo_reserve);
-    pipboy_text_draw_clip(apparel ? apparel->name : "NO APPAREL", 10, 90,
-                          PIPBOY_TEXT_SCALE, th->primary, 180.0f);
+    pipboy_icon_draw_atlas(UI_ICON_PIP_WEAPON, 12, 52, 16, th->primary);
+    pipboy_text_draw("WEAPON", 34, 50, 1, th->text_dim);
+    pipboy_text_draw_clip(weapon ? weapon->name : "UNARMED", 34, 62, 1,
+                          th->primary_bright, 200.0f);
+    pipboy_text_draw_right("AMMO", 310, 50, 1, th->text_dim);
+    pipboy_text_drawf(250, 62, 1, th->primary, "%d/%d", s_snap.ammo_current,
+                      s_snap.ammo_reserve);
 
-    pipboy_draw_hline(10, 108, 300, th->secondary);
-    pipboy_text_draw("CARRY", 10, 114, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_drawf(10, 128, PIPBOY_TEXT_SCALE, th->primary,
-                      "WEAPONS %d   APPAREL %d", weapons, armor);
-    pipboy_text_drawf(10, 142, PIPBOY_TEXT_SCALE, th->primary,
-                      "AID %d   AMMO %d   CAPS %d", aid, ammo, s_snap.caps);
+    pipboy_draw_hline(10, 82, 300, th->secondary);
+    pipboy_icon_draw_atlas(UI_ICON_PIP_APPAREL, 12, 90, 16, th->primary);
+    pipboy_text_draw("APPAREL", 34, 88, 1, th->text_dim);
+    pipboy_text_draw_clip(apparel ? apparel->name : "NONE", 34, 100, 1,
+                          th->primary_bright, 200.0f);
+    pipboy_text_draw_right("CND", 310, 88, 1, th->text_dim);
+    pipboy_text_drawf(270, 100, 1, th->primary, "%d%%", s_snap.condition);
 
-    pipboy_draw_rect((float)open.x, (float)open.y, (float)open.w, (float)open.h,
-                     th->selection_bg);
-    pipboy_draw_frame2((float)open.x, (float)open.y, (float)open.w, (float)open.h,
-                       th->primary);
-    pipboy_text_draw_center("OPEN INVENTORY", (float)open.x + (float)open.w * 0.5f,
-                            (float)open.y + 9.0f, PIPBOY_TEXT_SCALE,
-                            th->primary_bright);
+    pipboy_draw_hline(10, 120, 300, th->secondary);
+    pipboy_text_draw("CARRY", 12, 128, 1, th->text_dim);
+    pipboy_icon_draw_atlas(UI_ICON_PIP_WEAPON, 76, 126, 12, th->primary);
+    pipboy_text_drawf(92, 128, 1, th->primary, "WEAPONS %d", weapons);
+    pipboy_icon_draw_atlas(UI_ICON_PIP_APPAREL, 170, 126, 12, th->primary);
+    pipboy_text_drawf(186, 128, 1, th->primary, "APPAREL %d", armor);
+    pipboy_icon_draw_atlas(UI_ICON_PIP_AID, 14, 142, 12, th->primary);
+    pipboy_text_drawf(30, 144, 1, th->primary, "AID %d", aid);
+    pipboy_icon_draw_atlas(UI_ICON_PIP_AMMO, 90, 142, 12, th->primary);
+    pipboy_text_drawf(106, 144, 1, th->primary, "AMMO %d", ammo);
+    pipboy_text_drawf(180, 144, 1, th->primary_bright, "CAPS %d", s_snap.caps);
+
+    pipboy_draw_hline(10, 160, 300, th->secondary);
+    pipboy_text_draw("EQUIPPED AMMO", 12, 168, 1, th->text_dim);
+    pipboy_text_draw_clip(s_snap.ammo_type ? s_snap.ammo_type : "NONE",
+                          12, 180, 1, th->primary, 280.0f);
+
+    pipboy_draw_rect(10, 188, 300, 1, th->border);
+    pipboy_text_draw_center("OPEN INVENTORY", 160, 192, 1, th->primary_bright);
 }
 
 static void draw_live_content(void)
@@ -545,7 +631,8 @@ static void draw_hints(PipBoyMode mode)
 {
     const PipBoyTheme* th = pipboy_theme_current();
     const char* hint;
-    pipboy_draw_rect(0, (float)PIPBOY_HINT_Y, PIPBOY_SCREEN_W, PIPBOY_HINT_H, th->panel);
+    pipboy_draw_rect(0, (float)PIPBOY_HINT_Y, PIPBOY_SCREEN_W, PIPBOY_HINT_H,
+                     th->panel);
     pipboy_draw_hline(0, (float)PIPBOY_HINT_Y, PIPBOY_SCREEN_W, th->border);
     if (mode == PIPBOY_MODE_INVENTORY)
         hint = "A USE   X FILTER   Y FAV   B BACK";
@@ -553,7 +640,7 @@ static void draw_hints(PipBoyMode mode)
         hint = "A CHANGE   B BACK   L/R ADJUST";
     else
         hint = "L/R TABS   START SETTINGS   TOUCH";
-    pipboy_text_draw(hint, 6, (float)PIPBOY_HINT_Y + 4, PIPBOY_TEXT_SCALE,
+    pipboy_text_draw(hint, 6, (float)PIPBOY_HINT_Y + 2, PIPBOY_TEXT_SCALE,
                      th->text_dim);
 }
 
@@ -613,17 +700,16 @@ static void draw_debug_overlay(void)
                       s_metrics.notifications);
 }
 
-void pipboy_draw(void)
+/* Frame assembly shared by the 3DS present path and the host preview. */
+void pipboy_render_frame(u8* framebuffer)
 {
     const PipBoyTheme* th;
     PipBoyMode mode;
     unsigned long long t0, freq;
 
-    if (!s_initialized || !s_bottom_fb)
+    if (!framebuffer)
         return;
-    s_bottom_fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
-    if (!s_bottom_fb)
-        return;
+    s_bottom_fb = framebuffer;
     t0 = os_ticks();
     freq = os_tick_freq();
     th = pipboy_theme_current();
@@ -655,10 +741,48 @@ void pipboy_draw(void)
         draw_debug_overlay();
 
     pipboy_draw_end();
-    gfxFlushBuffers();
-    gfxScreenSwapBuffers(GFX_BOTTOM, false);
-
     s_metrics.text_glyphs = pipboy_draw_glyph_count();
     s_metrics.draw_rects = pipboy_draw_rect_count();
+    s_metrics.raster_us = freq ? (u32)((os_ticks() - t0) * 1000000ULL / freq) : 0;
+}
+
+#ifndef PIPBOY_HOST
+void pipboy_draw(void)
+{
+    unsigned long long t0, freq;
+    u8* fb;
+    u32 key;
+
+    if (!s_initialized)
+        return;
+    /* Flicker animates the noise overlay and notifications animate their
+     * toast, so both need a redraw every frame regardless of the key. */
+    if (!pipboy_settings()->flicker && pipboy_notify_count() == 0)
+    {
+        key = pipboy_draw_key();
+        if (s_draw_key_valid && key == s_draw_key)
+        {
+            /* Nothing changed: the previous frame is still on the bottom
+             * screen, so skip the raster, the flush and the swap. */
+            s_metrics.draw_us = 0;
+            s_metrics.raster_us = 0;
+            return;
+        }
+        s_draw_key = key;
+        s_draw_key_valid = true;
+    }
+    else
+    {
+        s_draw_key_valid = false;
+    }
+    fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    if (!fb)
+        return;
+    t0 = os_ticks();
+    freq = os_tick_freq();
+    pipboy_render_frame(fb);
+    gfxFlushBuffers();
+    gfxScreenSwapBuffers(GFX_BOTTOM, false);
     s_metrics.draw_us = freq ? (u32)((os_ticks() - t0) * 1000000ULL / freq) : 0;
 }
+#endif

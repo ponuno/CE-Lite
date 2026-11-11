@@ -65,15 +65,31 @@ typedef struct PhysicsConfig
     float kill_z;             /* below this a body is disabled */
 } PhysicsConfig;
 
+/* Target-specific simulation budgets.  The names match the runtime
+ * optimization profiles, so one build report can name a single profile for
+ * the renderer, the texture cache and the simulation.  ``SAFE`` keeps the
+ * most bodies awake, ``PERFORMANCE`` the fewest. */
+typedef enum PhysicsBudget
+{
+    PHYSICS_BUDGET_SAFE = 0,
+    PHYSICS_BUDGET_BALANCED,
+    PHYSICS_BUDGET_PERFORMANCE,
+    PHYSICS_BUDGET_COUNT
+} PhysicsBudget;
+
 typedef struct PhysicsMetrics
 {
     u32 step_us;
+    u32 broadphase_us;
     int bodies;
     int awake;
     int sleeping;
     int pairs;
     int contacts;
     int solver_iterations;
+    int projectiles;
+    int peak_awake;
+    int peak_pairs;
     int overflow_frames;
     int degraded_frames;
     int allocations;
@@ -121,12 +137,28 @@ typedef struct PhysicsWorld
     bool player_valid;
     int held;                 /* body index held by the player, -1 = none */
     u32 cell_id;
+    /* Optional microsecond clock supplied by the platform.  When present the
+     * world times its own broadphase; when absent the field stays 0 and the
+     * caller reports the whole step instead. */
+    u32 (*clock_us)(void* user);
+    void* clock_user;
 } PhysicsWorld;
 
 void physics_config_default(PhysicsConfig* config);
+/* Apply one of the target budgets.  Unknown values fall back to BALANCED. */
+void physics_config_for_budget(PhysicsConfig* config, PhysicsBudget budget);
+const char* physics_budget_name(PhysicsBudget budget);
 void physics_world_init(PhysicsWorld* world, const PhysicsConfig* config,
                         const PhysicsWorldQuery* query);
 void physics_world_shutdown(PhysicsWorld* world);
+/* Install the optional microsecond clock used for broadphase timing. */
+void physics_world_set_clock(PhysicsWorld* world, u32 (*clock_us)(void* user),
+                             void* user);
+/* Record the wall time of the last step and the number of live projectiles.
+ * The runtime owns both measurements; the world only stores them so one
+ * metrics read returns a complete picture. */
+void physics_world_record_timing(PhysicsWorld* world, u32 step_us);
+void physics_world_record_projectiles(PhysicsWorld* world, int count);
 /* Removes every body (cell unload).  Keeps the configuration. */
 void physics_world_clear(PhysicsWorld* world);
 

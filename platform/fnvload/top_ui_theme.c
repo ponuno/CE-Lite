@@ -8,16 +8,16 @@
 
 static const TopUiTheme s_default =
 {
-    0x4DFF7AFF, /* primary        */
-    0xB6FFC8FF, /* primary_bright */
-    0x1E7A3CFF, /* secondary      */
-    0xFFB020FF, /* warning   */
-    0xFF3B30FF, /* critical  */
-    0xFF5A3CFF, /* hostile   */
-    0x6CFF9AFF, /* friendly  */
-    0x081C0EFF, /* panel     */
-    176,        /* panel_alpha */
-    0x2E8C4AFF  /* text_dim  */
+    0xFFC24AFF, /* primary        (Pip-Boy amber) */
+    0xFFF0C8FF, /* primary_bright */
+    0x7A5A22FF, /* secondary      */
+    0xFFD250FF, /* warning        */
+    0xFF7A4AFF, /* critical       */
+    0xFF5A3CFF, /* hostile        */
+    0xE8D7A0FF, /* friendly       */
+    0x161006FF, /* panel          */
+    148,        /* panel_alpha    */
+    0xB08A4AFF  /* text_dim       */
 };
 
 static TopUiTheme s_theme;
@@ -59,23 +59,15 @@ void top_ui_theme_set(const TopUiTheme* theme)
 
 void top_ui_theme_apply_pipboy(int pipboy_theme_id)
 {
-    const PipBoyTheme* pb = pipboy_theme(pipboy_theme_id);
-    s_theme_ready = true;
-    if (!pb)
+    /* New Vegas keeps the HUD amber even when the Pip-Boy screen is green.
+     * The Pip-Boy palette stays a lower-screen setting; only an explicit
+     * top_ui_theme_set() overrides the HUD colours. */
+    (void)pipboy_theme_id;
+    if (!s_theme_ready)
     {
         s_theme = s_default;
-        return;
+        s_theme_ready = true;
     }
-    s_theme.primary = pb->primary;
-    s_theme.primary_bright = pb->primary_bright;
-    s_theme.secondary = pb->secondary;
-    s_theme.warning = pb->warning;
-    s_theme.critical = pb->critical;
-    s_theme.hostile = pb->critical;
-    s_theme.friendly = pb->primary_bright;
-    s_theme.panel = pb->panel;
-    s_theme.panel_alpha = 176;
-    s_theme.text_dim = pb->text_dim;
 }
 
 u32 top_ui_theme_panel(const TopUiTheme* theme)

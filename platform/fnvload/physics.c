@@ -70,6 +70,52 @@ void physics_config_default(PhysicsConfig* config)
     config->kill_z = -100000.0f;
 }
 
+const char* physics_budget_name(PhysicsBudget budget)
+{
+    switch (budget)
+    {
+        case PHYSICS_BUDGET_SAFE: return "safe";
+        case PHYSICS_BUDGET_BALANCED: return "balanced";
+        case PHYSICS_BUDGET_PERFORMANCE: return "performance";
+        default: return "unknown";
+    }
+}
+
+void physics_config_for_budget(PhysicsConfig* config, PhysicsBudget budget)
+{
+    if (!config) return;
+    physics_config_default(config);
+    switch (budget)
+    {
+        case PHYSICS_BUDGET_SAFE:
+            /* Keep the most simulation alive: this is the reference build. */
+            config->max_dynamic_bodies = 64;
+            config->max_awake_bodies = 40;
+            config->max_contact_pairs = 192;
+            config->max_solver_iterations = 5;
+            config->max_projectiles = 32;
+            config->max_substeps = 4;
+            config->sleep_frames = 30;
+            break;
+        case PHYSICS_BUDGET_PERFORMANCE:
+            /* Fewer awake bodies, fewer pairs, two solver iterations and a
+             * shorter projectile budget.  Sleeping is faster so a settled
+             * pile stops costing time sooner. */
+            config->max_dynamic_bodies = 64;
+            config->max_awake_bodies = 20;
+            config->max_contact_pairs = 80;
+            config->max_solver_iterations = 2;
+            config->max_projectiles = 12;
+            config->max_substeps = 2;
+            config->sleep_frames = 60;
+            break;
+        case PHYSICS_BUDGET_BALANCED:
+        default:
+            /* physics_config_default() already holds the balanced values. */
+            break;
+    }
+}
+
 void physics_world_init(PhysicsWorld* world, const PhysicsConfig* config,
                         const PhysicsWorldQuery* query)
 {
@@ -938,8 +984,13 @@ void physics_world_fixed_step(PhysicsWorld* world, float dt)
 
     integrate(world, dt);
 
+    u32 broadphase_start = world->clock_us ? world->clock_us(world->clock_user)
+                                           : 0u;
     physics_broadphase_update(&world->broadphase, &world->pool,
                               world->config.max_contact_pairs);
+    if (world->clock_us)
+        world->metrics.broadphase_us =
+            world->clock_us(world->clock_user) - broadphase_start;
     physics_solver_begin(&world->solver, &world->pool, NULL);
     world->solver.config.iterations = world->config.max_solver_iterations;
 
@@ -1095,6 +1146,26 @@ const PhysicsMetrics* physics_world_metrics(const PhysicsWorld* world)
     return world ? &world->metrics : NULL;
 }
 
+void physics_world_set_clock(PhysicsWorld* world, u32 (*clock_us)(void* user),
+                             void* user)
+{
+    if (!world) return;
+    world->clock_us = clock_us;
+    world->clock_user = user;
+}
+
+void physics_world_record_timing(PhysicsWorld* world, u32 step_us)
+{
+    if (!world) return;
+    world->metrics.step_us = step_us;
+}
+
+void physics_world_record_projectiles(PhysicsWorld* world, int count)
+{
+    if (!world) return;
+    world->metrics.projectiles = count < 0 ? 0 : count;
+}
+
 void physics_world_refresh_metrics(PhysicsWorld* world)
 {
     if (!world) return;
@@ -1114,4 +1185,8 @@ void physics_world_refresh_metrics(PhysicsWorld* world)
     m->solver_iterations = world->solver.config.iterations;
     m->events = (u32)physics_events_count();
     m->dropped_events = physics_events_dropped();
+    /* Peaks show how close a scene runs to its budget; the instantaneous
+     * values above are what the current frame actually used. */
+    if (m->awake > m->peak_awake) m->peak_awake = m->awake;
+    if (m->pairs > m->peak_pairs) m->peak_pairs = m->pairs;
 }

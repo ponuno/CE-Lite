@@ -48,18 +48,21 @@ py -3.13 -B -m unittest discover -s tools/author/tests
 git diff --check
 ```
 
-Observed in this audit:
+Observed in the latest run:
 
 | Command | Result |
 |---|---|
-| `py -3.13 -B -m unittest discover -s tools/assets` | **110 tests, OK** (0.137 s) |
-| `py -3.13 -B -m unittest discover -s tools/niflod/tests` | **71 tests, OK** (4.986 s) |
-| `py -3.13 -B -m unittest discover -s tools/niflod/texture/tests` | **18 tests, OK** (0.242 s) |
-| `git diff --check` | Run after documentation; see final report |
+| `py -3.13 -B -m unittest discover -s tools/assets` | **171 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/niflod/tests` | **90 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/niflod/texture/tests` | **19 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/converter/tests` | **31 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/author/tests` | **58 tests, OK** |
+| `git diff --check` | clean |
 
-After Phase 2/3 the suites are 110 asset tests, 90 niflod tests and 19 texture
-tests; the added cases cover validation errors, viewer report wording, the
-shared recipe schema and deterministic re-application.
+Total: **369 tests, OK**.
+
+The added cases cover validation errors, viewer report wording, the shared
+recipe schema and deterministic re-application.
 
 Notes:
 
@@ -188,7 +191,36 @@ sdmc:/3ds/fnvviewer/world/cells/*.f3m
 sdmc:/3ds/fnvviewer/world/cells/*.game
 sdmc:/3ds/fnvviewer/world/lod/*.f3m
 sdmc:/3ds/fnvviewer/world/textures/...
+sdmc:/3ds/fnvviewer/world/textures.pak   # optional; see below
+sdmc:/3ds/fnvviewer/world/textures.idx
 ```
+
+`textures.pak` is built after the world is deployed, from the `.t3x` files
+already on the card:
+
+```bash
+py -3 tools/assets/pack_textures.py <world_dir>
+py -3 tools/assets/pack_textures.py <world_dir> --check
+```
+
+It is optional. Without it the runtime logs `texpack: no ...` and reads each
+texture with its own `fopen`, which costs ~32 ms per file on the 3DS instead
+of ~5 ms (see §4.12 of `docs/OPTIMIZATION-REPORT.md`). Re-run the packer
+whenever the texture tree changes.
+
+The baked terrain atlases can be re-sized without a full re-convert. This
+rewrites only `textures/terrain/*.t3x`; cell geometry, collision and LOD
+blocks are left alone:
+
+```bash
+py -3 tools/assets/rebake_terrain.py <world_dir> \
+    --game "D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru" \
+    --size 256
+```
+
+512 is 170.7 KiB per cell, 256 is 43.7 KiB. Re-run `pack_textures.py`
+afterwards. `--world` must match the worldspace that was converted, because
+grid coordinates are only unique inside one worldspace.
 
 ---
 
@@ -219,14 +251,29 @@ export PATH="/c/msys64/ucrt64/bin:$PATH"
 make -C platform/fnvload/tests run
 ```
 
-`make run` builds and runs all four suites:
+`make run` builds and runs all ten suites:
 
 | Suite | Covers | Latest result |
 |---|---|---|
-| `test_pipboy` | Pip-Boy state, tabs, notifications, inventory | 152 checks, 0 failed |
-| `test_top_ui` | Top-screen HUD, crosshair, prompts, markers, dialogue | 146 checks, 0 failed |
-| `test_physics` | Shapes, quaternions, state machine, broadphase, solver, world step, sleep, interaction, projectiles, save | 174 checks, 0 failed |
-| `test_save` | CES1 header/sections, CRC, truncation, slots, atomic replace, hooks, dynamic bridge | see `make run` output |
+| `test_pipboy` | Pip-Boy state, tabs, notifications, inventory | 154 checks, 0 failed |
+| `test_top_ui` | Top-screen HUD, crosshair, prompts, markers, dialogue | 147 checks, 0 failed |
+| `test_physics` | Shapes, quaternions, state machine, broadphase, solver, world step, sleep, interaction, projectiles, save, budget profiles, timing and peaks | 207 checks, 0 failed |
+| `test_save` | CES1 header/sections, CRC, truncation, slots, atomic replace, hooks, dynamic bridge | 167 checks, 0 failed |
+| `test_npc` | Actor spawn, capsule ray, damage/death, talk lines, wander, ground snap, NPCS section | 99 checks, 0 failed |
+| `test_perf` | Frame ring, average/worst/1% low, memory trend, `perf:` line format | 96 checks, 0 failed |
+| `test_render_sort` | Material key, stable order, opaque vs transparent, transition counting | 66 checks, 0 failed |
+| `test_tex_budget` | VRAM/linear accounting, priority + LRU eviction, pinning, over-budget frames | 320 checks, 0 failed |
+| `test_lod_select` | Projected pixel size, level dead band, sub-pixel cull | 88 checks, 0 failed |
+| `test_combat` | Item catalog, weapon condition, fire/reload/melee, ammo reserve, Pip-Boy provider | 59 checks, 0 failed |
+
+Total: **1,403 checks, 0 failed**. The optimization suites are pure host
+modules with no libctru dependency, so they run in CI as well as locally. See
+`docs/OPTIMIZATION-REPORT.md` and `docs/CHARACTER-CONTROLS.md`.
+
+`test_save` did not link before the optimization pass: `SAVE_SRC` in
+`platform/fnvload/tests/Makefile` was missing `save_npc.c`, so the suite failed
+with two undefined references. The file is now in `SAVE_SRC` and the suite
+runs 167 checks.
 
 The save suite uses a temporary `platform/fnvload/tests/save_test_out/`
 directory as the slot root, so it never touches the game data folder or a real
@@ -236,6 +283,11 @@ The physics core is platform-neutral on purpose: it includes `pipboy_types.h`
 rather than `<3ds.h>` and reaches static world collision through the
 `PhysicsWorldQuery` callback, so the whole simulation runs on the host. See
 `docs/PHYSICS.md`.
+
+The NPC module follows the same rule: it includes `pipboy_types.h` and
+`save_format.h`, and reaches the terrain through an `NpcGroundFn` callback, so
+the actor pool, its interaction ray and the save bridge run on the host. See
+`docs/NPC.md`.
 
 ---
 
@@ -519,13 +571,25 @@ normal behavior. Do not remove or rename them during restructuring.
 | `notrans.txt` | render | Skip transparent pass |
 | `nomip.txt` / `mips.txt` | render | Mip policy debug |
 | `nocollect.txt` | render | Keep unused textures resident |
+| `texretain.txt` | render | Retention mode: keep unreferenced textures while the budget allows, evict by priority + LRU |
+| `nosort.txt` | render | Disable material-key sorting (draw in cell order) |
+| `sort.txt` | render | Enable material-key sorting for the opaque pass only (opt-in; measured neutral) |
+| `nonobumpshader.txt` | render | Force the full vertex shader (disables the default no-bump variant) |
+| `lodpx.txt` | render | Sub-pixel cull threshold in pixels (default 2; large value disables) |
+| `lodfar.txt` | render | `<units>` — drop LOD blocks whose nearest point is beyond this distance (opt-in; −7.1k tris, +1.9 fps, changes 0.73% of pixels) |
+| `freeze.txt` | diagnostics | Pin the camera to its spawn pose so two runs render the same view and a screenshot diff isolates the change under test |
+| `nopipboy.txt` | diagnostics | Skip the bottom-screen Pip-Boy pass entirely |
 | `texrefs.txt` | render | Log texture refcounts |
 | `loadtrace.txt` | render | Log load phases |
 | `nodetail.txt` | render | Disable terrain detail stage |
+| `detailw.txt` | render | `<0..1>` — how much of the tiled ground detail map is blended over the baked cell texture (default 0.5; 0.25 is the old value) |
+| `detailt.txt` | render | `<1..256>` — how many times the detail map tiles across one 4096-unit cell (default 16 = 1 unit/texel; 8 is the old value, 32 is sharper but reads as gravel) |
+| `lodbias.txt` | world | `<units>` — how far to sink the LOD carpet below the streamed cells (default 48; 0 disables the sink and lets the carpet cover the ground again) |
 | `nonormal.txt` | render | Disable bump path |
 | `nocloudsky.txt` | render | Procedural sky only |
-| `readdelay.txt` | diagnostics | `<ms> [<KiB>]` read delay |
+| `readdelay.txt` | diagnostics | `<ms> [<KiB>]` read delay. Bypasses `textures.pak` so the per-file cost is still simulated |
 | `readchunk.txt` | diagnostics | Chunked read mode |
+| `readtime.txt` | diagnostics | Log the open / size / read / close split for every read over 20 ms. This is what showed that 87% of the texture load time is `fopen`/`fclose`, not bytes |
 
 Before an A/B run, remove all debug files that are not part of the experiment.
 

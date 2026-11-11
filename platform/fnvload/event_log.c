@@ -30,6 +30,7 @@ static const char* category_name(EventCategory cat)
     case EVT_MEM:     return "MEM";
     case EVT_UI:      return "UI";
     case EVT_PHYSICS: return "PHYSICS";
+    case EVT_NPC:     return "NPC";
     case EVT_SAVE:    return "SAVE";
     case EVT_INPUT:   return "INPUT";
     case EVT_ERROR:   return "ERROR";

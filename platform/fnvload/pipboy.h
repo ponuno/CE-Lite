@@ -69,6 +69,9 @@ typedef struct PipBoyMetrics
 {
     u32 update_us;
     u32 draw_us;
+    /* Rasterisation only; draw_us also covers the cache flush and the
+     * bottom-screen buffer swap. */
+    u32 raster_us;
     u32 text_glyphs;
     u32 draw_rects;
     u32 allocations;
@@ -97,6 +100,9 @@ void pipboy_update(void);
 void pipboy_update_input(u32 keys_down, u32 keys_held);
 /* Draw inside an active C3D frame (after the 3D pass). */
 void pipboy_draw(void);
+/* Frame assembly into a 240x320 BGR8 buffer.  Also used by the host preview;
+ * the buffer is stored rotated, see pipboy_draw.c. */
+void pipboy_render_frame(u8* framebuffer);
 
 void pipboy_open_inventory(void);
 void pipboy_open_settings(void);

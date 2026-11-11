@@ -10,15 +10,23 @@
 /* ---------------- log ---------------- */
 static os_lock s_log_lock;
 static int s_log_ready;
+/* One line buffer, protected by s_log_lock.  The unified perf line is longer
+ * than 512 bytes, and a stack buffer that large is not affordable on the
+ * runtime's main thread, so the buffer lives in BSS and the lock is taken
+ * before formatting rather than after. */
+static char s_log_buf[1024];
 
 void plat_vlog(const char* fmt, va_list ap)
 {
-    char buf[512];
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
-    if (n < 0) return;
-    if (n >= (int)sizeof buf) n = sizeof buf - 1;
     if (s_log_ready) os_lock_acquire(&s_log_lock);
-    os_log_write(buf, (size_t)n);
+    int n = vsnprintf(s_log_buf, sizeof s_log_buf, fmt, ap);
+    if (n < 0)
+    {
+        if (s_log_ready) os_lock_release(&s_log_lock);
+        return;
+    }
+    if (n >= (int)sizeof s_log_buf) n = sizeof s_log_buf - 1;
+    os_log_write(s_log_buf, (size_t)n);
     if (s_log_ready) os_lock_release(&s_log_lock);
 }
 
@@ -38,6 +46,7 @@ void plat_fatal(const char* fmt, ...)
     plat_vlog(fmt, ap);
     va_end(ap);
     plat_log("\n");
+    os_log_flush();
     os_fatal_hook();
     abort();
 }

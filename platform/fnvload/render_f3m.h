@@ -6,6 +6,8 @@
 #include <tex3ds.h>
 #include <stdbool.h>
 
+#include "tex_budget.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -133,6 +135,18 @@ typedef struct
     int blended;       /* draws in the transparent pass */
     int tev_updates;   /* TEV stage reconfigurations actually emitted */
     int tex_binds;     /* C3D_TexBind calls actually emitted */
+    /* Material-key transitions emitted after sorting, and what the unsorted
+     * submission order would have cost.  The pair is the A/B measurement for
+     * the sorting change; both count the first draw of a pass. */
+    int state_changes;
+    int state_changes_unsorted;
+    int lod_culled;    /* meshes rejected by the screen-space size rule */
+    /* Triangles split by whether the draw needs the normal-quaternion path.
+     * The bump unit is the only consumer of that output, so a mesh drawn with
+     * GPU_BUMP_NOT_USED does not need it.  The split sizes the shader-variant
+     * opportunity: only the bump share can pay for the quaternion build. */
+    int bump_triangles;
+    int nobump_triangles;
 } F3mStats;
 
 void f3m_stats_reset(void);
@@ -158,6 +172,9 @@ bool f3m_streaming(void);
 
 bool f3m_load_cell_into(int index, F3mCell* dst);
 void f3m_unload_cell(F3mCell* dst);
+/* GPU vertex + index bytes a loaded cell currently owns.  Used by the
+ * streaming layer and the performance report. */
+size_t f3m_cell_gpu_bytes(const F3mCell* cell);
 
 /* Stand-alone F3M1 cell files (M5 world conversion): read the header into
  * ``meta`` and later load its meshes into ``dst`` with f3m_load_cell_into().
@@ -177,8 +194,19 @@ int f3m_cell_load_step(F3mCell* dst);
 void f3m_cell_load_abort(F3mCell* dst);
 bool f3m_cell_load_active(const F3mCell* dst);
 
+/* Background read of a cell file.  The whole-cell read is the largest single
+ * stall in streaming, and it is pure I/O, so a worker thread fills the buffer
+ * while the main thread renders.  Ask for the next cell one frame early:
+ * begin() then takes the finished buffer instead of blocking on the SD card.
+ * A missed prefetch just falls back to the synchronous read. */
+bool f3m_cell_prefetch(const char* path, long offset, size_t size);
+bool f3m_cell_prefetch_pending(const char* path);
+
 int f3m_texture_cache_count(void);
 void f3m_texture_cache_bytes(size_t* vram, size_t* linear);
+/* Resident-texture budget accounting: entries, referenced/pinned counts,
+ * bytes used against the budget, evictions and over-budget frames. */
+void f3m_texture_cache_stats(TexBudgetStats* out);
 int f3m_deferred_free_count(void);
 void f3m_texture_cache_clear(void);
 /* Drop every cached texture no resident cell references any more.  Called by
@@ -206,6 +234,11 @@ void f3m_fog_begin(float near_plane, float far_plane, float density,
                    float gradient, u32 color);
 void f3m_fog_end(void);
 void f3m_draw_cell_pass(F3mCell* cell, bool transparent, int water_filter);
+/* Move a loaded cell down by ``units`` along world -Z.  The LOD carpet is a
+ * coarse heightfield built from a different source than the streamed cells,
+ * so it can sit above the real terrain and win the depth test where the two
+ * overlap.  Sinking it keeps the depth test in favour of the real cells. */
+void f3m_cell_sink(F3mCell* cell, float units);
 /* Conservative whole-cell frustum test: skip cells whose bounding sphere is
  * completely outside the camera's field of view. */
 bool f3m_cell_visible(const F3mCell* cell, const float eye[3],
@@ -222,7 +255,12 @@ void f3m_draw_debug_box(const float centre[3], const float half[3],
  * normalised device coordinates (-1..1); call inside the active C3D frame
  * after the 3D pass.  Colours are 0xRRGGBBAA. */
 void f3m_ui_begin(void);
+/* Bind the atlas used by subsequent f3m_ui_quad_uv() calls.  A NULL texture
+ * switches back to constant-colour quads. */
+void f3m_ui_bind_texture(C3D_Tex* tex);
 void f3m_ui_quad(float x0, float y0, float x1, float y1, u32 rgba);
+void f3m_ui_quad_uv(float x0, float y0, float x1, float y1,
+                    float u0, float v0, float u1, float v1, u32 rgba);
 void f3m_ui_tri(float x0, float y0, float x1, float y1, float x2, float y2,
                 u32 rgba);
 void f3m_ui_end(void);

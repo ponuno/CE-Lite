@@ -37,6 +37,8 @@ void top_ui_draw_transition(u32 frame);
 void top_ui_notify(const char* text, u32 color, u32 frames);
 void top_ui_damage(int amount, float world_angle, bool critical,
                    bool radiation);
+/* Short hit-confirmation tick around the crosshair. */
+void top_ui_hitmarker(bool critical);
 void top_ui_check_warnings(const TopUiSnapshot* snap, u32 frame);
 
 void top_ui_set_fade(float alpha);

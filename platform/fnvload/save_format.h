@@ -63,6 +63,9 @@ extern "C" {
 #ifndef SAVE_MAX_DYNAMIC_OBJECTS
 #define SAVE_MAX_DYNAMIC_OBJECTS 128
 #endif
+#ifndef SAVE_MAX_NPCS
+#define SAVE_MAX_NPCS 64
+#endif
 #ifndef SAVE_MAX_STATUS_EFFECTS
 #define SAVE_MAX_STATUS_EFFECTS 8
 #endif
@@ -96,6 +99,7 @@ typedef enum SaveResult
 #define SAVE_SECTION_DYNAMIC_OBJECTS (SAVE_SECTION_REQUIRED | 0x0005u)
 #define SAVE_SECTION_TIME (SAVE_SECTION_REQUIRED | 0x0006u)
 #define SAVE_SECTION_METADATA (SAVE_SECTION_REQUIRED | 0x0007u)
+#define SAVE_SECTION_NPCS (SAVE_SECTION_REQUIRED | 0x0008u)
 
 /* Player flags. */
 #define SAVE_PLAYER_FLAG_PLACEHOLDER 0x00000001u
@@ -262,6 +266,18 @@ typedef struct PersistentObjectState
     float rotation[4];
     float linear_velocity[3];
 } PersistentObjectState;
+
+/* One placed actor.  ``flags`` carries the NPC_FLAG_* bits, including the
+ * dead bit, so a killed actor stays dead across a load. */
+typedef struct SaveNpcState
+{
+    u32 form_id;
+    u32 cell_id;
+    u32 flags;
+    float health;
+    float position[3];
+    float yaw;
+} SaveNpcState;
 
 typedef struct SaveInfo
 {

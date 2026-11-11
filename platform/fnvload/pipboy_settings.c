@@ -313,8 +313,6 @@ const char* pipboy_settings_tab_name(int tab)
     }
 }
 
-#ifndef PIPBOY_HOST
-
 #include "pipboy.h"
 #include "pipboy_draw.h"
 #include "pipboy_text.h"
@@ -715,5 +713,3 @@ void pipboy_settings_ui_draw(void)
     pipboy_text_draw("A CHANGE   B BACK   L/R ADJUST", 6, PIPBOY_HINT_Y + 4,
                      PIPBOY_TEXT_SCALE, th->text_dim);
 }
-
-#endif /* !PIPBOY_HOST */

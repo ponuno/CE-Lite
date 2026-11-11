@@ -9,6 +9,7 @@
 #include "save_debug.h"
 #include "save_inventory.h"
 #include "save_metadata.h"
+#include "save_npc.h"
 #include "save_physics.h"
 #include "save_player.h"
 #include "save_quests.h"
@@ -321,6 +322,9 @@ static SaveResult write_sections(int slot, SaveWriter* w, GameState* gs)
                                 gs->dynamic_object_count);
     if (result != SAVE_OK) return result;
 
+    result = save_npc_write(w, gs->npcs, gs->npc_count);
+    if (result != SAVE_OK) return result;
+
     memset(&time, 0, sizeof time);
     time.seconds = game_state_seconds();
     time.day = gs->game_day;
@@ -496,6 +500,18 @@ static SaveResult load_sections(const SaveFileView* view, const u8* data,
         if (result != SAVE_OK)
             return result;
         state->dynamic_object_count = count;
+    }
+
+    section = save_format_find_section(view, SAVE_SECTION_NPCS);
+    if (section)
+    {
+        int count = 0;
+        save_reader_init(&reader, data + section->payload_offset, section->size);
+        result = save_npc_read(&reader, section->version, section->size,
+                               state->npcs, SAVE_MAX_NPCS, &count);
+        if (result != SAVE_OK)
+            return result;
+        state->npc_count = count;
     }
 
     section = save_format_find_section(view, SAVE_SECTION_TIME);

@@ -990,3 +990,26 @@ python tools/emu/luma_dump.py H:/luma/dumps/arm11/crash_dump_XXXXXXXX.dmp fnvloa
    (400%, локальный ESM), при необходимости включить GDB-стаб и снять `bt`.
 5. После любого изменения снова прогнать native `fnvemu` и Azahar; не коммитить
    игровые ассеты/ESM/exe/`fnv_data.o`.
+
+
+## 2026-11-11: original UI pass (M6b)
+
+The HUD and lower screen now use art and typefaces from the retail game
+instead of procedural placeholders:
+
+- `tools/ui/build_ui_assets.py` extracts Monofonto Large and Fixedsys from
+  `Fallout - Textures2.bsa`, pre-scales them for the 3DS, and packs the HUD /
+  Pip-Boy icons into alpha atlases.  Generated C and `.t3x` files are
+  committed, so `make` does not need the game for normal builds.
+- The top screen is the amber New Vegas HUD: corner HP/AP meters, the original
+  scrolling compass strip, ammo panel, discovery banner, stealth eye and
+  minimal `[A] OPEN DOOR` prompt.
+- The lower screen is a flat Pip-Boy 3000 page: `LVL/HP/AP/XP` status line,
+  `STATS` and `ITEMS` pages with the Vault Boy head, SPECIAL icon row, original
+  category icons, and underlined `STAT ITEMS DATA MAP` tabs.
+- Host previews render both screens to PPM:
+  `tools/ui/preview_top.c` and `tools/ui/preview_pipboy.c`.
+- Tests: `test_pipboy` and `test_top_ui` pass; the save test's NPC link error
+  is unrelated and comes from the in-flight NPC work.
+
+See `docs/UI-ASSETS.md` for the pipeline and record layout.

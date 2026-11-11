@@ -32,6 +32,8 @@ platform/fnvload/vt_refs.txt
 platform/fnvload/objs.txt
 platform/fnvload/fnv_data.o
 platform/fnvload/fnv_data.ld
+platform/fnvload/fnv_data.traps.tsv
+platform/fnvload/fnv_data.report.txt
 platform/fnvload/tls_own.s
 platform/fnvload/tls_own.o
 platform/fnvload/named_traps.s

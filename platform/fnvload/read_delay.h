@@ -23,6 +23,12 @@ size_t read_delay_chunk(void);
  * The caller owns *data and frees it. */
 bool read_file_delayed(const char* path, void** data, size_t* size);
 
+/* Read one range of a file.  A cell lives at an offset inside a shared F3M
+ * container, so reading the whole file to reach it pulled 12 MiB off the card
+ * for a 3 MiB cell.  The caller owns *data and frees it. */
+bool read_file_range_delayed(const char* path, long offset, size_t size,
+                             void** data, size_t* out_size);
+
 /* One delay, for small header/metadata reads that bypass the chunk loop. */
 void read_delay_pause(void);
 

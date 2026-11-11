@@ -17,6 +17,15 @@ void top_ui_draw_begin(void);
 void top_ui_draw_end(void);
 
 void top_ui_draw_rect(float x, float y, float w, float h, u32 rgba);
+void top_ui_draw_textured_quad(float x, float y, float w, float h,
+                               float u0, float v0, float u1, float v1,
+                               u32 rgba);
+/* Host preview: select the alpha atlas sampled by textured quads.  The 3DS
+ * build ignores this and uses the GPU texture instead. */
+void top_ui_draw_set_atlas(const u8* pixels, int width, int height);
+#ifdef TOP_UI_PREVIEW
+const u32* top_ui_draw_pixels(void);
+#endif
 void top_ui_draw_tri(float x0, float y0, float x1, float y1,
                      float x2, float y2, u32 rgba);
 void top_ui_draw_line(float x0, float y0, float x1, float y1,

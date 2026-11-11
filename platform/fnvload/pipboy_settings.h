@@ -52,12 +52,10 @@ void pipboy_settings_reset(void);
 const char* pipboy_settings_bind_name(u32 mask);
 const char* pipboy_settings_tab_name(int tab);
 
-#ifndef PIPBOY_HOST
-/* Settings modal UI (target build only). */
+/* Settings modal UI (also available to the host preview). */
 void pipboy_settings_ui_reset(void);
 void pipboy_settings_ui_update(const PipBoyInput* in);
 void pipboy_settings_ui_draw(void);
-#endif
 
 #ifdef __cplusplus
 }

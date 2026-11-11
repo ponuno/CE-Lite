@@ -187,6 +187,57 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(validate_build(result["out"])["status"], "passed")
         self.assertEqual(verify_build(result["out"])["status"], "passed")
 
+    def test_texture_recipe_png_extension_is_reencoded_as_dds(self):
+        resolved = resolve_layers(self.files["data"])
+        graph = build_graph(resolved)
+        texture = next(node for node in graph["nodes"].values()
+                       if node["path"] == "textures/test/wall.dds")
+        item = support.recipe(
+            "texture", "wall.dds", texture["sha256"],
+            operations=[{"type": "resize", "width": 128, "height": 128},
+                        {"type": "generate_mipmaps"}],
+            validation={"max_pixel_error": 1.0, "max_alpha_error": 1.0,
+                        "min_ssim": 0.0})
+        item["output_extension"] = ".png"
+        support.write_pack(self.recipes, [item])
+        result = run_build(self.files["data"], recipes=self.recipes,
+                           out_root=os.path.join(self.root, "build"))
+        entry = next(entry for entry in result["items"]
+                     if entry["path"] == "textures/test/wall.dds")
+        self.assertEqual(entry["status"], "replaced", entry)
+        self.assertEqual(entry["output"], "optimized/textures/test/wall.dds")
+        overlay = os.path.join(result["out"], "overlay", "textures", "test",
+                               "wall.dds")
+        self.assertTrue(os.path.isfile(overlay))
+        with open(overlay, "rb") as handle:
+            self.assertEqual(handle.read(4), b"DDS ")
+        self.assertEqual(_hash(overlay), entry["output_sha256"])
+        self.assertEqual(verify_build(result["out"])["status"], "passed")
+
+    def test_second_run_does_not_restore_png_as_dds(self):
+        resolved = resolve_layers(self.files["data"])
+        graph = build_graph(resolved)
+        texture = next(node for node in graph["nodes"].values()
+                       if node["path"] == "textures/test/wall.dds")
+        item = support.recipe(
+            "texture", "wall.dds", texture["sha256"],
+            operations=[{"type": "resize", "width": 128, "height": 128}],
+            validation={"max_pixel_error": 1.0, "max_alpha_error": 1.0,
+                        "min_ssim": 0.0})
+        item["output_extension"] = ".png"
+        support.write_pack(self.recipes, [item])
+        root = os.path.join(self.root, "build")
+        first = run_build(self.files["data"], recipes=self.recipes,
+                          out_root=root)
+        hashes = _overlay_hashes(first["out"])
+        second = run_build(self.files["data"], recipes=self.recipes,
+                           out_root=root, force=True)
+        self.assertEqual(_overlay_hashes(second["out"]), hashes)
+        overlay = os.path.join(second["out"], "overlay", "textures", "test",
+                               "wall.dds")
+        with open(overlay, "rb") as handle:
+            self.assertEqual(handle.read(4), b"DDS ")
+
     def test_package_writes_runtime_manifest(self):
         result = run_build(self.files["data"], recipes=self.recipes,
                            out_root=os.path.join(self.root, "build"))

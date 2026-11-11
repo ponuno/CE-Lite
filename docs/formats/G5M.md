@@ -1,11 +1,11 @@
 # G5M1 game-data sidecar format
 
-Status: canonical contract for version 3.
+Status: canonical contract for version 4.
 
 - Producer/reader: `tools/assets/game_data.py`.
 - Runtime reader: `platform/fnvload/game_data.c`.
 - Purpose: data the renderer does not store: terrain heights, spawn, door
-  links, static collision shapes and dynamic physics objects.
+  links, static collision shapes, dynamic physics objects and placed actors.
 - Endianness: little-endian.
 - Alignment: none; fields are written and read sequentially with no padding.
 - Variability: variable-length door/shape/dynamic arrays and terrain grids.
@@ -18,7 +18,7 @@ Status: canonical contract for version 3.
 | Type | Field | Notes |
 |---|---|---|
 | `char[4]` | magic | `G5M1` |
-| `u32` | version | 3 when written; readers accept 2 and 3 |
+| `u32` | version | 4 when written; readers accept 2, 3 and 4 |
 | `u32` | scene_count | current reader limit: 64 |
 
 Then `scene_count` scene records.
@@ -71,8 +71,10 @@ After all cells:
 | door records | | see section 4 |
 | `u32` | shape_count | current reader limit: 65536 |
 | shape records | | see section 5 |
-| `u32` | dynamic_count | **v3 only**; current reader limit: 65536 |
-| dynamic records | | **v3 only**; see section 6 |
+| `u32` | dynamic_count | **v3+ only**; current reader limit: 65536 |
+| dynamic records | | **v3+ only**; see section 6 |
+| `u32` | npc_count | **v4 only**; current reader limit: 65536 |
+| npc records | | **v4 only**; see section 7 |
 
 Terrain is always present. A cell without LAND data must still write the grid
 (the converter uses a flat/zero or fallback grid) and clear
@@ -80,7 +82,8 @@ Terrain is always present. A cell without LAND data must still write the grid
 
 The dynamic section is the only difference between v2 and v3. A v2 file ends
 the cell record after the last shape; a v3 file always writes `dynamic_count`,
-even when it is zero.
+even when it is zero. The NPC section is the only difference between v3 and
+v4: a v4 file always writes `npc_count`, even when it is zero.
 
 ### 3.1 Cell flags
 
@@ -227,7 +230,44 @@ is 4 or 5.
 
 ---
 
-## 7. Error handling
+## 7. NPC record (v4)
+
+`NPC_RECORD`, `<III 3f f f f f 32s`, 72 bytes.
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | form_id | ACHR reference form ID; unique within the cell |
+| `u32` | base_form_id | `NPC_` or `CREA` base object |
+| `u32` | flags | `NPC_FLAG_*` bits, see 7.1 |
+| `f32[3]` | pos | feet position, world units |
+| `f32` | yaw | radians |
+| `f32` | health | starting health; the runtime clamps `<= 0` to 1 |
+| `f32` | radius | interaction capsule radius |
+| `f32` | height | interaction capsule height |
+| `char[32]` | name | NUL-padded ASCII display name |
+
+The capsule is vertical: feet at `pos[2]`, radius around the Z axis, height
+up. A record with a non-positive radius or height is repaired by the runtime
+to 16 / 72 and logged; the converter already clamps them.
+
+### 7.1 NPC flags
+
+| Bit | Name | Meaning |
+|---:|---|---|
+| 0x0001 | `NPC_FLAG_HOSTILE` | attacks on sight; the HUD uses the hostile crosshair |
+| 0x0002 | `NPC_FLAG_ESSENTIAL` | cannot die; damage leaves it at 1 HP |
+| 0x0004 | `NPC_FLAG_DEAD` | starts dead |
+| 0x0008 | `NPC_FLAG_FRIENDLY` | greeting line, neutral crosshair |
+| 0x0010 | `NPC_FLAG_TRADER` | trader greeting line |
+| 0x0020 | `NPC_FLAG_GUARD` | guard greeting line |
+| 0x0040 | `NPC_FLAG_PERSISTENT` | always streamed with the cell |
+
+Flags are append-only and must stay in sync with `platform/fnvload/npc.h` and
+`platform/fnvload/game_data.h`.
+
+---
+
+## 8. Error handling
 
 | Condition | Required behavior |
 |---|---|
@@ -238,6 +278,7 @@ is 4 or 5.
 | `door_count > 65536` | reject |
 | `shape_count > 65536` | reject |
 | `dynamic_count > 65536` | reject |
+| `npc_count > 65536` | reject |
 | Truncated fixed/array data | reject and report the offset |
 | `shape.vertex_count * 3` not matching bytes | reject |
 | Door destination index out of range | keep the door, mark the link unusable |
@@ -245,6 +286,8 @@ is 4 or 5.
 | Dynamic `shape_type` 4 or 5 | coerce to a box and set `FLAG_APPROXIMATED` |
 | Dynamic `body_type > 4` | coerce to `BODY_DYNAMIC` |
 | Dynamic `mass <= 0` on a `BODY_DYNAMIC` | clamp to 1.0 and warn |
+| NPC `radius` or `height` `<= 0` | use 16 / 72 and warn |
+| NPC `health <= 0` | clamp to 1.0 |
 
 The Python reader rejects invalid counts and truncation. The runtime reader
 must not read past the file buffer and must fail the scene load rather than
@@ -252,11 +295,12 @@ continuing with partially initialized arrays.
 
 ---
 
-## 8. Compatibility rules
+## 9. Compatibility rules
 
-- Writers always emit version 3. Readers accept 2 and 3.
+- Writers always emit version 4. Readers accept 2, 3 and 4.
 - A v2 file has no dynamic section; the runtime loads it with zero dynamic
   bodies and the cell behaves exactly as before.
+- A v3 file has no NPC section; the runtime loads it with zero actors.
 - v1 files are not silently upgraded; a migration must be explicit.
 - Adding a field requires a version bump.
 - Shape type values are append-only.
@@ -264,3 +308,5 @@ continuing with partially initialized arrays.
 - Body types, body flags and interaction flags are append-only and must stay
   in sync with `platform/fnvload/physics_objects.h` and
   `platform/fnvload/physics_interaction.h`.
+- NPC flags are append-only and must stay in sync with
+  `platform/fnvload/npc.h` and `platform/fnvload/game_data.h`.

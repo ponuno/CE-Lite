@@ -33,6 +33,10 @@ void pipboy_draw_scanlines(u32 color);
 void pipboy_draw_focus(float x, float y, float w, float h, u32 color);
 void pipboy_draw_grid(float x, float y, float w, float h, int step,
                       u32 color);
+/* Blit an 8-bit alpha mask (font glyph / UI icon), tinted with color. */
+void pipboy_draw_alpha(const u8* src, int sw, int sh, int stride,
+                       float x, float y, float dw, float dh, u32 color,
+                       u8 alpha);
 
 u32 pipboy_draw_mix(u32 a, u32 b, float t);
 u32 pipboy_draw_dim(u32 color, float factor);

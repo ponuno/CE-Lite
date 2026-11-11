@@ -1,5 +1,9 @@
 # CE-Lite top-screen UI atlas manifest
 #
+# Historical slot contract.  The runtime atlas is now generated from the
+# retail game by tools/ui/build_ui_assets.py (see docs/UI-ASSETS.md); the
+# ids below map to the UiIconId enum in ui_assets.h.
+#
 # The top-screen HUD can consume a single converted atlas.  Until the
 # conversion pipeline emits it, top_ui_assets.c draws procedural fallbacks
 # from solid rectangles and triangles; the slots below are the stable contract

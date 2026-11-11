@@ -15,9 +15,14 @@
 
 #include "plat.h"
 #include "read_delay.h"
+#include "tex_pack.h"
 #include "render_f3m.h"
 #include "meshview_shbin.h"
+#include "meshview_nobump_shbin.h"
 #include "event_log.h"
+#include "lod_select.h"
+#include "render_sort.h"
+#include "tex_budget.h"
 
 static F3mCell s_cells[F3M_MAX_CELLS];
 static F3mCell s_active;
@@ -34,6 +39,17 @@ static int s_uLoc_modelView;
 static int s_uLoc_tex1scale;
 static int s_uLoc_posscale;
 static int s_uLoc_origin;
+
+/* No-bump vertex shader variant.  The bump unit is off for every mesh without
+ * a normal map, and the lighting unit then never reads the normal quaternion,
+ * so the ~50 instructions that build it are dead work.  s_prog_nobump_ok stays
+ * false when the variant is disabled by switch or when its uniform locations
+ * disagree with the full shader, in which case every bind falls back to
+ * s_program. */
+static DVLB_s* s_dvlb_nobump;
+static shaderProgram_s s_program_nobump;
+static bool s_prog_nobump_ok;
+static int s_cur_prog = -1;   /* -1 unknown, 0 full, 1 no-bump */
 static C3D_Mtx s_projection;
 /* View matrix captured by f3m_camera_begin().  The physics debug draw needs
  * it to place world-space boxes without re-deriving the camera. */
@@ -75,6 +91,7 @@ static float s_cam_right[3];
 static float s_cam_up[3];
 static float s_cam_tan_h;
 static float s_cam_tan_v;
+static float s_cam_fov_deg;
 static float s_cam_far;
 static bool s_cull_enabled;
 static F3mStats s_stats;
@@ -119,9 +136,38 @@ static bool s_dbg_loadtrace;
  * TEV stage or to the bump-mapped path. */
 static bool s_dbg_nodetail;
 static bool s_dbg_nonormal;
+/* detailw.txt: "<0..1>" overrides how much of the tiled ground detail map is
+ * blended over the baked cell texture.  The baked map is 8 units/texel, so
+ * this weight is what decides whether the ground reads as dirt or as mush. */
+static float s_dbg_detail_weight = 0.5f;
+/* detailt.txt: how many times the detail map tiles across one 4096-unit cell.
+ * At 8 the detail is 2 units/texel, which is still 20x magnified under the
+ * player's feet; 16 puts it at 1 unit/texel, about 1.5 screen pixels per texel
+ * at eye height, and the tile repeats every 256 units.  32 (0.5 units/texel)
+ * is sharper still but oversamples the screen and reads as gravel. */
+static float s_dbg_detail_tiling = 16.0f;
 /* nocloudsky.txt: draw only the procedural gradient dome, not the game's
  * compressed cloud plane. */
 static bool s_dbg_nocloudsky;
+/* sort.txt: opt in to material-key sorting of the opaque pass.  Off by
+ * default: the Azahar A/B measured it as neutral (texbind -0.03%,
+ * state_changes -0.4%, fps within noise) because the converter already emits
+ * meshes grouped by material.  See docs/OPTIMIZATION-REPORT.md. */
+static bool s_dbg_sort;
+/* nosort.txt: force the pre-sort submission order.  Redundant while sorting
+ * is opt-in, kept because it is a documented diagnostic contract. */
+static bool s_dbg_nosort;
+/* texretain.txt: keep unreferenced textures while the byte budget allows
+ * instead of freeing them at the next collect.  Off by default because the
+ * conservative policy leaves more linear heap for streaming. */
+static bool s_dbg_texretain;
+/* Screen-space LOD policy.  The default cull threshold only removes
+ * sub-pixel geometry; lodpx.txt overrides it for an A/B run. */
+static LodPolicy s_lod_policy;
+static bool s_lod_ready;
+/* Resident texture budget.  Accounting is always on; eviction only runs in
+ * the retention mode, so the default path keeps its old lifetime rules. */
+static TexBudget s_tex_budget;
 
 void f3m_stats_reset(void)
 {
@@ -194,6 +240,7 @@ typedef struct
     int first;
     int count;
     u32 color;
+    C3D_Tex* tex;
 } F3mUiRun;
 
 static F3mUiVertex* s_ui_verts;
@@ -203,6 +250,7 @@ static int s_ui_vert_count;
 static int s_ui_run_count;
 static u32 s_ui_color;
 static bool s_ui_has_color;
+static C3D_Tex* s_ui_tex;
 static C3D_TexEnv* s_ui_env0;
 
 /* Path-keyed texture cache shared by every resident cell.  A streamed world
@@ -218,6 +266,9 @@ typedef struct
     bool failed;
     bool on_vram;
     size_t bytes;
+    /* Handle in the resident-texture budget (tex_budget.h).  0 means the
+     * entry was never registered, which only happens for a failed load. */
+    int budget_id;
 } F3mTexEntry;
 static F3mTexEntry s_tex_cache[F3M_TEX_CACHE_MAX];
 static int s_tex_cache_count;
@@ -227,6 +278,10 @@ static int s_tex_cache_count;
  * emulator's Vulkan backend becomes unstable. */
 #define F3M_TEX_VRAM_BUDGET  (4u * 1024u * 1024u)
 #define F3M_TEX_VRAM_RESERVE (768u * 1024u)
+/* Textures that fall back to linear memory share the 20 MiB linear heap with
+ * streamed geometry.  The budget is a reporting and eviction threshold, not a
+ * hard allocator cap: the streaming layer owns the heap reserve. */
+#define F3M_TEX_LINEAR_BUDGET (6u * 1024u * 1024u)
 static size_t s_tex_vram_bytes;
 static size_t s_tex_linear_bytes;
 /* Frees are deferred until the next draw, which happens after
@@ -272,6 +327,7 @@ static void release_texture_slot(int slot)
     if (slot < 0 || slot >= s_tex_cache_count) return;
     F3mTexEntry* entry = &s_tex_cache[slot];
     if (entry->refs > 0) --entry->refs;
+    tex_budget_release(&s_tex_budget, entry->budget_id);
     if (s_dbg_texrefs)
         plat_log("render: texref - %d -> %d %s\n", slot, entry->refs,
                  entry->key);
@@ -291,8 +347,14 @@ void f3m_texture_cache_bytes(size_t* vram, size_t* linear)
     if (linear) *linear = s_tex_linear_bytes;
 }
 
+void f3m_texture_cache_stats(TexBudgetStats* out)
+{
+    tex_budget_stats(&s_tex_budget, out);
+}
+
 static void free_texture_entry(F3mTexEntry* entry)
 {
+    tex_budget_remove(&s_tex_budget, entry->budget_id);
     if (entry->t3x) Tex3DS_TextureFree(entry->t3x);
     if (entry->tex)
     {
@@ -327,6 +389,41 @@ void f3m_texture_cache_clear(void)
 int f3m_texture_cache_collect(void)
 {
     if (s_dbg_nocollect) return 0;
+    if (s_dbg_texretain)
+    {
+        /* Retention mode: keep unreferenced textures while the byte budget
+         * allows, so walking back across a cell boundary does not re-read and
+         * re-decode the same .t3x.  When the budget is exceeded the LRU pass
+         * returns the least valuable unreferenced entries. */
+        int ids[16];
+        int n = tex_budget_evict(&s_tex_budget, ids, 16);
+        int freed = 0;
+        for (int k = 0; k < n; ++k)
+        {
+            for (int i = 0; i < s_tex_cache_count; ++i)
+            {
+                F3mTexEntry* entry = &s_tex_cache[i];
+                if (!entry->key[0] || entry->budget_id != ids[k])
+                    continue;
+                if (s_dbg_texrefs)
+                    plat_log("render: texture budget evict %s\n", entry->key);
+                free_texture_entry(entry);
+                ++freed;
+                break;
+            }
+        }
+        if (freed)
+            event_log_write(EVT_GPU,
+                            "event=texture_budget_evict freed=%d entries=%d "
+                            "cache_vram=%u cache_linear=%u vram_free=%u "
+                            "linear_free=%u",
+                            freed, f3m_texture_cache_count(),
+                            (unsigned)s_tex_vram_bytes,
+                            (unsigned)s_tex_linear_bytes,
+                            (unsigned)vramSpaceFree(),
+                            (unsigned)linearSpaceFree());
+        return freed;
+    }
     /* Cells come and go all the time while streaming.  Keep only textures a
      * resident cell still references: an unused entry otherwise pins its
      * VRAM/linear block until the cache is full. */
@@ -399,7 +496,7 @@ static bool read_exact(FILE* f, void* out, size_t size)
 }
 
 /* Bytes of GPU vertex/index storage a cell currently owns. */
-static size_t cell_gpu_bytes(const F3mCell* c)
+size_t f3m_cell_gpu_bytes(const F3mCell* c)
 {
     size_t bytes = 0;
     int count = c ? c->mesh_count : 0;
@@ -450,6 +547,7 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
         F3mTexEntry* entry = &s_tex_cache[slot];
         if (entry->failed || !entry->tex) return NULL;
         ++entry->refs;
+        tex_budget_retain(&s_tex_budget, entry->budget_id);
         if (s_dbg_texrefs)
             plat_log("render: texref + %d -> %d %s\n", slot, entry->refs, full);
         *tex = entry->tex;
@@ -472,7 +570,12 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
     void* data = NULL;
     size_t size = 0;
     unsigned long long import_start = os_ticks();
-    if (!read_file_delayed(full, &data, &size))
+    /* The pack serves the same bytes through one persistent handle; the
+     * per-file path stays as the fallback for worlds without textures.pak.
+     * readdelay.txt simulates the per-file SD cost, so it has to bypass the
+     * pack or the switch would silently stop doing anything. */
+    bool packed = read_delay_ms() == 0 && tex_pack_read(full, &data, &size);
+    if (!packed && !read_file_delayed(full, &data, &size))
     {
         plat_log("render: texture missing: %s\n", full);
         entry->failed = true;
@@ -494,6 +597,7 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
         try_vram = false;
 #endif
     bool on_vram = try_vram;
+    unsigned long long import_done = os_ticks();
     Tex3DS_Texture t3x = Tex3DS_TextureImport(data, size, entry->tex, NULL,
                                               try_vram);
     if (!t3x && try_vram)
@@ -519,6 +623,13 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
         s_tex_vram_bytes += entry->bytes;
     else
         s_tex_linear_bytes += entry->bytes;
+    /* Register the resident cost with the budget.  A texture that fell back
+     * to linear memory is charged to the linear pool, not to VRAM. */
+    entry->budget_id = tex_budget_add(&s_tex_budget,
+                                      on_vram ? entry->bytes : 0,
+                                      on_vram ? 0 : entry->bytes,
+                                      TEX_PRIORITY_NORMAL);
+    tex_budget_retain(&s_tex_budget, entry->budget_id);
     event_log_write(EVT_GPU,
                     "event=texture_import path=%s w=%u h=%u fmt=%d bytes=%u "
                     "where=%s cache_vram=%u cache_linear=%u vram_free=%u "
@@ -536,7 +647,13 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
         float ms = (float)((double)(os_ticks() - import_start) * 1000.0 /
                            (double)freq);
         if (ms >= 40.0f)
-            plat_log("render: slow texture %s: %.0f ms\n", rel, ms);
+            plat_log("render: slow texture %s: %.0f ms (read %.0f, import "
+                     "%.0f, packed %d, %u bytes)\n", rel, ms,
+                     (double)((float)((double)(import_done - import_start) *
+                                      1000.0 / (double)freq)),
+                     (double)((float)((double)(os_ticks() - import_done) *
+                                      1000.0 / (double)freq)),
+                     packed ? 1 : 0, (unsigned)size);
     }
     *tex = entry->tex;
     *has = true;
@@ -643,235 +760,367 @@ static void fix_packed_vectors(void* vertices, u32 count, bool v5)
     }
 }
 
-static bool load_mesh(FILE* f, F3mMesh* m, const char* asset_root,
-                      const char* label, int index)
+/* A mesh load used to be one frame.  On hardware a single mesh cost 61-181 ms,
+ * so every streamed mesh was a dropped frame.  The load is now a state machine
+ * that does at most one chunk of the vertex read, one chunk of the index read,
+ * or one texture per call, which bounds a frame by the largest chunk instead of
+ * by the largest mesh. */
+#define F3M_READ_CHUNK (32u * 1024u)
+
+enum {
+    F3M_MESH_HEADER = 0,
+    F3M_MESH_VERTICES,
+    F3M_MESH_POST,
+    F3M_MESH_INDICES,
+    F3M_MESH_FLUSH,
+    F3M_MESH_TEX_DIFFUSE,
+    F3M_MESH_TEX_NORMAL,
+    F3M_MESH_DONE
+};
+
+typedef struct {
+    int phase;
+    int steps;              /* calls spent on this mesh */
+    u32 vert_done;          /* bytes read (v2+), vertices read (v1) */
+    u32 idx_done;           /* bytes read */
+    size_t vertex_bytes;
+    size_t index_bytes;
+    char* texpath;
+    char* nrmpath;
+    float origin[3];
+    float qscale;
+    unsigned long long t0, t1, t2, t3, t4;
+} F3mMeshLoad;
+
+static F3mMeshLoad s_mesh_load;
+
+/* Drop whatever the in-flight mesh still owns.  Called when a cell load is
+ * aborted or restarted, so a half-read mesh cannot leak its path strings. */
+static void mesh_load_release(void)
 {
-    u32 tex_len, normal_len = 0, flags = 0;
-    float color[4];
-    float origin[3] = { 0.0f, 0.0f, 0.0f };
-    float qscale = 0.0f;
-    m->tex_slot = -1;
-    m->normal_slot = -1;
-    if (s_dbg_loadtrace)
-        plat_log("render: load mesh %d begin (%s)\n", index, label);
-    if (!read_exact(f, &m->vertex_count, 4) ||
-        !read_exact(f, &m->index_count, 4) ||
-        !read_exact(f, color, sizeof color))
-        return false;
-    if (s_version >= 2)
-    {
-        if (!read_exact(f, &flags, 4) ||
-            !read_exact(f, &tex_len, 4) ||
-            !read_exact(f, &normal_len, 4))
-            return false;
-        if (s_version >= 5 &&
-            (!read_exact(f, origin, sizeof origin) ||
-             !read_exact(f, &qscale, 4)))
-            return false;
-    }
-    else if (!read_exact(f, &tex_len, 4))
-        return false;
+    free(s_mesh_load.texpath);
+    free(s_mesh_load.nrmpath);
+    memset(&s_mesh_load, 0, sizeof s_mesh_load);
+}
 
-    m->alpha = color[3];
-    {
-        u32 r = (u32)(fminf(fmaxf(color[0], 0.0f), 1.0f) * 255.0f + 0.5f);
-        u32 g = (u32)(fminf(fmaxf(color[1], 0.0f), 1.0f) * 255.0f + 0.5f);
-        u32 b = (u32)(fminf(fmaxf(color[2], 0.0f), 1.0f) * 255.0f + 0.5f);
-        /* TEV constant colours are ABGR (the 3DS register layout). */
-        m->tint = r | (g << 8) | (b << 16);
-    }
-    m->unlit = (flags & F3M_FLAG_UNLIT) != 0;
-    m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
-    m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
-    m->water = (flags & F3M_FLAG_WATER) != 0;
-    m->detail = (flags & F3M_FLAG_DETAIL) != 0;
-    /* Version 3 marks the blended pass explicitly.  Older files only have the
-     * alpha value, so keep their historical "alpha < 1 = blended" reading;
-     * a v3 cut-out carries alpha-test with alpha 1.0 and stays opaque. */
-    {
-        bool blend_flag = (flags & F3M_FLAG_ALPHA_BLEND) != 0;
-        m->transparent = m->alpha < 0.999f &&
-                         (s_version >= 3 ? blend_flag : true);
-    }
-    m->alpha_threshold = (u8)((flags >> F3M_ALPHA_SHIFT) & 0xFF);
-    {
-        u8 raw = (u8)((flags >> F3M_ALPHA_FUNC_SHIFT) & F3M_ALPHA_FUNC_MASK);
-        /* Older v2 files stored 0 here; they all used GREATER. */
-        m->alpha_func = raw ? (u8)((raw - 1) & 7) : 4;
-    }
-    {
-        u8 src = (u8)((flags >> F3M_BLEND_SRC_SHIFT) & F3M_BLEND_MASK);
-        u8 dst = (u8)((flags >> F3M_BLEND_DST_SHIFT) & F3M_BLEND_MASK);
-        m->blend_src = src ? (u8)(src - 1) : 6;
-        m->blend_dst = dst ? (u8)(dst - 1) : 7;
-    }
+/* Returns 1 when the mesh is complete, 0 when it needs another call, -1 on
+ * failure. */
+static int load_mesh_step(FILE* f, F3mMesh* m, const char* asset_root,
+                          const char* label, int index)
+{
+    F3mMeshLoad* st = &s_mesh_load;
+    ++st->steps;
 
-    char* texpath = NULL;
-    char* nrmpath = NULL;
-    if (tex_len)
+    for (;;)
     {
-        texpath = (char*)malloc(tex_len + 1);
-        if (!texpath || !read_exact(f, texpath, tex_len))
+        switch (st->phase)
         {
-            free(texpath);
-            return false;
-        }
-        texpath[tex_len] = 0;
-    }
-    if (normal_len)
-    {
-        nrmpath = (char*)malloc(normal_len + 1);
-        if (!nrmpath || !read_exact(f, nrmpath, normal_len))
+        case F3M_MESH_HEADER:
         {
-            free(texpath);
-            free(nrmpath);
-            return false;
-        }
-        nrmpath[normal_len] = 0;
-    }
-
-    if (s_dbg_loadtrace)
-        plat_log("render: load mesh %d header: %u verts, %u tris, tex '%s'\n",
-                 index, (unsigned)m->vertex_count,
-                 (unsigned)(m->index_count / 3), texpath ? texpath : "");
-    m->packed = s_version >= 4;
-    m->quantized = s_version >= 5 && qscale > 0.0f;
-    m->vertex_stride = m->quantized ? (u32)sizeof(F3mPacked5Vertex)
-                     : m->packed    ? (u32)sizeof(F3mPackedVertex)
-                                    : (u32)sizeof(F3mVertex);
-    m->origin[0] = origin[0];
-    m->origin[1] = origin[1];
-    m->origin[2] = origin[2];
-    /* PICA does not normalise integer attributes: the shader receives the raw
-     * int16/int8 value as a float (Citra/Azahar implement it the same way).
-     * The vertex shader multiplies positions by 1/scale and then adds origin;
-     * normals/tangents are normalised by the shader itself. */
-    m->pos_scale = m->quantized ? 1.0f / qscale : 1.0f;
-    size_t vertex_bytes = (size_t)m->vertex_count * m->vertex_stride;
-    m->vertices = linearAlloc(vertex_bytes);
-    m->indices = (u16*)linearAlloc(m->index_count * sizeof(u16));
-    if (!m->vertices || !m->indices || m->vertex_count == 0 || m->index_count == 0)
-    {
-        free(texpath);
-        free(nrmpath);
-        return false;
-    }
-    if (m->packed)
-    {
-        if (!read_exact(f, m->vertices, vertex_bytes))
-        {
-            free(texpath);
-            free(nrmpath);
-            return false;
-        }
-        fix_packed_vectors(m->vertices, m->vertex_count, m->quantized);
-    }
-    else if (s_version >= 2)
-    {
-        F3mVertex* verts = (F3mVertex*)m->vertices;
-        if (!read_exact(f, verts, vertex_bytes))
-        {
-            free(texpath);
-            free(nrmpath);
-            return false;
-        }
-        for (u32 i = 0; i < m->vertex_count; ++i)
-        {
-            float* t = verts[i].tangent;
-            if (t[0] == 0.0f && t[1] == 0.0f && t[2] == 0.0f)
-                fallback_tangent(t, verts[i].normal);
-        }
-    }
-    else
-    {
-        /* v1: position[3], uv[2], normal[3] only. */
-        F3mVertex* verts = (F3mVertex*)m->vertices;
-        for (u32 i = 0; i < m->vertex_count; ++i)
-        {
-            float v[8];
-            if (!read_exact(f, v, sizeof v))
+            u32 tex_len, normal_len = 0, flags = 0;
+            float color[4];
+            float origin[3] = { 0.0f, 0.0f, 0.0f };
+            float qscale = 0.0f;
+            m->tex_slot = -1;
+            m->normal_slot = -1;
+            st->t0 = os_ticks();
+            if (s_dbg_loadtrace)
+                plat_log("render: load mesh %d begin (%s)\n", index, label);
+            if (!read_exact(f, &m->vertex_count, 4) ||
+                !read_exact(f, &m->index_count, 4) ||
+                !read_exact(f, color, sizeof color))
+                return -1;
+            if (s_version >= 2)
             {
-                free(texpath);
-                free(nrmpath);
-                return false;
+                if (!read_exact(f, &flags, 4) ||
+                    !read_exact(f, &tex_len, 4) ||
+                    !read_exact(f, &normal_len, 4))
+                    return -1;
+                if (s_version >= 5 &&
+                    (!read_exact(f, origin, sizeof origin) ||
+                     !read_exact(f, &qscale, 4)))
+                    return -1;
             }
-            F3mVertex* out = &verts[i];
-            out->position[0] = v[0]; out->position[1] = v[1]; out->position[2] = v[2];
-            out->uv[0] = v[3]; out->uv[1] = v[4];
-            out->normal[0] = v[5]; out->normal[1] = v[6]; out->normal[2] = v[7];
-            fallback_tangent(out->tangent, out->normal);
-        }
-    }
-    /* Bounds for the per-mesh frustum test.  The scan is free compared to the
-     * SD read and avoids storing them in the file format. */
-    m->min[0] = m->min[1] = m->min[2] = 1e30f;
-    m->max[0] = m->max[1] = m->max[2] = -1e30f;
-    for (u32 i = 0; i < m->vertex_count; ++i)
-    {
-        float p[3];
-        if (m->quantized)
-        {
-            const F3mPacked5Vertex* v = &((const F3mPacked5Vertex*)m->vertices)[i];
-            p[0] = (float)v->position[0] / qscale + origin[0];
-            p[1] = (float)v->position[1] / qscale + origin[1];
-            p[2] = (float)v->position[2] / qscale + origin[2];
-        }
-        else if (m->packed)
-            memcpy(p, ((const F3mPackedVertex*)m->vertices)[i].position,
-                   sizeof p);
-        else
-            memcpy(p, ((const F3mVertex*)m->vertices)[i].position, sizeof p);
-        for (int k = 0; k < 3; ++k)
-        {
-            if (p[k] < m->min[k]) m->min[k] = p[k];
-            if (p[k] > m->max[k]) m->max[k] = p[k];
-        }
-    }
-    if (!read_exact(f, m->indices, m->index_count * sizeof(u16)))
-    {
-        free(texpath);
-        free(nrmpath);
-        return false;
-    }
-    GSPGPU_FlushDataCache(m->vertices, vertex_bytes);
-    GSPGPU_FlushDataCache(m->indices, m->index_count * sizeof(u16));
-    if (s_dbg_loadtrace)
-        plat_log("render: load mesh %d geometry done\n", index);
+            else if (!read_exact(f, &tex_len, 4))
+                return -1;
 
-    if (texpath)
-    {
-        if (s_dbg_loadtrace)
-            plat_log("render: load mesh %d texture begin\n", index);
-        m->tex3ds = load_texture(asset_root, texpath, &m->tex,
-                                 &m->has_texture, &m->tex_slot);
-        /* The mesh references a diffuse map but the import failed (VRAM and
-         * linear both full, or a missing .t3x).  Drawing it with the material
-         * tint (usually black for converted Gamebryo statics) turns the cell
-         * into a black hole.  A neutral grey keeps the silhouette readable
-         * and makes the failure obvious in the log instead of in the scene. */
-        if (!m->has_texture)
-            m->tint = 0x00808080u;
-    }
-    if (nrmpath)
-        m->normal_tex3ds = load_texture(asset_root, nrmpath, &m->normal_tex,
-                                        &m->has_normal, &m->normal_slot);
-    if (s_dbg_loadtrace)
-        plat_log("render: load mesh %d texture done\n", index);
-    free(texpath);
-    free(nrmpath);
+            m->alpha = color[3];
+            {
+                u32 r = (u32)(fminf(fmaxf(color[0], 0.0f), 1.0f) * 255.0f + 0.5f);
+                u32 g = (u32)(fminf(fmaxf(color[1], 0.0f), 1.0f) * 255.0f + 0.5f);
+                u32 b = (u32)(fminf(fmaxf(color[2], 0.0f), 1.0f) * 255.0f + 0.5f);
+                /* TEV constant colours are ABGR (the 3DS register layout). */
+                m->tint = r | (g << 8) | (b << 16);
+            }
+            m->unlit = (flags & F3M_FLAG_UNLIT) != 0;
+            m->alpha_test = (flags & F3M_FLAG_ALPHA_TEST) != 0;
+            m->two_sided = (flags & F3M_FLAG_TWO_SIDED) != 0;
+            m->water = (flags & F3M_FLAG_WATER) != 0;
+            m->detail = (flags & F3M_FLAG_DETAIL) != 0;
+            /* Version 3 marks the blended pass explicitly.  Older files only
+             * have the alpha value, so keep their historical "alpha < 1 =
+             * blended" reading; a v3 cut-out carries alpha-test with alpha 1.0
+             * and stays opaque. */
+            {
+                bool blend_flag = (flags & F3M_FLAG_ALPHA_BLEND) != 0;
+                m->transparent = m->alpha < 0.999f &&
+                                 (s_version >= 3 ? blend_flag : true);
+            }
+            m->alpha_threshold = (u8)((flags >> F3M_ALPHA_SHIFT) & 0xFF);
+            {
+                u8 raw = (u8)((flags >> F3M_ALPHA_FUNC_SHIFT) &
+                              F3M_ALPHA_FUNC_MASK);
+                /* Older v2 files stored 0 here; they all used GREATER. */
+                m->alpha_func = raw ? (u8)((raw - 1) & 7) : 4;
+            }
+            {
+                u8 src = (u8)((flags >> F3M_BLEND_SRC_SHIFT) & F3M_BLEND_MASK);
+                u8 dst = (u8)((flags >> F3M_BLEND_DST_SHIFT) & F3M_BLEND_MASK);
+                m->blend_src = src ? (u8)(src - 1) : 6;
+                m->blend_dst = dst ? (u8)(dst - 1) : 7;
+            }
 
-    plat_log("render: %s mesh %d: %u verts, %u tris%s%s%s%s%s, alpha %.2f\n",
-             label, index, (unsigned)m->vertex_count,
-             (unsigned)(m->index_count / 3),
-             m->has_texture ? ", textured" : ", untextured",
-             m->has_normal ? ", normal-mapped" : "",
-             m->unlit ? ", unlit" : "",
-             m->alpha_test ? ", alpha-test" : "",
-             m->transparent ? ", transparent" : "", m->alpha);
-    if (s_batch_colors)
-        plat_log("render: batch %s mesh %d colour %08X\n",
-                 label, index, (unsigned)batch_color(index));
-    return true;
+            if (tex_len)
+            {
+                st->texpath = (char*)malloc(tex_len + 1);
+                if (!st->texpath || !read_exact(f, st->texpath, tex_len))
+                    return -1;
+                st->texpath[tex_len] = 0;
+            }
+            if (normal_len)
+            {
+                st->nrmpath = (char*)malloc(normal_len + 1);
+                if (!st->nrmpath || !read_exact(f, st->nrmpath, normal_len))
+                    return -1;
+                st->nrmpath[normal_len] = 0;
+            }
+
+            if (s_dbg_loadtrace)
+                plat_log("render: load mesh %d header: %u verts, %u tris, "
+                         "tex '%s'\n", index, (unsigned)m->vertex_count,
+                         (unsigned)(m->index_count / 3),
+                         st->texpath ? st->texpath : "");
+            m->packed = s_version >= 4;
+            m->quantized = s_version >= 5 && qscale > 0.0f;
+            m->vertex_stride = m->quantized ? (u32)sizeof(F3mPacked5Vertex)
+                             : m->packed    ? (u32)sizeof(F3mPackedVertex)
+                                            : (u32)sizeof(F3mVertex);
+            m->origin[0] = origin[0];
+            m->origin[1] = origin[1];
+            m->origin[2] = origin[2];
+            /* PICA does not normalise integer attributes: the shader receives
+             * the raw int16/int8 value as a float (Citra/Azahar implement it
+             * the same way).  The vertex shader multiplies positions by
+             * 1/scale and then adds origin; normals/tangents are normalised by
+             * the shader itself. */
+            m->pos_scale = m->quantized ? 1.0f / qscale : 1.0f;
+            st->origin[0] = origin[0];
+            st->origin[1] = origin[1];
+            st->origin[2] = origin[2];
+            st->qscale = qscale;
+            st->vertex_bytes = (size_t)m->vertex_count * m->vertex_stride;
+            st->index_bytes = (size_t)m->index_count * sizeof(u16);
+            st->vert_done = 0;
+            st->idx_done = 0;
+            m->vertices = linearAlloc(st->vertex_bytes);
+            m->indices = (u16*)linearAlloc(st->index_bytes);
+            if (!m->vertices || !m->indices ||
+                m->vertex_count == 0 || m->index_count == 0)
+                return -1;
+            st->t1 = os_ticks();
+            st->phase = F3M_MESH_VERTICES;
+            continue;
+        }
+
+        case F3M_MESH_VERTICES:
+            if (s_version >= 2)
+            {
+                u32 remaining = (u32)(st->vertex_bytes - st->vert_done);
+                u32 take = remaining > F3M_READ_CHUNK ? F3M_READ_CHUNK
+                                                     : remaining;
+                if (take &&
+                    !read_exact(f, (u8*)m->vertices + st->vert_done, take))
+                    return -1;
+                st->vert_done += take;
+                if (st->vert_done < st->vertex_bytes) return 0;
+            }
+            else
+            {
+                /* v1: position[3], uv[2], normal[3] only, one vertex at a
+                 * time.  Bounded per call so a legacy cell cannot stall a
+                 * frame either. */
+                F3mVertex* verts = (F3mVertex*)m->vertices;
+                u32 budget = 512;
+                while (st->vert_done < m->vertex_count && budget--)
+                {
+                    float v[8];
+                    if (!read_exact(f, v, sizeof v)) return -1;
+                    F3mVertex* out = &verts[st->vert_done];
+                    out->position[0] = v[0];
+                    out->position[1] = v[1];
+                    out->position[2] = v[2];
+                    out->uv[0] = v[3];
+                    out->uv[1] = v[4];
+                    out->normal[0] = v[5];
+                    out->normal[1] = v[6];
+                    out->normal[2] = v[7];
+                    fallback_tangent(out->tangent, out->normal);
+                    ++st->vert_done;
+                }
+                if (st->vert_done < m->vertex_count) return 0;
+            }
+            st->phase = F3M_MESH_POST;
+            continue;
+
+        case F3M_MESH_POST:
+            st->t2 = os_ticks();
+            if (m->packed)
+                fix_packed_vectors(m->vertices, m->vertex_count, m->quantized);
+            else if (s_version >= 2)
+            {
+                F3mVertex* verts = (F3mVertex*)m->vertices;
+                for (u32 i = 0; i < m->vertex_count; ++i)
+                {
+                    float* t = verts[i].tangent;
+                    if (t[0] == 0.0f && t[1] == 0.0f && t[2] == 0.0f)
+                        fallback_tangent(t, verts[i].normal);
+                }
+            }
+            /* Bounds for the per-mesh frustum test.  The scan is free compared
+             * to the SD read and avoids storing them in the file format. */
+            m->min[0] = m->min[1] = m->min[2] = 1e30f;
+            m->max[0] = m->max[1] = m->max[2] = -1e30f;
+            for (u32 i = 0; i < m->vertex_count; ++i)
+            {
+                float p[3];
+                if (m->quantized)
+                {
+                    const F3mPacked5Vertex* v =
+                        &((const F3mPacked5Vertex*)m->vertices)[i];
+                    p[0] = (float)v->position[0] / st->qscale + st->origin[0];
+                    p[1] = (float)v->position[1] / st->qscale + st->origin[1];
+                    p[2] = (float)v->position[2] / st->qscale + st->origin[2];
+                }
+                else if (m->packed)
+                    memcpy(p, ((const F3mPackedVertex*)m->vertices)[i].position,
+                           sizeof p);
+                else
+                    memcpy(p, ((const F3mVertex*)m->vertices)[i].position,
+                           sizeof p);
+                for (int k = 0; k < 3; ++k)
+                {
+                    if (p[k] < m->min[k]) m->min[k] = p[k];
+                    if (p[k] > m->max[k]) m->max[k] = p[k];
+                }
+            }
+            st->t3 = os_ticks();
+            st->phase = F3M_MESH_INDICES;
+            continue;
+
+        case F3M_MESH_INDICES:
+        {
+            u32 remaining = (u32)(st->index_bytes - st->idx_done);
+            u32 take = remaining > F3M_READ_CHUNK ? F3M_READ_CHUNK : remaining;
+            if (take && !read_exact(f, (u8*)m->indices + st->idx_done, take))
+                return -1;
+            st->idx_done += take;
+            if (st->idx_done < st->index_bytes) return 0;
+            st->phase = F3M_MESH_FLUSH;
+            continue;
+        }
+
+        case F3M_MESH_FLUSH:
+            GSPGPU_FlushDataCache(m->vertices, st->vertex_bytes);
+            GSPGPU_FlushDataCache(m->indices, st->index_bytes);
+            st->t4 = os_ticks();
+            if (s_dbg_loadtrace)
+                plat_log("render: load mesh %d geometry done\n", index);
+            st->phase = F3M_MESH_TEX_DIFFUSE;
+            continue;
+
+        case F3M_MESH_TEX_DIFFUSE:
+            if (st->texpath)
+            {
+                if (s_dbg_loadtrace)
+                    plat_log("render: load mesh %d texture begin\n", index);
+                m->tex3ds = load_texture(asset_root, st->texpath, &m->tex,
+                                         &m->has_texture, &m->tex_slot);
+                /* The mesh references a diffuse map but the import failed
+                 * (VRAM and linear both full, or a missing .t3x).  Drawing it
+                 * with the material tint (usually black for converted
+                 * Gamebryo statics) turns the cell into a black hole.  A
+                 * neutral grey keeps the silhouette readable and makes the
+                 * failure obvious in the log instead of in the scene. */
+                if (!m->has_texture)
+                    m->tint = 0x00808080u;
+            }
+            st->phase = F3M_MESH_TEX_NORMAL;
+            continue;
+
+        case F3M_MESH_TEX_NORMAL:
+            if (st->nrmpath)
+                m->normal_tex3ds = load_texture(asset_root, st->nrmpath,
+                                                &m->normal_tex,
+                                                &m->has_normal,
+                                                &m->normal_slot);
+            st->phase = F3M_MESH_DONE;
+            continue;
+
+        case F3M_MESH_DONE:
+        {
+            unsigned long long t5 = os_ticks();
+            unsigned long long freq = os_tick_freq();
+            if (s_dbg_loadtrace)
+                plat_log("render: load mesh %d texture done\n", index);
+            if (freq)
+            {
+                double ms = (double)(t5 - st->t0) * 1000.0 / (double)freq;
+                if (ms >= 40.0)
+                    plat_log("render: mesh %s %d: %.0f ms (hdr %.0f, verts "
+                             "%.0f, post %.0f, idx+flush %.0f, tex %.0f, "
+                             "frames %d)\n",
+                             label, index, ms,
+                             (double)(st->t1 - st->t0) * 1000.0 / (double)freq,
+                             (double)(st->t2 - st->t1) * 1000.0 / (double)freq,
+                             (double)(st->t3 - st->t2) * 1000.0 / (double)freq,
+                             (double)(st->t4 - st->t3) * 1000.0 / (double)freq,
+                             (double)(t5 - st->t4) * 1000.0 / (double)freq,
+                             st->steps);
+            }
+            plat_log("render: %s mesh %d: %u verts, %u tris%s%s%s%s%s, "
+                     "alpha %.2f\n",
+                     label, index, (unsigned)m->vertex_count,
+                     (unsigned)(m->index_count / 3),
+                     m->has_texture ? ", textured" : ", untextured",
+                     m->has_normal ? ", normal-mapped" : "",
+                     m->unlit ? ", unlit" : "",
+                     m->alpha_test ? ", alpha-test" : "",
+                     m->transparent ? ", transparent" : "", m->alpha);
+            if (s_batch_colors)
+                plat_log("render: batch %s mesh %d colour %08X\n",
+                         label, index, (unsigned)batch_color(index));
+            mesh_load_release();
+            return 1;
+        }
+
+        default:
+            return -1;
+        }
+    }
+}
+
+/* Drive the mesh state machine to completion.  The synchronous cell loaders
+ * (LOD blocks, reloads) cannot yield to the frame loop, so they spin here and
+ * pay the whole mesh in one go, exactly as before the split. */
+static bool load_mesh_all(FILE* f, F3mMesh* m, const char* asset_root,
+                          const char* label, int index)
+{
+    int r;
+    do
+    {
+        r = load_mesh_step(f, m, asset_root, label, index);
+    } while (r == 0);
+    return r > 0;
 }
 
 static void init_cell_slots(F3mCell* c)
@@ -1044,6 +1293,10 @@ bool f3m_load_scene(const char* path, const char* asset_root)
 {
     snprintf(s_scene_path, sizeof s_scene_path, "%s", path);
     snprintf(s_asset_root, sizeof s_asset_root, "%s", asset_root);
+    /* Stage 4/5 never call world_load(), so this is the only place that can
+     * open the texture archive for them.  Without it every .t3x pays the
+     * per-file open/close cost (~40-80 ms each on hardware). */
+    tex_pack_open_scene(asset_root);
     FILE* f = fopen(path, "rb");
     if (!f)
     {
@@ -1178,7 +1431,7 @@ bool f3m_reload_cell_file(const F3mCell* meta, F3mCell* dst)
     }
     for (int i = 0; i < dst->mesh_count; ++i)
     {
-        if (!load_mesh(f, &dst->meshes[i], s_asset_root, dst->name, i))
+        if (!load_mesh_all(f, &dst->meshes[i], s_asset_root, dst->name, i))
         {
             plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
                      dst->name, i, (unsigned)linearSpaceFree());
@@ -1213,7 +1466,7 @@ void f3m_unload_cell(F3mCell* c)
                         "event=cell_unload name=%s meshes=%d gpu_bytes=%u "
                         "linear_free=%u",
                         c->name[0] ? c->name : "-", c->mesh_count,
-                        (unsigned)cell_gpu_bytes(c),
+                        (unsigned)f3m_cell_gpu_bytes(c),
                         (unsigned)linearSpaceFree());
     }
     free_meshes(c);
@@ -1253,7 +1506,7 @@ static void log_cell_loaded(const F3mCell* dst)
                     "big_meshes=%d gpu_bytes=%u ms=%.1f linear_free=%u path=%s",
                     dst->name[0] ? dst->name : "-", dst->grid_x, dst->grid_y,
                     dst->mesh_count, big,
-                    (unsigned)cell_gpu_bytes(dst), ms,
+                    (unsigned)f3m_cell_gpu_bytes(dst), ms,
                     (unsigned)linearSpaceFree(), dst->path);
     if (big && !s_dbg_big_meshes)
         event_log_write(EVT_GPU,
@@ -1270,6 +1523,131 @@ static void load_abort_current(void)
     s_load_buffer = NULL;
     s_load_dst = NULL;
     s_load_next = 0;
+    /* A mesh may be half-read when the cell is dropped; its path strings are
+     * owned by the mesh state machine, not by the cell. */
+    mesh_load_release();
+}
+
+/* ---- background cell read -------------------------------------------------
+ * The whole-cell read is the largest single stall in streaming: the console
+ * log measured 1020 ms for the biggest cell, all of it inside one frame.  It
+ * is pure I/O, so a worker thread fills the buffer while the main thread keeps
+ * rendering.  The streaming code asks for the next cell one frame early; if
+ * the buffer is not ready the load falls back to the synchronous read, so a
+ * missed prefetch costs nothing but the old behaviour. */
+typedef struct {
+    os_lock lock;
+    os_cond cond;
+    int state;              /* 0 idle, 1 reading, 2 ready, 3 failed */
+    int started;
+    char path[640];
+    long offset;
+    size_t want;
+    void* buffer;
+    size_t size;
+} F3mPrefetch;
+
+static F3mPrefetch s_prefetch;
+
+static void prefetch_worker(void* arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        os_lock_acquire(&s_prefetch.lock);
+        while (s_prefetch.state != 1)
+            os_cond_wait(&s_prefetch.cond, &s_prefetch.lock, -1);
+        char path[640];
+        snprintf(path, sizeof path, "%s", s_prefetch.path);
+        long offset = s_prefetch.offset;
+        size_t want = s_prefetch.want;
+        os_lock_release(&s_prefetch.lock);
+
+        void* buffer = NULL;
+        size_t size = 0;
+        bool ok = read_file_range_delayed(path, offset, want, &buffer, &size);
+
+        os_lock_acquire(&s_prefetch.lock);
+        s_prefetch.buffer = buffer;
+        s_prefetch.size = size;
+        s_prefetch.state = ok ? 2 : 3;
+        os_cond_broadcast(&s_prefetch.cond);
+        os_lock_release(&s_prefetch.lock);
+    }
+}
+
+static bool prefetch_start(void)
+{
+    if (s_prefetch.started) return true;
+    os_lock_init(&s_prefetch.lock);
+    os_cond_init(&s_prefetch.cond);
+    s_prefetch.state = 0;
+    /* Core 1, one step below the main thread: the read must never delay a
+     * frame, but it should not fight the renderer for the SD card either. */
+    if (os_thread_start(prefetch_worker, NULL, 64 * 1024, 1, 1) != 0)
+    {
+        plat_log("render: prefetch thread failed to start\n");
+        return false;
+    }
+    s_prefetch.started = 1;
+    return true;
+}
+
+bool f3m_cell_prefetch(const char* path, long offset, size_t size)
+{
+    if (!path || !path[0] || size == 0) return false;
+    if (!prefetch_start()) return false;
+    os_lock_acquire(&s_prefetch.lock);
+    if (s_prefetch.state == 1)
+    {
+        bool same = strcmp(s_prefetch.path, path) == 0;
+        os_lock_release(&s_prefetch.lock);
+        return same;
+    }
+    if (s_prefetch.state == 2 && strcmp(s_prefetch.path, path) == 0)
+    {
+        os_lock_release(&s_prefetch.lock);
+        return true;                       /* already in the buffer */
+    }
+    /* Drop a stale result before starting the next read. */
+    free(s_prefetch.buffer);
+    s_prefetch.buffer = NULL;
+    s_prefetch.size = 0;
+    snprintf(s_prefetch.path, sizeof s_prefetch.path, "%s", path);
+    s_prefetch.offset = offset;
+    s_prefetch.want = size;
+    s_prefetch.state = 1;
+    os_cond_broadcast(&s_prefetch.cond);
+    os_lock_release(&s_prefetch.lock);
+    return true;
+}
+
+bool f3m_cell_prefetch_pending(const char* path)
+{
+    if (!s_prefetch.started || !path) return false;
+    os_lock_acquire(&s_prefetch.lock);
+    bool pending = s_prefetch.state == 1 &&
+                   strcmp(s_prefetch.path, path) == 0;
+    os_lock_release(&s_prefetch.lock);
+    return pending;
+}
+
+/* Take the buffer if it is ready for this path; NULL otherwise. */
+static void* prefetch_take(const char* path, size_t* size)
+{
+    if (!s_prefetch.started || !path) return NULL;
+    os_lock_acquire(&s_prefetch.lock);
+    void* buffer = NULL;
+    if (s_prefetch.state == 2 && strcmp(s_prefetch.path, path) == 0)
+    {
+        buffer = s_prefetch.buffer;
+        *size = s_prefetch.size;
+        s_prefetch.buffer = NULL;
+        s_prefetch.size = 0;
+        s_prefetch.state = 0;
+    }
+    os_lock_release(&s_prefetch.lock);
+    return buffer;
 }
 
 bool f3m_cell_load_active(const F3mCell* dst)
@@ -1281,6 +1659,7 @@ bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst)
 {
     if (!meta || !dst) return false;
     if (s_load_dst == dst) load_abort_current();
+    else mesh_load_release();   /* abandon a mesh left over from another cell */
     f3m_unload_cell(dst);
     snprintf(dst->name, sizeof dst->name, "%s", meta->name);
     memcpy(dst->min, meta->min, sizeof dst->min);
@@ -1298,19 +1677,21 @@ bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst)
     /* load_mesh() reads the version of the file it is parsing; another cell
      * (or an LOD block) may have changed it since the metadata was read. */
     s_version = meta->version ? meta->version : s_version;
-    /* Read the whole cell in one sequential pass.  On the 3DS SD card every
+    /* Read the cell's slice in one sequential pass.  On the 3DS SD card every
      * small fread costs tens of milliseconds, so parsing the file in-place
      * (header, paths, vertices, indices per mesh, ~100 reads) made one cell
      * take many seconds.  A single large read then fmemopen() keeps the same
-     * parser but removes the per-read latency. */
-    size_t total = (size_t)meta->offset + (size_t)meta->size;
+     * parser but removes the per-read latency.  The slice starts at the cell's
+     * offset: reading the whole container to reach it pulled 12 MiB off the
+     * card for a 3 MiB cell. */
+    size_t total = (size_t)meta->size;
     event_log_write(EVT_STREAM,
                     "event=cell_load_begin name=%s gx=%d gy=%d path=%s "
                     "meshes=%d file_bytes=%u linear_free=%u",
                     dst->name, dst->grid_x, dst->grid_y, dst->path,
                     dst->mesh_count, (unsigned)total,
                     (unsigned)linearSpaceFree());
-    if (total < (size_t)meta->offset || total == 0 || total > 64u * 1024u * 1024u)
+    if (total == 0 || total > 64u * 1024u * 1024u)
     {
         plat_log("render: %s: bad size %u\n", meta->path, (unsigned)total);
         return false;
@@ -1319,10 +1700,15 @@ bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst)
     if (s_dbg_loadtrace)
         plat_log("render: cell read begin %s: %u KiB\n", meta->path,
                  (unsigned)(total >> 10));
-    void* buffer = NULL;
     size_t file_size = 0;
-    if (!read_file_delayed(meta->path, &buffer, &file_size) ||
-        file_size < total)
+    void* buffer = prefetch_take(meta->path, &file_size);
+    if (!buffer && !read_file_range_delayed(meta->path, (long)meta->offset,
+                                            total, &buffer, &file_size))
+    {
+        plat_log("render: %s: read failed\n", meta->path);
+        return false;
+    }
+    if (file_size < total)
     {
         plat_log("render: %s: read %u of %u bytes\n", meta->path,
                  (unsigned)file_size, (unsigned)total);
@@ -1336,7 +1722,8 @@ bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst)
         free(buffer);
         return false;
     }
-    if (fseek(f, dst->offset, SEEK_SET) != 0)
+    /* The buffer starts at the cell's offset, so the parser starts at 0. */
+    if (fseek(f, 0, SEEK_SET) != 0)
     {
         fclose(f);
         free(buffer);
@@ -1375,8 +1762,9 @@ int f3m_cell_load_step(F3mCell* dst)
     int index = s_load_next;
     if (s_dbg_loadtrace)
         plat_log("render: cell step %d/%d\n", index, dst->mesh_count);
-    if (!load_mesh(s_load_file, &dst->meshes[index], s_asset_root, dst->name,
-                   index))
+    int mesh_result = load_mesh_step(s_load_file, &dst->meshes[index],
+                                     s_asset_root, dst->name, index);
+    if (mesh_result < 0)
     {
         plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
                  dst->name, index, (unsigned)linearSpaceFree());
@@ -1387,6 +1775,9 @@ int f3m_cell_load_step(F3mCell* dst)
         f3m_unload_cell(dst);
         return -1;
     }
+    /* The mesh is spread over several calls; the cell is not ready until it
+     * finishes, so report "still loading" without advancing the index. */
+    if (mesh_result == 0) return 0;
     ++s_load_next;
     if (s_load_next >= dst->mesh_count)
     {
@@ -1450,7 +1841,7 @@ bool f3m_load_cell_into(int index, F3mCell* dst)
     }
     for (int i = 0; i < dst->mesh_count; ++i)
     {
-        if (!load_mesh(f, &dst->meshes[i], s_asset_root, dst->name, i))
+        if (!load_mesh_all(f, &dst->meshes[i], s_asset_root, dst->name, i))
         {
             plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
                      dst->name, i, (unsigned)linearSpaceFree());
@@ -1767,6 +2158,19 @@ static void setup_vertex_attrs(bool packed, bool quantized)
     AttrInfo_AddLoader(attr, 3, packed ? GPU_BYTE : GPU_FLOAT, packed ? 4 : 3);
 }
 
+/* Bind the vertex shader variant that matches the bump unit state.  Both
+ * programs declare their uniforms in the same order, so the uniform registers
+ * keep their values across the switch and no re-upload is needed. */
+static void bind_prog(int nobump)
+{
+    if (!s_prog_nobump_ok)
+        nobump = 0;
+    if (nobump == s_cur_prog)
+        return;
+    C3D_BindProgram(nobump ? &s_program_nobump : &s_program);
+    s_cur_prog = nobump;
+}
+
 static void set_position_uniforms(float scale, float ox, float oy, float oz)
 {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLoc_posscale, scale, 0.0f, 0.0f, 0.0f);
@@ -1789,6 +2193,45 @@ static void setup_gpu(void)
              s_uLoc_tex1scale, s_uLoc_posscale, s_uLoc_origin);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLoc_tex1scale, 1.0f, 0.0f, 0.0f, 0.0f);
     set_position_uniforms(1.0f, 0.0f, 0.0f, 0.0f);
+
+    /* Second program: same uniforms and outputs, no normal quaternion build.
+     * Only usable if it resolves the same uniform locations, because the
+     * uniform registers are shared hardware state and are not re-uploaded on
+     * a program switch. */
+    s_prog_nobump_ok = false;
+    s_dvlb_nobump = DVLB_ParseFile((u32*)meshview_nobump_shbin,
+                                   meshview_nobump_shbin_size);
+    if (s_dvlb_nobump)
+    {
+        shaderProgramInit(&s_program_nobump);
+        shaderProgramSetVsh(&s_program_nobump, &s_dvlb_nobump->DVLE[0]);
+        int np = shaderInstanceGetUniformLocation(s_program_nobump.vertexShader, "projection");
+        int nm = shaderInstanceGetUniformLocation(s_program_nobump.vertexShader, "modelView");
+        int nt = shaderInstanceGetUniformLocation(s_program_nobump.vertexShader, "tex1Scale");
+        int ns = shaderInstanceGetUniformLocation(s_program_nobump.vertexShader, "posScale");
+        int no = shaderInstanceGetUniformLocation(s_program_nobump.vertexShader, "meshOrigin");
+        s_prog_nobump_ok = np == s_uLoc_projection && nm == s_uLoc_modelView &&
+                           nt == s_uLoc_tex1scale && ns == s_uLoc_posscale &&
+                           no == s_uLoc_origin;
+        plat_log("render: nobump shader %s (uniforms %d/%d/%d/%d/%d)\n",
+                 s_prog_nobump_ok ? "ready" : "rejected: uniform mismatch",
+                 np, nm, nt, ns, no);
+    }
+    else
+    {
+        plat_log("render: nobump shader rejected: DVLB parse failed\n");
+    }
+    /* On by default: the variant writes the same outputs, and the bump unit --
+     * the only consumer of the normal quaternion -- is always bound to the full
+     * shader, so this can only remove work.  nonobumpshader.txt forces the full
+     * shader back for an A/B. */
+    if (debug_file("nonobumpshader.txt") && s_prog_nobump_ok)
+    {
+        s_prog_nobump_ok = false;
+        plat_log("render: nobump shader disabled by nonobumpshader.txt\n");
+    }
+    s_cur_prog = 0;
+    C3D_BindProgram(&s_program);
 
     setup_vertex_attrs(false, false);
 
@@ -1921,23 +2364,78 @@ bool f3m_gpu_init(C3D_RenderTarget** target)
     s_dbg_loadtrace = debug_file("loadtrace.txt");
     s_dbg_nodetail = debug_file("nodetail.txt");
     s_dbg_nonormal = debug_file("nonormal.txt");
+    {
+        FILE* dw = fopen("sdmc:/3ds/fnv/detailw.txt", "rb");
+        if (dw)
+        {
+            float w = 0.0f;
+            if (fscanf(dw, "%f", &w) == 1 && w >= 0.0f && w <= 1.0f)
+                s_dbg_detail_weight = w;
+            fclose(dw);
+        }
+    }
+    {
+        FILE* dt = fopen("sdmc:/3ds/fnv/detailt.txt", "rb");
+        if (dt)
+        {
+            float t = 0.0f;
+            if (fscanf(dt, "%f", &t) == 1 && t >= 1.0f && t <= 256.0f)
+                s_dbg_detail_tiling = t;
+            fclose(dt);
+        }
+    }
     s_dbg_nocloudsky = debug_file("nocloudsky.txt");
     s_dbg_nocull = debug_file("nocull.txt");
     s_dbg_nostate = debug_file("nostate.txt");
     s_dbg_nodist = debug_file("nodist.txt");
     s_dbg_drawtrace = debug_file("drawtrace.txt");
+    s_dbg_sort = debug_file("sort.txt");
+    s_dbg_nosort = debug_file("nosort.txt");
+    s_dbg_texretain = debug_file("texretain.txt");
+    /* Resident-texture budget and screen-space LOD policy.  Both are always
+     * initialised; the debug files only change the thresholds. */
+    tex_budget_init(&s_tex_budget, F3M_TEX_VRAM_BUDGET,
+                    F3M_TEX_LINEAR_BUDGET);
+    lod_policy_default(&s_lod_policy);
+    s_lod_ready = true;
+    {
+        /* lodpx.txt: "<cull_px>" overrides the sub-pixel cull threshold so a
+         * hardware A/B can trade distant props against draw calls. */
+        FILE* lf = fopen("sdmc:/3ds/fnv/lodpx.txt", "rb");
+        if (lf)
+        {
+            float px = 0.0f;
+            if (fscanf(lf, "%f", &px) == 1 && px >= 0.0f && px <= 64.0f)
+            {
+                s_lod_policy.cull_px = px;
+                plat_log("render: screen-space cull threshold %.2f px\n",
+                         (double)px);
+            }
+            fclose(lf);
+        }
+    }
+    if (s_dbg_detail_weight != 0.5f)
+        plat_log("render: detail weight %.2f\n",
+                 (double)s_dbg_detail_weight);
+    if (s_dbg_detail_tiling != 16.0f)
+        plat_log("render: detail tiling %.1f\n",
+                 (double)s_dbg_detail_tiling);
     if (s_dbg_notex || s_dbg_noalpha || s_dbg_notrans || s_dbg_nomip ||
         s_dbg_nocollect || s_dbg_texrefs || s_dbg_loadtrace ||
         s_dbg_nodetail || s_dbg_nonormal || s_dbg_nocloudsky ||
-        s_dbg_nocull || s_dbg_nostate || s_dbg_nodist || s_dbg_drawtrace)
+        s_dbg_nocull || s_dbg_nostate || s_dbg_nodist || s_dbg_drawtrace ||
+        s_dbg_sort || s_dbg_nosort || s_dbg_texretain)
         plat_log("render: debug switches notex=%d noalpha=%d notrans=%d "
                  "nomip=%d nocollect=%d texrefs=%d loadtrace=%d "
                  "nodetail=%d nonormal=%d nocloudsky=%d nocull=%d "
-                 "nostate=%d nodist=%d drawtrace=%d\n", s_dbg_notex,
+                 "nostate=%d nodist=%d drawtrace=%d sort=%d nosort=%d "
+                 "texretain=%d\n",
+                 s_dbg_notex,
                  s_dbg_noalpha, s_dbg_notrans, s_dbg_nomip, s_dbg_nocollect,
                  s_dbg_texrefs, s_dbg_loadtrace, s_dbg_nodetail,
                  s_dbg_nonormal, s_dbg_nocloudsky, s_dbg_nocull,
-                 s_dbg_nostate, s_dbg_nodist, s_dbg_drawtrace);
+                 s_dbg_nostate, s_dbg_nodist, s_dbg_drawtrace, s_dbg_sort,
+                 s_dbg_nosort, s_dbg_texretain);
     *target = t;
     return true;
 }
@@ -1948,7 +2446,7 @@ void f3m_gpu_begin_frame(void)
      * Per-mesh TEV/attribute/buffer state is still set by the draw path. */
     if (!s_dvlb)
         return;
-    C3D_BindProgram(&s_program);
+    bind_prog(0);
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_LightEnvBind(&s_light_env);
@@ -2004,6 +2502,14 @@ void f3m_gpu_shutdown(C3D_RenderTarget* target)
     shaderProgramFree(&s_program);
     if (s_dvlb) DVLB_Free(s_dvlb);
     s_dvlb = NULL;
+    if (s_dvlb_nobump)
+    {
+        shaderProgramFree(&s_program_nobump);
+        DVLB_Free(s_dvlb_nobump);
+        s_dvlb_nobump = NULL;
+    }
+    s_prog_nobump_ok = false;
+    s_cur_prog = -1;
     if (target) C3D_RenderTargetDelete(target);
     C3D_Fini();
     plat_log("render: gpu shutdown done\n");
@@ -2040,6 +2546,7 @@ void f3m_camera_begin(const float eye[3], float yaw_deg, float pitch_deg,
     s_cam_up[2] = cp;
     s_cam_tan_v = tanf(C3D_AngleFromDegrees(55.0f) * 0.5f);
     s_cam_tan_h = s_cam_tan_v * (400.0f / 240.0f);
+    s_cam_fov_deg = 55.0f;
     s_cam_far = far_plane;
     s_cull_enabled = true;
     /* Keep the sun fixed in world space: rotate its direction into view
@@ -2367,6 +2874,39 @@ static void ui_prepare_vertex(F3mUiVertex* v, int index, float x, float y)
     v->tangent[3] = 0;
 }
 
+static void ui_prepare_vertex_uv(F3mUiVertex* v, float x, float y,
+                                 float u, float vv)
+{
+    ui_prepare_vertex(v, 0, x, y);
+    v->uv[0] = u;
+    v->uv[1] = vv;
+}
+
+static bool ui_start_run(u32 rgba, C3D_Tex* tex)
+{
+    if (s_ui_has_color && s_ui_color == rgba && s_ui_tex == tex)
+        return true;
+    if (s_ui_run_count >= F3M_UI_MAX_RUNS)
+        return false;
+    s_ui_runs[s_ui_run_count].first = s_ui_vert_count;
+    s_ui_runs[s_ui_run_count].count = 0;
+    s_ui_runs[s_ui_run_count].color = rgba;
+    s_ui_runs[s_ui_run_count].tex = tex;
+    ++s_ui_run_count;
+    s_ui_color = rgba;
+    s_ui_tex = tex;
+    s_ui_has_color = true;
+    return true;
+}
+
+void f3m_ui_bind_texture(C3D_Tex* tex)
+{
+    /* Force a run boundary so the previous run keeps sampling its own atlas. */
+    if (s_ui_tex != tex)
+        s_ui_has_color = false;
+    s_ui_tex = tex;
+}
+
 void f3m_ui_begin(void)
 {
     C3D_Mtx projection;
@@ -2380,7 +2920,8 @@ void f3m_ui_begin(void)
     s_ui_run_count = 0;
     s_ui_has_color = false;
     s_ui_color = 0;
-    C3D_BindProgram(&s_program);
+    s_ui_tex = NULL;
+    bind_prog(0);
 
     /* The top screen is stored rotated.  Mtx_OrthoTilt applies the same
      * quarter-turn as Mtx_PerspTilt, so NDC y=+1 is physical up and NDC
@@ -2427,17 +2968,8 @@ void f3m_ui_quad(float x0, float y0, float x1, float y1, u32 rgba)
         return;
     if (s_ui_vert_count + 6 > F3M_UI_MAX_VERTS)
         return;
-    if (!s_ui_has_color || s_ui_color != rgba)
-    {
-        if (s_ui_run_count >= F3M_UI_MAX_RUNS)
-            return;
-        s_ui_runs[s_ui_run_count].first = s_ui_vert_count;
-        s_ui_runs[s_ui_run_count].count = 0;
-        s_ui_runs[s_ui_run_count].color = rgba;
-        ++s_ui_run_count;
-        s_ui_color = rgba;
-        s_ui_has_color = true;
-    }
+    if (!ui_start_run(rgba, NULL))
+        return;
     v = &s_ui_verts[s_ui_vert_count];
     ui_prepare_vertex(v + 0, 0, x0, y0);
     ui_prepare_vertex(v + 1, 1, x1, y0);
@@ -2445,6 +2977,29 @@ void f3m_ui_quad(float x0, float y0, float x1, float y1, u32 rgba)
     ui_prepare_vertex(v + 3, 3, x0, y0);
     ui_prepare_vertex(v + 4, 4, x1, y1);
     ui_prepare_vertex(v + 5, 5, x0, y1);
+    s_ui_vert_count += 6;
+    s_ui_runs[s_ui_run_count - 1].count += 6;
+}
+
+void f3m_ui_quad_uv(float x0, float y0, float x1, float y1,
+                    float u0, float v0, float u1, float v1, u32 rgba)
+{
+    F3mUiVertex* v;
+    if (!s_ui_verts)
+        return;
+    if (s_ui_vert_count + 6 > F3M_UI_MAX_VERTS)
+        return;
+    if (!s_ui_tex)
+        return;
+    if (!ui_start_run(rgba, s_ui_tex))
+        return;
+    v = &s_ui_verts[s_ui_vert_count];
+    ui_prepare_vertex_uv(v + 0, x0, y0, u0, v0);
+    ui_prepare_vertex_uv(v + 1, x1, y0, u1, v0);
+    ui_prepare_vertex_uv(v + 2, x1, y1, u1, v1);
+    ui_prepare_vertex_uv(v + 3, x0, y0, u0, v0);
+    ui_prepare_vertex_uv(v + 4, x1, y1, u1, v1);
+    ui_prepare_vertex_uv(v + 5, x0, y1, u0, v1);
     s_ui_vert_count += 6;
     s_ui_runs[s_ui_run_count - 1].count += 6;
 }
@@ -2457,17 +3012,8 @@ void f3m_ui_tri(float x0, float y0, float x1, float y1, float x2, float y2,
         return;
     if (s_ui_vert_count + 3 > F3M_UI_MAX_VERTS)
         return;
-    if (!s_ui_has_color || s_ui_color != rgba)
-    {
-        if (s_ui_run_count >= F3M_UI_MAX_RUNS)
-            return;
-        s_ui_runs[s_ui_run_count].first = s_ui_vert_count;
-        s_ui_runs[s_ui_run_count].count = 0;
-        s_ui_runs[s_ui_run_count].color = rgba;
-        ++s_ui_run_count;
-        s_ui_color = rgba;
-        s_ui_has_color = true;
-    }
+    if (!ui_start_run(rgba, NULL))
+        return;
     v = &s_ui_verts[s_ui_vert_count];
     ui_prepare_vertex(v + 0, 0, x0, y0);
     ui_prepare_vertex(v + 1, 1, x1, y1);
@@ -2487,6 +3033,21 @@ void f3m_ui_end(void)
     {
         if (s_ui_runs[i].count <= 0)
             continue;
+        if (s_ui_runs[i].tex)
+        {
+            /* Text/sprite run: keep the constant colour in RGB (the icon art
+             * is white), take coverage from the atlas alpha. */
+            C3D_TexBind(0, s_ui_runs[i].tex);
+            C3D_TexEnvSrc(s_ui_env0, C3D_RGB, GPU_CONSTANT, 0, 0);
+            C3D_TexEnvFunc(s_ui_env0, C3D_RGB, GPU_REPLACE);
+            C3D_TexEnvSrc(s_ui_env0, C3D_Alpha, GPU_TEXTURE0, 0, 0);
+            C3D_TexEnvFunc(s_ui_env0, C3D_Alpha, GPU_REPLACE);
+        }
+        else
+        {
+            C3D_TexEnvSrc(s_ui_env0, C3D_Both, GPU_CONSTANT, 0, 0);
+            C3D_TexEnvFunc(s_ui_env0, C3D_Both, GPU_REPLACE);
+        }
         C3D_TexEnvColor(s_ui_env0, ui_tev_color(s_ui_runs[i].color));
         /* The constant is shadow state; mark it dirty or every run after the
          * first draws with the first colour of the frame. */
@@ -2500,6 +3061,7 @@ void f3m_ui_end(void)
     s_ui_vert_count = 0;
     s_ui_run_count = 0;
     s_ui_has_color = false;
+    s_ui_tex = NULL;
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
 }
 
@@ -2524,6 +3086,18 @@ static bool mesh_visible(const F3mMesh* m)
     float depth = dx * s_cam_fwd[0] + dy * s_cam_fwd[1] + dz * s_cam_fwd[2];
     if (depth + radius < 0.0f) return false;
     if (depth - radius > s_cam_far) return false;
+    /* Screen-space size.  A mesh whose projected diameter is below the cull
+     * threshold cannot cover a pixel, so it costs vertex work and draw setup
+     * for nothing.  The default threshold is 2 px; lodpx.txt overrides it. */
+    if (s_lod_ready && depth > 0.0f)
+    {
+        float px = lod_projected_size_px(radius, depth, s_cam_fov_deg, 240);
+        if (lod_should_cull(&s_lod_policy, px))
+        {
+            ++s_stats.lod_culled;
+            return false;
+        }
+    }
     /* Small props far away: fog and the LOD carpet already hide the hole,
      * and skipping them saves vertex shading and alpha-test overdraw. */
     if (!s_dbg_nodist && radius < 320.0f && depth - radius > 8000.0f)
@@ -2549,6 +3123,86 @@ enum
     TEV0_FLAT,
 };
 enum { TEV1_PASS, TEV1_DETAIL };
+
+/* TEV stage 0 configuration for a mesh.  Shared by the sort key and the draw
+ * loop so the key cannot drift from the state actually emitted. */
+static int mesh_tev0(const F3mMesh* m)
+{
+    if (s_batch_colors) return TEV0_FLAT;
+    if (s_dbg_notex) return m->has_texture ? TEV0_DEBUG_TEX : TEV0_DEBUG_UNTEX;
+    if (m->unlit) return m->has_texture ? TEV0_UNLIT_TEX : TEV0_UNLIT_UNTEX;
+    return m->has_texture ? TEV0_LIT_TEX : TEV0_LIT_UNTEX;
+}
+
+/* Complete material key for one mesh.  Every field the draw loop can change
+ * is represented, so two meshes with equal keys need no state transition. */
+static F3mSortDesc build_sort_desc(const F3mMesh* m, bool transparent,
+                                   bool use_detail, bool use_normal, int tev0)
+{
+    F3mSortDesc d;
+    memset(&d, 0, sizeof d);
+    d.shader_variant = m->unlit ? F3M_VARIANT_UNLIT
+                     : use_detail ? F3M_VARIANT_DETAIL
+                     : use_normal ? F3M_VARIANT_BUMP
+                     : F3M_VARIANT_PLAIN;
+    d.texture = (u32)(uintptr_t)m->tex;
+    d.normal_texture = (use_normal || use_detail)
+                     ? (u32)(uintptr_t)m->normal_tex : 0u;
+    d.tev0 = (u32)tev0;
+    d.tev1 = (use_detail && !s_dbg_notex && !s_batch_colors)
+           ? (u32)TEV1_DETAIL : (u32)TEV1_PASS;
+    /* Every world texture is imported with REPEAT + linear filtering, so the
+     * sampler state is constant today.  The field stays in the key so a
+     * future per-material wrap mode cannot silently break the sort. */
+    d.wrap_filter = 0u;
+    d.alpha_test = (!s_dbg_noalpha && !s_dbg_noatest && !s_batch_colors &&
+                    m->alpha_test) ? m->alpha_func : 0u;
+    d.alpha_threshold = m->alpha_threshold;
+    d.blend_src = transparent ? m->blend_src : 0u;
+    d.blend_dst = transparent ? m->blend_dst : 0u;
+    d.cull = m->two_sided ? 0u : 1u;
+    d.transparent = transparent ? 1u : 0u;
+    d.water = m->water ? 1u : 0u;
+    d.textured = m->has_texture ? 1u : 0u;
+    float cx = (m->min[0] + m->max[0]) * 0.5f - s_cam_eye[0];
+    float cy = (m->min[1] + m->max[1]) * 0.5f - s_cam_eye[1];
+    float cz = (m->min[2] + m->max[2]) * 0.5f - s_cam_eye[2];
+    d.depth = cx * s_cam_fwd[0] + cy * s_cam_fwd[1] + cz * s_cam_fwd[2];
+    return d;
+}
+
+void f3m_cell_sink(F3mCell* c, float units)
+{
+    if (!c || units == 0.0f) return;
+    for (int i = 0; i < c->mesh_count; ++i)
+    {
+        F3mMesh* m = &c->meshes[i];
+        if (m->quantized)
+        {
+            /* v5 positions are int16 around origin; the shader adds origin
+             * back, so moving the origin moves the mesh for free. */
+            m->origin[2] -= units;
+        }
+        else
+        {
+            /* Unquantised meshes carry absolute positions and the shader
+             * ignores origin for them, so the vertices have to move. */
+            for (u32 v = 0; v < m->vertex_count; ++v)
+            {
+                if (m->packed)
+                    ((F3mPackedVertex*)m->vertices)[v].position[2] -= units;
+                else
+                    ((F3mVertex*)m->vertices)[v].position[2] -= units;
+            }
+            GSPGPU_FlushDataCache(m->vertices,
+                                  m->vertex_count * m->vertex_stride);
+        }
+        m->min[2] -= units;
+        m->max[2] -= units;
+    }
+    c->min[2] -= units;
+    c->max[2] -= units;
+}
 
 void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
 {
@@ -2585,11 +3239,19 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
      * white instead of their diffuse map (seen with the window-glow batch).
      * In the transparent pass water goes before glass/props: it is the
      * background layer, everything else should blend over it.
-     * water_filter: -1 = normal order, 0 = only non-water, 1 = only water. */
-    int wstart = transparent ? (water_filter >= 0 ? water_filter : 1) : 0;
-    int wend = transparent ? (water_filter >= 0 ? water_filter : 0) : 0;
-    for (int textured = 1; textured >= 0; --textured)
-    for (int water = wstart; water >= wend; --water)
+     * water_filter: -1 = normal order, 0 = only non-water, 1 = only water.
+     *
+     * The pass filters and the per-mesh culling do not depend on submission
+     * order, so they run once while the candidate list is built.  The sorter
+     * then only sees meshes that will actually be drawn, and the draw loop
+     * walks its order instead of the cell's mesh array. */
+    /* Static, not stack: the sort key array is ~6 KiB and the 3DS main thread
+     * stack is small.  The draw pass is single-threaded and never reentrant,
+     * so one shared buffer is safe. */
+    static int candidates[F3M_MAX_MESHES];
+    static F3mSortDesc descs[F3M_MAX_MESHES];
+    static int order[F3M_MAX_MESHES];
+    int count = 0;
     for (int i = 0; i < c->mesh_count; ++i)
     {
         F3mMesh* m = &c->meshes[i];
@@ -2605,8 +3267,8 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
             m->index_count > 20000u * 3u) continue;
         if (s_dbg_notrans_untex && transparent && !m->has_texture) continue;
         if (s_dbg_noeffects && transparent && m->unlit) continue;
-        if (transparent && (int)m->water != water) continue;
-        if ((int)m->has_texture != textured) continue;
+        if (transparent && water_filter >= 0 &&
+            (int)m->water != water_filter) continue;
         ++s_stats.meshes;
         if (!s_dbg_big_meshes &&
             (m->vertex_count > 32767u ||
@@ -2625,6 +3287,52 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
 
         bool use_detail = m->detail && !s_dbg_nodetail;
         bool use_normal = m->has_normal && !s_dbg_nonormal && !use_detail;
+        candidates[count] = i;
+        descs[count] = build_sort_desc(m, transparent, use_detail,
+                                       use_normal, mesh_tev0(m));
+        ++count;
+    }
+
+    /* Sorting is opt-in and opaque-only.  Blended geometry must stay
+     * back-to-front, and the Azahar A/B showed that depth ordering the
+     * transparent pass costs more texture binds than the opaque pass saves
+     * (see docs/OPTIMIZATION-REPORT.md).  The transparent pass therefore
+     * keeps the cell's own order, which is also the pre-sort behaviour. */
+    bool sort_this_pass = !transparent && s_dbg_sort && !s_dbg_nosort;
+    if (sort_this_pass)
+    {
+        f3m_sort_build_order(descs, count, order);
+    }
+    else
+    {
+        for (int k = 0; k < count; ++k)
+            order[k] = k;
+    }
+    {
+        /* Report the state-change cost of both orders: the identity order is
+         * what the pre-sort renderer paid, the sorted order is what this
+         * build emits.  A pass that is not sorted contributes the same value
+         * to both, so the difference is exactly the sorting effect. */
+        static int identity[F3M_MAX_MESHES];
+        F3mSortTransitions unsorted, sorted;
+        for (int k = 0; k < count; ++k)
+            identity[k] = k;
+        f3m_sort_count_transitions(descs, identity, count, &unsorted);
+        if (sort_this_pass)
+            f3m_sort_count_transitions(descs, order, count, &sorted);
+        else
+            sorted = unsorted;
+        s_stats.state_changes += sorted.total;
+        s_stats.state_changes_unsorted += unsorted.total;
+    }
+
+    for (int k = 0; k < count; ++k)
+    {
+        int i = candidates[order[k]];
+        F3mMesh* m = &c->meshes[i];
+        bool use_detail = m->detail && !s_dbg_nodetail;
+        bool use_normal = m->has_normal && !s_dbg_nonormal && !use_detail;
+        int tev0 = (int)descs[order[k]].tev0;
 
         int bump = (!m->unlit && use_normal) ? 1 : 0;
         if (bump != st_bump)
@@ -2632,6 +3340,7 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
             C3D_LightEnvBumpMode(&s_light_env,
                                  bump ? GPU_BUMP_AS_BUMP
                                       : GPU_BUMP_NOT_USED);
+            bind_prog(!bump);
             st_bump = bump;
         }
         if ((use_normal || use_detail) && m->normal_tex != st_tex1)
@@ -2645,7 +3354,7 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
         }
         /* Normal maps use the vertex UV unchanged; terrain detail maps tile
          * the same UV several times per cell. */
-        float scale = use_detail ? 8.0f : 1.0f;
+        float scale = use_detail ? s_dbg_detail_tiling : 1.0f;
         if (scale != st_scale)
         {
             C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLoc_tex1scale,
@@ -2660,12 +3369,10 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
          * colour.  TEV colours are ABGR. */
         u32 tint = m->has_texture ? 0x00FFFFFFu : m->tint;
         u32 color = (alpha << 24) | tint;
-        int tev0;
         if (s_batch_colors)
         {
             int seed = i * 37 + (int)(((uintptr_t)c >> 6) & 0x7FFF);
             color = batch_color(seed);
-            tev0 = TEV0_FLAT;
             static int s_batch_logged;
             if (s_batch_logged < 400)
             {
@@ -2674,12 +3381,6 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
                 ++s_batch_logged;
             }
         }
-        else if (s_dbg_notex)
-            tev0 = m->has_texture ? TEV0_DEBUG_TEX : TEV0_DEBUG_UNTEX;
-        else if (m->unlit)
-            tev0 = m->has_texture ? TEV0_UNLIT_TEX : TEV0_UNLIT_UNTEX;
-        else
-            tev0 = m->has_texture ? TEV0_LIT_TEX : TEV0_LIT_UNTEX;
 
         if (tev0 != st_tev0)
         {
@@ -2735,10 +3436,12 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
             C3D_TexEnvInit(env1);
             if (tev1 == TEV1_DETAIL)
             {
-                /* PICA interpolate is (A - B) * C + B.  Blend 25% tiled
-                 * ground detail (unit 1) over 75% of the baked cell texture,
-                 * using the constant's alpha broadcast to RGB as the factor. */
-                C3D_TexEnvColor(env1, 0x40FFFFFFu);
+                /* PICA interpolate is (A - B) * C + B.  Blend the tiled
+                 * ground detail (unit 1) over the baked cell texture, using
+                 * the constant's alpha broadcast to RGB as the factor. */
+                u32 w8 = (u32)(s_dbg_detail_weight * 255.0f + 0.5f);
+                if (w8 > 255) w8 = 255;
+                C3D_TexEnvColor(env1, (w8 << 24) | 0x00FFFFFFu);
                 C3D_TexEnvSrc(env1, C3D_RGB,
                               GPU_TEXTURE1, GPU_PREVIOUS, GPU_CONSTANT);
                 C3D_TexEnvOpRgb(env1, GPU_TEVOP_RGB_SRC_COLOR,
@@ -2808,6 +3511,10 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
 
         ++s_stats.draws;
         s_stats.triangles += (int)(m->index_count / 3);
+        if (bump)
+            s_stats.bump_triangles += (int)(m->index_count / 3);
+        else
+            s_stats.nobump_triangles += (int)(m->index_count / 3);
         if (m->has_texture) ++s_stats.textured;
         if (transparent) ++s_stats.blended;
         int layout = (m->packed ? 1 : 0) | (m->quantized ? 2 : 0);
@@ -2883,6 +3590,9 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
         }
     }
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    /* Every other pass expects the full shader, so hand it back here rather
+     * than making each caller remember. */
+    bind_prog(0);
 }
 
 void f3m_draw_cell(C3D_RenderTarget* target, F3mCell* c, const float eye[3],

@@ -20,6 +20,7 @@
 #include "collision.h"
 #include "interact.h"
 #include "event_log.h"
+#include "tex_pack.h"
 
 #define WORLD_INDEX_MAGIC "W5M1"
 #define WORLD_INDEX_VERSION 1
@@ -33,9 +34,34 @@
  * per world_update(), but always make progress on at least one mesh. */
 #define WORLD_LOAD_BUDGET_US 4000
 #define WORLD_LOAD_MAX_STEPS 8
+/* The LOD carpet is a coarse heightfield built from the LOD heightmap, not
+ * from the streamed cells' LAND records.  Measured against the real terrain
+ * over the WastelandNV region it sits a median 63 units below it but reaches
+ * 24 units above, so at the player's feet the carpet wins the depth test and
+ * paints its 64x64 texture (256 units per texel) over the ground.  Sinking
+ * every LOD block by this much keeps the carpet strictly below the cells; at
+ * the ring edge (~8000 units) it subtends 0.4 degrees, well inside the LOD's
+ * own error.  lodbias.txt overrides it, 0 disables the sink. */
+#define WORLD_LOD_SINK 48.0f
 /* How far ahead of the camera the next cells are prioritised, in seconds of
  * current motion. */
 #define WORLD_PREFETCH_SECONDS 3.0f
+/* The cell the camera is walking into is streamed as a full cell, not as its
+ * LOD version, so crossing the boundary does not have to unload and reload
+ * it.  It is chosen by direction of travel, not by distance to the boundary:
+ * the ring fills the neighbours as LOD immediately, so a distance trigger
+ * would always arrive too late and force an upgrade. */
+/* Below this speed the camera counts as standing still and nothing is
+ * prefetched. */
+#define WORLD_PREFETCH_MIN_SPEED 20.0f
+/* How much more dominant the other axis has to be before the prefetch target
+ * switches to it.  Without this a diagonal walk flips the target between two
+ * neighbours every few frames. */
+#define WORLD_TARGET_AXIS_HYSTERESIS 1.5f
+/* Full cells are ~3.4 MB each and the heap is 20 MiB, so at most this many
+ * may be resident at once.  The centre and the prefetch target always are;
+ * an older full cell is evicted to make room for a new one. */
+#define WORLD_MAX_FULL 3
 
 static WorldIndexCell* s_cells;
 static int s_cell_count;
@@ -60,11 +86,32 @@ static bool s_dbg_trans_depth;
 /* Fog is off by default: New Vegas uses a very light aerial haze, not a
  * fog wall.  sdmc:/3ds/fnv/fog.txt opts in (nofog.txt still forces it off). */
 static bool s_dbg_fog;
+/* lodfar.txt: drop LOD blocks whose nearest bounding-box point is beyond this
+ * many world units.  Exponential fog (density 0.00006, gradient 1.4) leaves
+ * under 5% of the surface colour past 25,000 units, so those blocks cost
+ * triangles to paint a flat fog colour.  0 disables the cut. */
+static float s_lod_far;
+/* lodbias.txt: how far to sink the LOD carpet below the streamed cells. */
+static float s_lod_sink = WORLD_LOD_SINK;
 /* Free-fly only needs collision data when worldgame.txt is present; reading
  * every cell's .game costs ~80 ms and hundreds of KiB that the fly camera
  * never uses. */
 static bool s_want_game;
 static int s_game_override = -1;   /* -1 = worldgame.txt, 0/1 = forced */
+/* Cell the camera is walking into, always Manhattan distance 1 from the
+ * centre so it is inside the resident ring. */
+static int s_target_gx;
+static int s_target_gy;
+static bool s_target_valid;
+/* Cell the camera is actually standing in.  It can differ from the centre
+ * while the hysteresis is waiting, and it must never be unloaded or evicted:
+ * that is what made buildings vanish from under the player. */
+static int s_eye_gx;
+static int s_eye_gy;
+static bool s_eye_valid;
+/* Which axis the target was last chosen on, so a diagonal walk does not flip
+ * it between two neighbours every few frames. */
+static int s_target_axis;
 
 static bool world_debug_file(const char* name)
 {
@@ -87,13 +134,36 @@ static void world_debug_flags(void)
     s_dbg_no_fog = world_debug_file("nofog.txt");
     s_dbg_trans_depth = world_debug_file("transdepth.txt");
     s_dbg_fog = world_debug_file("fog.txt");
+    {
+        FILE* lf = fopen("sdmc:/3ds/fnv/lodfar.txt", "rb");
+        if (lf)
+        {
+            float d = 0.0f;
+            if (fscanf(lf, "%f", &d) == 1 && d > 0.0f)
+                s_lod_far = d;
+            fclose(lf);
+        }
+    }
     s_want_game = s_game_override >= 0 ? (s_game_override != 0)
                                       : world_debug_file("worldgame.txt");
+    {
+        FILE* bf = fopen("sdmc:/3ds/fnv/lodbias.txt", "rb");
+        if (bf)
+        {
+            float d = 0.0f;
+            if (fscanf(bf, "%f", &d) == 1 && d >= 0.0f)
+                s_lod_sink = d;
+            fclose(bf);
+        }
+    }
     if (s_dbg_trace || s_dbg_no_sky || s_dbg_no_lod || s_dbg_no_cells ||
-        s_dbg_no_fog || s_dbg_fog || s_want_game)
+        s_dbg_no_fog || s_dbg_fog || s_want_game || s_lod_far > 0.0f ||
+        s_lod_sink != WORLD_LOD_SINK)
         plat_log("world: debug sky=%d lod=%d cells=%d fog=%d trace=%d "
-                 "game=%d\n", !s_dbg_no_sky, !s_dbg_no_lod, !s_dbg_no_cells,
-                 s_dbg_fog && !s_dbg_no_fog, s_dbg_trace, s_want_game);
+                 "game=%d lodfar=%.0f lodbias=%.0f\n", !s_dbg_no_sky,
+                 !s_dbg_no_lod, !s_dbg_no_cells, s_dbg_fog && !s_dbg_no_fog,
+                 s_dbg_trace, s_want_game, (double)s_lod_far,
+                 (double)s_lod_sink);
 }
 
 bool world_trace_enabled(void)
@@ -281,6 +351,8 @@ static void unload_lod_slot(WorldLodSlot* slot)
     memset(slot, 0, sizeof *slot);
 }
 
+static int count_full_slots(void);
+
 /* Begin streaming one cell.  Only the F3M header (and its bounds) is read
  * here; meshes arrive in step_load_slot() over the next frames, so a boundary
  * crossing does not stall the render thread for a whole cell. */
@@ -289,6 +361,9 @@ static bool start_load_slot(WorldCellSlot* slot, int gx, int gy, bool lod)
     char scene_path[640], game_path[640];
     cell_paths(gx, gy, lod, scene_path, sizeof scene_path,
                game_path, sizeof game_path);
+    /* The worker is already filling this cell's buffer; start it next frame
+     * instead of blocking this one on the SD card. */
+    if (f3m_cell_prefetch_pending(scene_path)) return false;
     slot->gx = gx;
     slot->gy = gy;
     slot->loading = false;
@@ -343,10 +418,15 @@ static bool start_load_slot(WorldCellSlot* slot, int gx, int gy, bool lod)
              (unsigned)linearSpaceFree());
     event_log_write(EVT_STREAM,
                     "event=stream_begin gx=%d gy=%d lod=%d meshes=%d "
-                    "file_bytes=%ld linear_free=%u resident=%d",
+                    "file_bytes=%ld linear_free=%u resident=%d "
+                    "center=%d,%d target=%d,%d full=%d",
                     gx, gy, lod ? 1 : 0, slot->render.mesh_count,
                     slot->meta.size, (unsigned)linearSpaceFree(),
-                    world_resident_count());
+                    world_resident_count(),
+                    s_center_gx, s_center_gy,
+                    s_target_valid ? s_target_gx : 9999,
+                    s_target_valid ? s_target_gy : 9999,
+                    count_full_slots());
     return true;
 }
 
@@ -424,6 +504,7 @@ static bool load_lod_slot(WorldLodSlot* slot, int bx, int by)
     slot->loaded = true;
     slot->render.grid_x = bx;
     slot->render.grid_y = by;
+    f3m_cell_sink(&slot->render, s_lod_sink);
     plat_log("world: load lod %d,%d: %d meshes, linear free %u\n",
              bx, by, slot->render.mesh_count, (unsigned)linearSpaceFree());
     return true;
@@ -433,6 +514,9 @@ bool world_load(const char* dir)
 {
     world_free();
     snprintf(s_dir, sizeof s_dir, "%s", dir);
+    /* One handle for every .t3x in this world; a missing pack just leaves the
+     * per-file read path in place. */
+    tex_pack_open(s_dir);
     char path[640];
     join_path(path, sizeof path, s_dir, "world.idx");
     FILE* f = fopen(path, "rb");
@@ -564,8 +648,12 @@ void world_free(void)
     s_lod_count = 0;
     s_center_valid = false;
     s_prev_eye_valid = false;
+    s_target_valid = false;
+    s_eye_valid = false;
+    s_target_axis = 0;
     s_vel[0] = s_vel[1] = 0.0f;
     s_loaded = false;
+    tex_pack_close();
     f3m_texture_cache_clear();
     collision_set_cell_source(NULL);
     plat_log("world: free done\n");
@@ -593,6 +681,18 @@ int world_resident_lod_count(void)
     for (int i = 0; i < WORLD_MAX_LOD; ++i)
         if (s_lod_resident[i].loaded) ++n;
     return n;
+}
+
+size_t world_resident_gpu_bytes(void)
+{
+    size_t bytes = 0;
+    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+        if (s_resident[i].loaded)
+            bytes += f3m_cell_gpu_bytes(&s_resident[i].render);
+    for (int i = 0; i < WORLD_MAX_LOD; ++i)
+        if (s_lod_resident[i].loaded)
+            bytes += f3m_cell_gpu_bytes(&s_lod_resident[i].render);
+    return bytes;
 }
 
 const WorldIndexCell* world_index_cell(int index)
@@ -674,6 +774,9 @@ void world_release_cells(void)
         unload_lod_slot(&s_lod_resident[i]);
     s_center_valid = false;
     s_prev_eye_valid = false;
+    s_target_valid = false;
+    s_eye_valid = false;
+    s_target_axis = 0;
     s_vel[0] = s_vel[1] = 0.0f;
 }
 
@@ -757,11 +860,123 @@ static void update_velocity(const float eye[3])
     s_prev_eye[1] = eye[1];
 }
 
+/* Pick the cell the camera will enter next: the neighbour in the dominant
+ * direction of travel.
+ *
+ * Distance to the boundary is deliberately not used.  The ring fills every
+ * neighbour as LOD the moment the centre changes, so waiting until the camera
+ * is close enough would always mean an LOD -> full upgrade, and an upgrade is
+ * a full unload and reload of the cell.  Measured on hardware that cost four
+ * loads of the same cell in a row.  Choosing by direction means the forward
+ * neighbour is streamed as a full cell from the start and the crossing is
+ * free. */
+static void update_target(void)
+{
+    if (!s_target_valid)
+    {
+        s_target_gx = s_center_gx;
+        s_target_gy = s_center_gy;
+        s_target_valid = true;
+    }
+    /* A target that fell out of the ring is useless: the loader only walks
+     * ring cells, so nothing would ever be prefetched. */
+    int tdx = s_target_gx - s_center_gx;
+    int tdy = s_target_gy - s_center_gy;
+    if (tdx < 0) tdx = -tdx;
+    if (tdy < 0) tdy = -tdy;
+    if (tdx + tdy > WORLD_NEAR_RADIUS)
+    {
+        s_target_gx = s_center_gx;
+        s_target_gy = s_center_gy;
+    }
+
+    float ax = fabsf(s_vel[0]);
+    float ay = fabsf(s_vel[1]);
+    /* Standing still keeps the last target.  Resetting it to the centre made
+     * a brief stop evict the cell that had just been prefetched, and the next
+     * step reloaded it. */
+    if (ax < WORLD_PREFETCH_MIN_SPEED && ay < WORLD_PREFETCH_MIN_SPEED)
+        return;
+
+    /* Keep the current axis unless the other one is clearly dominant.  A
+     * diagonal walk otherwise flips the target between two neighbours, and
+     * every flip is an unload plus a reload. */
+    if (s_target_axis == 0)
+    {
+        if (ay > ax * WORLD_TARGET_AXIS_HYSTERESIS) s_target_axis = 1;
+    }
+    else
+    {
+        if (ax > ay * WORLD_TARGET_AXIS_HYSTERESIS) s_target_axis = 0;
+    }
+    if (s_target_axis == 0)
+        s_target_gx = s_center_gx + (s_vel[0] >= 0.0f ? 1 : -1);
+    else
+        s_target_gy = s_center_gy + (s_vel[1] >= 0.0f ? 1 : -1);
+}
+
+static bool is_center_cell(int gx, int gy)
+{
+    return gx == s_center_gx && gy == s_center_gy;
+}
+
+static bool is_target_cell(int gx, int gy)
+{
+    return s_target_valid && gx == s_target_gx && gy == s_target_gy;
+}
+
+/* The cell the camera is standing in.  Never unload or evict it: the centre
+ * lags the camera by WORLD_CELL_HYSTERESIS, so for a moment after crossing a
+ * boundary the camera is in a cell that is neither the centre nor the target,
+ * and dropping it makes the buildings around the player disappear. */
+static bool is_eye_cell(int gx, int gy)
+{
+    return s_eye_valid && gx == s_eye_gx && gy == s_eye_gy;
+}
+
+static int count_full_slots(void)
+{
+    int n = 0;
+    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+        if (s_resident[i].loaded && !s_resident[i].lod_file) ++n;
+    return n;
+}
+
+/* Make room for one more full cell by dropping a full cell that is neither
+ * the centre nor the prefetch target.  Returns false when every full cell is
+ * one of those two. */
+static bool evict_full_slot(void)
+{
+    for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
+    {
+        WorldCellSlot* slot = &s_resident[i];
+        if (!slot->loaded || slot->lod_file) continue;
+        if (is_center_cell(slot->gx, slot->gy)) continue;
+        if (is_target_cell(slot->gx, slot->gy)) continue;
+        if (is_eye_cell(slot->gx, slot->gy)) continue;
+        plat_log("world: evict full %d,%d for prefetch (linear free %u)\n",
+                 slot->gx, slot->gy, (unsigned)linearSpaceFree());
+        event_log_write(EVT_STREAM,
+                        "event=stream_evict gx=%d gy=%d linear_free=%u",
+                        slot->gx, slot->gy, (unsigned)linearSpaceFree());
+        unload_slot(slot);
+        return true;
+    }
+    return false;
+}
+
 void world_update(const float eye[3])
 {
     if (!s_loaded) return;
+    /* The LOD sink is applied at load time, so the switches have to be read
+     * before the first block streams in, not on the first draw. */
+    world_debug_flags();
     update_center(eye);
     update_velocity(eye);
+    s_eye_gx = (int)floorf(eye[0] / WORLD_CELL_SIZE);
+    s_eye_gy = (int)floorf(eye[1] / WORLD_CELL_SIZE);
+    s_eye_valid = true;
+    update_target();
 
     /* Where the camera will be in a few seconds: prefetch that cell first so
      * it is resident before the boundary is crossed. */
@@ -788,9 +1003,17 @@ void world_update(const float eye[3])
         int dy = slot->gy - s_center_gy;
         if (dx < 0) dx = -dx;
         if (dy < 0) dy = -dy;
-        bool want_lod = slot->gx != s_center_gx || slot->gy != s_center_gy;
-        if (dx + dy > WORLD_NEAR_RADIUS ||
-            (slot->loaded && slot->lod_file != want_lod))
+        bool want_lod = !is_center_cell(slot->gx, slot->gy) &&
+                        !is_target_cell(slot->gx, slot->gy);
+        /* Never downgrade a full cell to LOD: it is still inside the ring and
+         * is needed again as soon as the camera turns back.  Only an upgrade
+         * (LOD -> full) has to reload. */
+        /* Never drop the cell the camera is standing in, even when the
+         * hysteresis has not caught up with the centre yet. */
+        if (dx + dy > WORLD_NEAR_RADIUS && !is_eye_cell(slot->gx, slot->gy))
+            unload_slot(slot);
+        else if (slot->loaded && slot->lod_file && !want_lod &&
+                 !is_eye_cell(slot->gx, slot->gy))
             unload_slot(slot);
     }
     int center_bx = floor_div(s_center_gx, WORLD_LOD_CELLS) * WORLD_LOD_CELLS;
@@ -868,8 +1091,24 @@ void world_update(const float eye[3])
         WorldCellSlot* slot = free_slot();
         if (slot)
         {
-            bool lod = best->gx != s_center_gx || best->gy != s_center_gy;
-            start_load_slot(slot, best->gx, best->gy, lod);
+            bool lod = !is_center_cell(best->gx, best->gy) &&
+                       !is_target_cell(best->gx, best->gy);
+            if (!lod && count_full_slots() >= WORLD_MAX_FULL &&
+                !evict_full_slot())
+                lod = true;
+            if (!start_load_slot(slot, best->gx, best->gy, lod))
+            {
+                /* Not started: ask the worker for the slice so the next frame
+                 * can take the finished buffer instead of reading it here.
+                 * The header read is cheap and gives the offset and size. */
+                F3mCell meta;
+                char scene_path[640], game_path[640];
+                cell_paths(best->gx, best->gy, lod, scene_path,
+                           sizeof scene_path, game_path, sizeof game_path);
+                if (f3m_load_cell_file(scene_path, s_dir, &meta))
+                    f3m_cell_prefetch(scene_path, (long)meta.offset,
+                                      (size_t)meta.size);
+            }
         }
     }
 
@@ -907,6 +1146,23 @@ void world_update(const float eye[3])
             break;
         }
     }
+}
+
+/* Distance from ``eye`` to the nearest point of a block's bounding box.
+ * The nearest point rather than the centre keeps a block that reaches towards
+ * the camera from being dropped while it still covers the screen. */
+static float lod_near_distance(const F3mCell* cell, const float eye[3])
+{
+    float d2 = 0.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        float lo = cell->min[k], hi = cell->max[k];
+        float t = 0.0f;
+        if (eye[k] < lo) t = lo - eye[k];
+        else if (eye[k] > hi) t = eye[k] - hi;
+        d2 += t * t;
+    }
+    return sqrtf(d2);
 }
 
 void world_draw(C3D_RenderTarget* target, const float eye[3],
@@ -948,7 +1204,10 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
         for (int i = 0; i < WORLD_MAX_LOD; ++i)
             if (s_lod_resident[i].loaded &&
                 f3m_cell_visible(&s_lod_resident[i].render, eye, yaw_deg,
-                                 pitch_deg))
+                                 pitch_deg) &&
+                (s_lod_far <= 0.0f ||
+                 lod_near_distance(&s_lod_resident[i].render, eye) <=
+                     s_lod_far))
                 f3m_draw_cell_pass(&s_lod_resident[i].render, false, -1);
         trace_sync("lod");
     }

@@ -168,8 +168,6 @@ float pipboy_data_distance(void)
     return s_distance;
 }
 
-#ifndef PIPBOY_HOST
-
 #include "pipboy_draw.h"
 #include "pipboy_text.h"
 #include "pipboy_assets.h"
@@ -286,5 +284,3 @@ void pipboy_data_ui_draw(const PipBoySnapshot* snap)
     draw_quests();
     draw_log(snap);
 }
-
-#endif /* !PIPBOY_HOST */

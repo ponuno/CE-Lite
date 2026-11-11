@@ -56,6 +56,10 @@ const char* os_game_root(void);                      /* the game folder: "sdmc:/
 void os_set_game_root(const char* root);             /* tests: another folder (ends with '/') */
 void os_log_write(const char* text, size_t len);     /* console + log file */
 void os_log_open(void);                              /* open the log file (from main, after libctru is up) */
+/* Push buffered log text to the card.  os_log_write() flushes on a size and
+ * time budget, so call this where the log has to be on the card already:
+ * before abort, and before the process exits. */
+void os_log_flush(void);
 /* Fill both top-screen LCD buffers with black.  Call after switching the top
  * screen to BGR8 so old RGB565 console text cannot linger as colour noise
  * while the first scene loads. */

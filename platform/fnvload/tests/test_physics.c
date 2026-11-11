@@ -891,6 +891,101 @@ static void test_metrics_and_debug(void)
     physics_world_shutdown(&world);
 }
 
+static u32 fake_clock(void* user)
+{
+    u32* ticks = (u32*)user;
+    *ticks += 5u;
+    return *ticks;
+}
+
+static void test_budget_profiles(void)
+{
+    PhysicsConfig cfg;
+    physics_config_for_budget(&cfg, PHYSICS_BUDGET_SAFE);
+    CHECK(cfg.max_awake_bodies == 40);
+    CHECK(cfg.max_contact_pairs == 192);
+    CHECK(cfg.max_solver_iterations == 5);
+    CHECK(cfg.max_projectiles == 32);
+    CHECK(cfg.max_substeps == 4);
+
+    physics_config_for_budget(&cfg, PHYSICS_BUDGET_BALANCED);
+    CHECK(cfg.max_awake_bodies == 32);
+    CHECK(cfg.max_contact_pairs == 128);
+    CHECK(cfg.max_solver_iterations == 4);
+    CHECK(cfg.max_projectiles == 32);
+
+    physics_config_for_budget(&cfg, PHYSICS_BUDGET_PERFORMANCE);
+    CHECK(cfg.max_awake_bodies == 20);
+    CHECK(cfg.max_contact_pairs == 80);
+    CHECK(cfg.max_solver_iterations == 2);
+    CHECK(cfg.max_projectiles == 12);
+    CHECK(cfg.max_substeps == 2);
+    /* A performance budget must never be looser than the balanced one. */
+    PhysicsConfig balanced;
+    physics_config_for_budget(&balanced, PHYSICS_BUDGET_BALANCED);
+    CHECK(cfg.max_awake_bodies <= balanced.max_awake_bodies);
+    CHECK(cfg.max_contact_pairs <= balanced.max_contact_pairs);
+    CHECK(cfg.max_solver_iterations <= balanced.max_solver_iterations);
+    CHECK(cfg.max_projectiles <= balanced.max_projectiles);
+
+    /* Unknown values fall back to balanced. */
+    physics_config_for_budget(&cfg, (PhysicsBudget)99);
+    CHECK(cfg.max_awake_bodies == balanced.max_awake_bodies);
+
+    CHECK(strcmp(physics_budget_name(PHYSICS_BUDGET_SAFE), "safe") == 0);
+    CHECK(strcmp(physics_budget_name(PHYSICS_BUDGET_BALANCED), "balanced") == 0);
+    CHECK(strcmp(physics_budget_name(PHYSICS_BUDGET_PERFORMANCE),
+                 "performance") == 0);
+    CHECK(strcmp(physics_budget_name((PhysicsBudget)99), "unknown") == 0);
+    physics_config_for_budget(NULL, PHYSICS_BUDGET_SAFE);
+}
+
+static void test_timing_and_peaks(void)
+{
+    TestWorld tw;
+    memset(&tw, 0, sizeof tw);
+    tw.has_ground = true;
+    tw.ground_z = 0.0f;
+    PhysicsWorldQuery q = make_query(&tw);
+    PhysicsConfig cfg;
+    physics_config_default(&cfg);
+    PhysicsWorld world;
+    physics_world_init(&world, &cfg, &q);
+
+    u32 ticks = 0;
+    physics_world_set_clock(&world, fake_clock, &ticks);
+    PhysicsShape box = make_box(8.0f, 8.0f, 8.0f);
+    PhysicsBodyDesc d = make_desc(&box, 0.0f, 0.0f, 40.0f);
+    CHECK(physics_world_add(&world, &d) >= 0);
+    physics_world_fixed_step(&world, PHYSICS_FIXED_DT);
+
+    const PhysicsMetrics* m = physics_world_metrics(&world);
+    CHECK(m->broadphase_us == 5u);
+    CHECK(ticks == 10u);   /* two clock reads per step */
+
+    physics_world_record_timing(&world, 1234u);
+    physics_world_record_projectiles(&world, 7);
+    CHECK(m->step_us == 1234u);
+    CHECK(m->projectiles == 7);
+    physics_world_record_projectiles(&world, -3);
+    CHECK(m->projectiles == 0);
+
+    physics_world_refresh_metrics(&world);
+    CHECK(m->peak_awake >= 1);
+    CHECK(m->peak_pairs >= 0);
+    int peak = m->peak_awake;
+    for (int i = 0; i < 120; ++i)
+        physics_world_fixed_step(&world, PHYSICS_FIXED_DT);
+    physics_world_refresh_metrics(&world);
+    CHECK(m->peak_awake >= peak);
+
+    physics_world_set_clock(&world, NULL, NULL);
+    physics_world_fixed_step(&world, PHYSICS_FIXED_DT);
+    CHECK(m->broadphase_us == 5u);   /* unchanged without a clock */
+
+    physics_world_shutdown(&world);
+}
+
 int main(void)
 {
     test_shape_validation();
@@ -912,6 +1007,8 @@ int main(void)
     test_pool_exhaustion();
     test_state_machine();
     test_metrics_and_debug();
+    test_budget_profiles();
+    test_timing_and_peaks();
     printf("%d checks, %d failed\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }

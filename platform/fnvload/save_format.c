@@ -386,6 +386,7 @@ bool save_format_is_known_section(u32 type)
     case SAVE_SECTION_QUEST:
     case SAVE_SECTION_WORLD:
     case SAVE_SECTION_DYNAMIC_OBJECTS:
+    case SAVE_SECTION_NPCS:
     case SAVE_SECTION_TIME:
     case SAVE_SECTION_METADATA:
         return true;

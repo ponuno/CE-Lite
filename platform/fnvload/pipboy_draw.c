@@ -13,6 +13,7 @@
  *
  * No allocation happens here. */
 #include <stddef.h>
+#include <stdint.h>
 
 #include "pipboy_draw.h"
 
@@ -26,6 +27,51 @@ static u8* s_fb;
 static u32 s_rects;
 static u32 s_glyphs;
 
+/* Fill ``n`` consecutive BGR8 pixels with one colour.
+ *
+ * The framebuffer is 3 bytes per pixel, so a naive fill issues three byte
+ * stores per pixel.  Four pixels are exactly twelve bytes, which is three
+ * aligned words, so the bulk of a run can be written with three word stores
+ * per four pixels -- a quarter of the stores.  The leading pixels up to a
+ * 4-byte boundary and the trailing remainder are written byte-wise.
+ *
+ * The word pattern for four pixels (B,G,R repeated) is:
+ *   w0 = B G R B   w1 = G R B G   w2 = R B G R
+ */
+static void fill_run(u8* p, int n, u8 b, u8 g, u8 r)
+{
+    u32 w0, w1, w2;
+    if (n <= 0)
+        return;
+    while (n > 0 && ((uintptr_t)p & 3u) != 0u)
+    {
+        p[0] = b;
+        p[1] = g;
+        p[2] = r;
+        p += 3;
+        --n;
+    }
+    w0 = (u32)b | ((u32)g << 8) | ((u32)r << 16) | ((u32)b << 24);
+    w1 = (u32)g | ((u32)r << 8) | ((u32)b << 16) | ((u32)g << 24);
+    w2 = (u32)r | ((u32)b << 8) | ((u32)g << 16) | ((u32)r << 24);
+    while (n >= 4)
+    {
+        ((u32*)p)[0] = w0;
+        ((u32*)p)[1] = w1;
+        ((u32*)p)[2] = w2;
+        p += 12;
+        n -= 4;
+    }
+    while (n > 0)
+    {
+        p[0] = b;
+        p[1] = g;
+        p[2] = r;
+        p += 3;
+        --n;
+    }
+}
+
 void pipboy_draw_begin(u8* framebuffer)
 {
     s_fb = framebuffer;
@@ -38,23 +84,13 @@ void pipboy_draw_end(void)
 
 void pipboy_draw_clear(u32 color)
 {
-    size_t i, n;
     u8 r, g, b;
-    u8* p;
     if (!s_fb)
         return;
     r = (u8)((color >> 24) & 0xFF);
     g = (u8)((color >> 16) & 0xFF);
     b = (u8)((color >> 8) & 0xFF);
-    p = s_fb;
-    n = (size_t)PB_FB_W * PB_FB_H;
-    for (i = 0; i < n; ++i)
-    {
-        p[0] = b;
-        p[1] = g;
-        p[2] = r;
-        p += PB_FB_BPP;
-    }
+    fill_run(s_fb, PB_FB_W * PB_FB_H, b, g, r);
 }
 
 void pipboy_draw_rect(float x, float y, float w, float h, u32 color)
@@ -79,21 +115,25 @@ void pipboy_draw_rect(float x, float y, float w, float h, u32 color)
     a = (u8)(color & 0xFF);
     c0 = PB_FB_W - y1;
     c1 = PB_FB_W - y0;
-    for (lx = x0; lx < x1; ++lx)
+    if (a == 255)
     {
-        u8* base = s_fb + (size_t)lx * PB_FB_W * PB_FB_BPP;
-        for (c = c0; c < c1; ++c)
+        /* Opaque: the alpha test is loop-invariant, so hoist it out and let
+         * fill_run use word stores.  This is the common case -- panels,
+         * frames, bars and scanlines are all fully opaque. */
+        for (lx = x0; lx < x1; ++lx)
+            fill_run(s_fb + (size_t)lx * PB_FB_W * PB_FB_BPP +
+                         (size_t)c0 * PB_FB_BPP,
+                     c1 - c0, b, g, r);
+    }
+    else if (a != 0)
+    {
+        u32 ia = 255u - a;
+        for (lx = x0; lx < x1; ++lx)
         {
-            u8* p = base + (size_t)c * PB_FB_BPP;
-            if (a == 255)
+            u8* base = s_fb + (size_t)lx * PB_FB_W * PB_FB_BPP;
+            for (c = c0; c < c1; ++c)
             {
-                p[0] = b;
-                p[1] = g;
-                p[2] = r;
-            }
-            else if (a != 0)
-            {
-                u32 ia = 255u - a;
+                u8* p = base + (size_t)c * PB_FB_BPP;
                 p[0] = (u8)((b * a + p[0] * ia) / 255u);
                 p[1] = (u8)((g * a + p[1] * ia) / 255u);
                 p[2] = (u8)((r * a + p[2] * ia) / 255u);
@@ -208,6 +248,72 @@ void pipboy_draw_grid(float x, float y, float w, float h, int step,
         pipboy_draw_rect(x + (float)i, y, 1.0f, h, color);
     for (i = step; i < (int)h; i += step)
         pipboy_draw_rect(x, y + (float)i, w, 1.0f, color);
+}
+
+void pipboy_draw_alpha(const u8* src, int sw, int sh, int stride,
+                       float x, float y, float dw, float dh, u32 color,
+                       u8 alpha)
+{
+    int dx0, dy0, dx1, dy1, px, py;
+    u8 cr, cg, cb;
+    if (!s_fb || !src || sw <= 0 || sh <= 0 || dw <= 0.0f || dh <= 0.0f)
+        return;
+    dx0 = (int)(x + 0.5f);
+    dy0 = (int)(y + 0.5f);
+    dx1 = (int)(x + dw + 0.5f);
+    dy1 = (int)(y + dh + 0.5f);
+    if (dx0 < 0) dx0 = 0;
+    if (dy0 < 0) dy0 = 0;
+    if (dx1 > PB_SCREEN_W) dx1 = PB_SCREEN_W;
+    if (dy1 > PB_SCREEN_H) dy1 = PB_SCREEN_H;
+    if (dx0 >= dx1 || dy0 >= dy1)
+        return;
+    cr = (u8)((color >> 24) & 0xFF);
+    cg = (u8)((color >> 16) & 0xFF);
+    cb = (u8)((color >> 8) & 0xFF);
+    {
+        int dw = dx1 - dx0;
+        int dh = dy1 - dy0;
+        /* Unscaled glyphs are the common case: the source and destination
+         * widths match, so the per-pixel source index is just an offset and
+         * the integer division can be skipped entirely.  ARMv6K has no
+         * hardware divide, so this was the dominant cost of a glyph. */
+        int unscaled = (dw == sw);
+        for (py = dy0; py < dy1; ++py)
+        {
+            int sy = (py - dy0) * sh / dh;
+            int row = PB_FB_W - 1 - py;
+            const u8* srow;
+            u8* p;
+            if (sy < 0) sy = 0;
+            if (sy >= sh) sy = sh - 1;
+            srow = src + (size_t)sy * (size_t)stride;
+            p = s_fb + ((size_t)dx0 * PB_FB_W + (size_t)row) * PB_FB_BPP;
+            for (px = dx0; px < dx1; ++px)
+            {
+                int sx = unscaled ? (px - dx0) : (px - dx0) * sw / dw;
+                u32 a;
+                if (sx >= sw) sx = sw - 1;
+                a = (u32)srow[sx] * alpha / 255u;
+                if (a != 0)
+                {
+                    if (a >= 255)
+                    {
+                        p[0] = cb; p[1] = cg; p[2] = cr;
+                    }
+                    else
+                    {
+                        u32 ia = 255u - a;
+                        p[0] = (u8)((cb * a + p[0] * ia) / 255u);
+                        p[1] = (u8)((cg * a + p[1] * ia) / 255u);
+                        p[2] = (u8)((cr * a + p[2] * ia) / 255u);
+                    }
+                }
+                p += PB_FB_W * PB_FB_BPP;
+            }
+        }
+    }
+    ++s_rects;
 }
 
 u32 pipboy_draw_mix(u32 a, u32 b, float t)

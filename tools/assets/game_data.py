@@ -13,7 +13,7 @@ sidecar with the data the renderer does not store:
 The format is binary little-endian and versioned.  It is deliberately flat so
 the 3DS runtime can read it with ``fread`` and no JSON parser.
 
-Layout (version 3)::
+Layout (version 4)::
 
     char magic[4] = "G5M1"
     u32 version = 2
@@ -55,6 +55,12 @@ Layout (version 3)::
                 f32 mass, f32 friction, f32 restitution
                 u32 material, u32 interaction_flags
                 u32 breakable_id, u32 linked_reference
+            u32 npc_count              # version 4 only
+            per npc:
+                u32 form_id, u32 base_form_id, u32 flags
+                f32 pos[3], f32 yaw
+                f32 health, f32 radius, f32 height
+                char name[32]          # NUL padded ASCII
         f32 lod_aabb[6]
 
 Door destinations use ``dest_scene`` to tell the runtime what to load:
@@ -82,6 +88,12 @@ movable prop, door leaf or breakable.  ``shape_data`` is interpreted by
 A dynamic object never carries a triangle mesh: the converter rejects that and
 falls back to the bounding box.  Version 2 files stay readable; they simply
 have no dynamic objects.
+
+Version 4 adds the per-cell NPC section: one fixed 72-byte record per placed
+actor (ACHR) whose base object is ``NPC_`` or ``CREA``.  The record carries the
+placement, the interaction capsule (radius/height), the starting health and a
+fixed 32-byte display name.  Version 2 and 3 files stay readable; they simply
+have no NPCs.
 """
 
 from __future__ import annotations
@@ -90,8 +102,8 @@ import math
 import struct
 
 MAGIC = b"G5M1"
-VERSION = 3
-READ_VERSIONS = (2, 3)
+VERSION = 4
+READ_VERSIONS = (2, 3, 4)
 TERRAIN_GRID = 33
 TERRAIN_POINTS = TERRAIN_GRID * TERRAIN_GRID
 
@@ -138,6 +150,17 @@ ACTION_OPEN = 0x20
 ACTION_TRIGGER = 0x40
 ACTION_DAMAGE = 0x80
 
+# NPC flags (mirror NPC_FLAG_* in platform/fnvload/npc.h).
+NPC_FLAG_HOSTILE = 0x0001
+NPC_FLAG_ESSENTIAL = 0x0002
+NPC_FLAG_DEAD = 0x0004
+NPC_FLAG_FRIENDLY = 0x0008
+NPC_FLAG_TRADER = 0x0010
+NPC_FLAG_GUARD = 0x0020
+NPC_FLAG_PERSISTENT = 0x0040
+
+NPC_NAME_MAX = 32
+
 DOOR_UNKNOWN = -1
 DOOR_SAME_CELL = 0
 DOOR_EXTERIOR = 1
@@ -148,6 +171,7 @@ SCENE_HEADER = struct.Struct("<IiiI f 3f f I")
 CELL_HEADER = struct.Struct("<IiiI")
 SHAPE_HEADER = struct.Struct("<I 16f 3f 6f I")
 DYNAMIC_RECORD = struct.Struct("<IIIII 3f 4f 8f f f f IIII")
+NPC_RECORD = struct.Struct(f"<III 3f f f f f {NPC_NAME_MAX}s")
 
 
 class G5mError(Exception):
@@ -259,9 +283,34 @@ class GameDynamic:
                 f"shape {self.shape_type} at {self.position!r})")
 
 
+class GameNpc:
+    """One placed actor (ACHR) with an NPC_/CREA base object (G5M1 v4)."""
+
+    __slots__ = ("form_id", "base_form_id", "flags", "pos", "yaw", "health",
+                 "radius", "height", "name")
+
+    def __init__(self, form_id: int = 0, base_form_id: int = 0,
+                 flags: int = 0, pos=(0.0, 0.0, 0.0), yaw: float = 0.0,
+                 health: float = 50.0, radius: float = 16.0,
+                 height: float = 72.0, name: str = ""):
+        self.form_id = int(form_id)
+        self.base_form_id = int(base_form_id)
+        self.flags = int(flags)
+        self.pos = tuple(float(v) for v in pos)
+        self.yaw = float(yaw)
+        self.health = float(health)
+        self.radius = float(radius)
+        self.height = float(height)
+        self.name = str(name)
+
+    def __repr__(self) -> str:
+        return (f"GameNpc(0x{self.form_id:08X} {self.name!r} at "
+                f"{self.pos!r}, flags 0x{self.flags:02X})")
+
+
 class GameCell:
     __slots__ = ("form_id", "gx", "gy", "flags", "terrain", "doors", "shapes",
-                 "dynamics")
+                 "dynamics", "npcs")
 
     def __init__(self, form_id: int = 0, gx: int = 0, gy: int = 0,
                  flags: int = 0):
@@ -273,6 +322,7 @@ class GameCell:
         self.doors: list[GameDoor] = []
         self.shapes: list[GameShape] = []
         self.dynamics: list[GameDynamic] = []
+        self.npcs: list[GameNpc] = []
 
     @property
     def has_terrain(self) -> bool:
@@ -281,7 +331,7 @@ class GameCell:
     def __repr__(self) -> str:
         return (f"GameCell(0x{self.form_id:08X}, grid {self.gx},{self.gy}, "
                 f"{len(self.doors)} doors, {len(self.shapes)} shapes, "
-                f"{len(self.dynamics)} dynamic)")
+                f"{len(self.dynamics)} dynamic, {len(self.npcs)} npcs)")
 
 
 class GameScene:
@@ -421,6 +471,12 @@ def _write_vec(f, values, count: int) -> None:
     f.write(struct.pack(f"<{count}f", *[float(v) for v in values]))
 
 
+def _npc_name_bytes(name: str) -> bytes:
+    """Fixed 32-byte, NUL-padded ASCII name.  Longer names are truncated."""
+    raw = str(name or "").encode("ascii", "replace")[:NPC_NAME_MAX - 1]
+    return raw.ljust(NPC_NAME_MAX, b"\0")
+
+
 def write_g5m(path: str, scenes) -> None:
     if not scenes:
         raise G5mError("no scenes")
@@ -470,6 +526,12 @@ def write_g5m(path: str, scenes) -> None:
                         dyn.mass, dyn.friction, dyn.restitution,
                         dyn.material, dyn.interaction_flags,
                         dyn.breakable_id, dyn.linked_reference))
+                _write_u32(f, len(cell.npcs))
+                for npc in cell.npcs:
+                    f.write(NPC_RECORD.pack(
+                        npc.form_id, npc.base_form_id, npc.flags,
+                        *npc.pos, npc.yaw, npc.health, npc.radius,
+                        npc.height, _npc_name_bytes(npc.name)))
             _write_vec(f, scene.lod_aabb, 6)
 
 
@@ -596,6 +658,25 @@ def read_g5m(path: str) -> list[GameScene]:
                         dyn.breakable_id = values[25]
                         dyn.linked_reference = values[26]
                         cell.dynamics.append(dyn)
+                if version >= 4:
+                    npc_count = r.u32()
+                    if npc_count > 65536:
+                        raise G5mError(
+                            f"{path}: too many npcs ({npc_count})")
+                    for _ in range(npc_count):
+                        values = NPC_RECORD.unpack(r.raw(NPC_RECORD.size))
+                        npc = GameNpc()
+                        npc.form_id = values[0]
+                        npc.base_form_id = values[1]
+                        npc.flags = values[2]
+                        npc.pos = tuple(values[3:6])
+                        npc.yaw = values[6]
+                        npc.health = values[7]
+                        npc.radius = values[8]
+                        npc.height = values[9]
+                        npc.name = values[10].split(b"\0", 1)[0].decode(
+                            "ascii", "replace")
+                        cell.npcs.append(npc)
                 scene.cells.append(cell)
             scene.lod_aabb = r.vec(6)
             scenes.append(scene)

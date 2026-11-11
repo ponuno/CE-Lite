@@ -128,6 +128,7 @@ static void free_scene(G5mScene* scene)
         free(cell->shapes);
         free(cell->doors);
         free(cell->dynamics);
+        free(cell->npcs);
     }
     free(scene->cells);
 }
@@ -372,6 +373,53 @@ bool game_data_load(const char* path)
                 }
             }
             if (r.error) break;
+            if (version >= 4)
+            {
+                u32 npc_count = rd_u32(&r);
+                if (r.error || npc_count > 65536)
+                {
+                    r.error = true;
+                    break;
+                }
+                cell->npc_count = (int)npc_count;
+                cell->npcs = (G5mNpc*)calloc(npc_count ? npc_count : 1,
+                                             sizeof(G5mNpc));
+                if (!cell->npcs)
+                {
+                    cell->npc_count = 0;
+                    r.error = true;
+                    break;
+                }
+                for (u32 ni = 0; ni < npc_count; ++ni)
+                {
+                    G5mNpc* npc = &cell->npcs[ni];
+                    npc->form_id = rd_u32(&r);
+                    npc->base_form_id = rd_u32(&r);
+                    npc->flags = rd_u32(&r);
+                    rd_vec(&r, npc->pos, 3);
+                    npc->yaw = rd_f32(&r);
+                    npc->health = rd_f32(&r);
+                    npc->radius = rd_f32(&r);
+                    npc->height = rd_f32(&r);
+                    rd_bytes(&r, npc->name, G5M_NPC_NAME_MAX);
+                    if (r.error) break;
+                    /* A record without a NUL inside the field is corrupt; the
+                     * name is the only string in the file. */
+                    npc->name[G5M_NPC_NAME_MAX - 1] = '\0';
+                    if (npc->radius <= 0.0f || npc->height <= 0.0f)
+                    {
+                        plat_log("game: npc 0x%08X: degenerate capsule "
+                                 "(%.1f x %.1f), using defaults\n",
+                                 (unsigned)npc->form_id, (double)npc->radius,
+                                 (double)npc->height);
+                        npc->radius = 16.0f;
+                        npc->height = 72.0f;
+                    }
+                    if (npc->health <= 0.0f)
+                        npc->health = 1.0f;
+                }
+            }
+            if (r.error) break;
         }
         if (r.error) break;
         rd_vec(&r, scene->lod_aabb, 6);
@@ -397,7 +445,7 @@ bool game_data_load(const char* path)
     for (int si = 0; si < s_scene_count; ++si)
     {
         G5mScene* scene = &s_scenes[si];
-        int doors = 0, shapes = 0, dynamics = 0;
+        int doors = 0, shapes = 0, dynamics = 0, npcs = 0;
         size_t est_bytes = sizeof(G5mScene) +
                            (size_t)scene->cell_count * sizeof(G5mCell);
         for (int ci = 0; ci < scene->cell_count; ++ci)
@@ -405,8 +453,10 @@ bool game_data_load(const char* path)
             doors += scene->cells[ci].door_count;
             shapes += scene->cells[ci].shape_count;
             dynamics += scene->cells[ci].dynamic_count;
+            npcs += scene->cells[ci].npc_count;
             est_bytes += (size_t)scene->cells[ci].shape_count * sizeof(G5mShape);
             est_bytes += (size_t)scene->cells[ci].dynamic_count * sizeof(G5mDynamic);
+            est_bytes += (size_t)scene->cells[ci].npc_count * sizeof(G5mNpc);
             for (int shi = 0; shi < scene->cells[ci].shape_count; ++shi)
             {
                 const G5mShape* shape = &scene->cells[ci].shapes[shi];
@@ -415,17 +465,19 @@ bool game_data_load(const char* path)
             }
         }
         plat_log("game: scene %d: 0x%08X grid %d,%d, %d cells, %d doors, "
-                 "%d shapes, %d dynamic, spawn %.1f %.1f %.1f yaw %.3f\n",
+                 "%d shapes, %d dynamic, %d npcs, spawn %.1f %.1f %.1f "
+                 "yaw %.3f\n",
                  si, (unsigned)scene->form_id, scene->grid_x, scene->grid_y,
-                 scene->cell_count, doors, shapes, dynamics, scene->spawn[0],
-                 scene->spawn[1], scene->spawn[2], scene->spawn_yaw);
+                 scene->cell_count, doors, shapes, dynamics, npcs,
+                 scene->spawn[0], scene->spawn[1], scene->spawn[2],
+                 scene->spawn_yaw);
         event_log_write(EVT_STREAM,
                         "event=game_data_scene index=%d form=0x%08X "
                         "grid=%d,%d cells=%d doors=%d shapes=%d dynamics=%d "
-                        "spawn=%.1f,%.1f,%.1f yaw=%.3f est_bytes=%u",
+                        "npcs=%d spawn=%.1f,%.1f,%.1f yaw=%.3f est_bytes=%u",
                         si, (unsigned)scene->form_id, scene->grid_x,
                         scene->grid_y, scene->cell_count, doors, shapes,
-                        dynamics, scene->spawn[0], scene->spawn[1],
+                        dynamics, npcs, scene->spawn[0], scene->spawn[1],
                         scene->spawn[2], scene->spawn_yaw,
                         (unsigned)est_bytes);
         for (int ci = 0; ci < scene->cell_count; ++ci)
@@ -459,6 +511,14 @@ bool game_data_load(const char* path)
                 plat_log("game: cell %d,%d: %d dynamic (%d movable, "
                          "%d kinematic, %d breakable)\n", cell->gx, cell->gy,
                          cell->dynamic_count, movable, kinematic, breakable);
+            }
+            if (cell->npc_count)
+            {
+                int hostile = 0;
+                for (int ni = 0; ni < cell->npc_count; ++ni)
+                    if (cell->npcs[ni].flags & G5M_NPC_HOSTILE) ++hostile;
+                plat_log("game: cell %d,%d: %d npcs (%d hostile)\n",
+                         cell->gx, cell->gy, cell->npc_count, hostile);
             }
         }
     }

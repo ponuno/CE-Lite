@@ -1,7 +1,8 @@
 /* Bitmap text for the top-screen HUD.
  *
- * Reuses the Pip-Boy's procedural 3x5 glyph art, drawn as merged horizontal
- * runs through top_ui_draw.  No texture atlas, no VRAM and no allocation. */
+ * Draws the original Monofonto Large glyphs from the generated alpha atlas
+ * as textured quads.  Scale 1 is the runtime size (about 12 px caps), scale 2
+ * doubles it for headings. */
 #ifndef TOP_UI_TEXT_H
 #define TOP_UI_TEXT_H
 
@@ -13,8 +14,8 @@
 extern "C" {
 #endif
 
-#define TOP_UI_TEXT_SCALE 2
-#define TOP_UI_TEXT_ADVANCE 4
+#define TOP_UI_TEXT_SCALE 1
+#define TOP_UI_TEXT_ADVANCE 7
 
 int top_ui_text_width(const char* text, int scale);
 int top_ui_text_line_height(int scale);

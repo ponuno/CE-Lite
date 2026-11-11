@@ -598,8 +598,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="largest diffuse texture side (default 256)")
     ap.add_argument("--max-normal", type=int, default=64,
                     help="largest normal-map side (default 64; RGB8)")
-    ap.add_argument("--max-detail", type=int, default=128,
-                    help="largest terrain detail-map side (default 128)")
+    ap.add_argument("--max-detail", type=int, default=256,
+                    help="largest terrain detail-map side (default 256; the "
+                         "detail map is tiled 8x per cell, so 256 is 2 "
+                         "units/texel against the bake's 8)")
     ap.add_argument("--max-refs", type=int, default=0,
                     help="use at most N placed references")
     ap.add_argument("--max-model-triangles", type=int, default=0,
@@ -1229,7 +1231,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                 normal_report, missing_normals, "normal")
         if stats["detail_maps"]:
             detail_bytes, detail_gpu = convert_set(
-                "detail_texture", getattr(args, "max_detail", 128),
+                "detail_texture", getattr(args, "max_detail", 256),
                 "auto-etc1", detail_report, missing_textures, "detail")
             by_output = {info["output"].lower(): info
                          for info in detail_report.values()}

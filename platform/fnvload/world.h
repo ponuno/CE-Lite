@@ -68,6 +68,8 @@ int world_cell_count(void);
 int world_lod_count(void);
 int world_resident_count(void);
 int world_resident_lod_count(void);
+/* Vertex + index bytes owned by the resident cells and LOD blocks. */
+size_t world_resident_gpu_bytes(void);
 const WorldIndexCell* world_index_cell(int index);
 const WorldIndexCell* world_index_cell_at(int gx, int gy);
 const float* world_spawn(void);

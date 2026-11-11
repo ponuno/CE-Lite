@@ -197,8 +197,8 @@ class RefInfo:
 
 
 class CellInfo:
-    __slots__ = ("form_id", "edid", "flags", "data", "refs", "achr_count",
-                 "grid_x", "grid_y", "xclc_flags", "world_id",
+    __slots__ = ("form_id", "edid", "flags", "data", "refs", "actors",
+                 "achr_count", "grid_x", "grid_y", "xclc_flags", "world_id",
                  "water_height", "water_type")
 
     def __init__(self, form_id: int):
@@ -207,6 +207,9 @@ class CellInfo:
         self.flags = 0
         self.data = b""
         self.refs: list[RefInfo] = []
+        # ACHR placements.  They are kept apart from ``refs`` because the
+        # geometry converter must not treat an actor as static geometry.
+        self.actors: list[RefInfo] = []
         self.achr_count = 0
         self.grid_x: int | None = None
         self.grid_y: int | None = None
@@ -560,6 +563,7 @@ class EsmFile:
             cell = self.cells_by_id.get(cell_id or 0)
             if cell is not None:
                 cell.achr_count += 1
+                cell.actors.append(ref)
             return
         if cell_id is None:
             self._unknown_ref_cells += 1

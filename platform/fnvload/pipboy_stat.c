@@ -1,4 +1,7 @@
-/* STAT tab: live character status. */
+/* STAT tab: the Pip-Boy 3000 status screen.
+ *
+ * Flat green-screen layout with separators and the Vault Boy plate, following
+ * the STATS page of the original device rather than a boxed desktop panel. */
 
 #include <stdio.h>
 
@@ -7,6 +10,7 @@
 #include "pipboy_text.h"
 #include "pipboy_assets.h"
 #include "pipboy_theme.h"
+#include "ui_assets.h"
 
 static const char* const s_special_names[7] =
 {
@@ -14,6 +18,12 @@ static const char* const s_special_names[7] =
     "INTELLIGENCE", "AGILITY", "LUCK"
 };
 static const char s_special_letters[7] = { 'S', 'P', 'E', 'C', 'I', 'A', 'L' };
+static const UiIconId s_special_icons[7] =
+{
+    UI_ICON_PIP_STRENGTH, UI_ICON_PIP_PERCEPTION, UI_ICON_PIP_ENDURANCE,
+    UI_ICON_PIP_CHARISMA, UI_ICON_PIP_INTELLIGENCE, UI_ICON_PIP_AGILITY,
+    UI_ICON_PIP_LUCK
+};
 
 static int s_special;
 
@@ -30,12 +40,20 @@ static float frac(int value, int max)
 
 static u32 health_color(const PipBoyTheme* th, float f)
 {
-    if (f <= 0.25f) return th->critical;
-    if (f <= 0.50f) return th->warning;
+    (void)f;
     return th->primary;
 }
 
-static void draw_clock(float hours, float x, float y, u32 color)
+static void meter(float x, float y, float w, float f, u32 color, u32 dim)
+{
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    pipboy_draw_rect(x, y, w, 3.0f, dim);
+    if (f > 0.0f)
+        pipboy_draw_rect(x, y, (w - 1.0f) * f + 1.0f, 2.0f, color);
+}
+
+static void clock_text(float hours, char* out, size_t size)
 {
     int h, m;
     if (hours < 0.0f) hours = 0.0f;
@@ -44,7 +62,7 @@ static void draw_clock(float hours, float x, float y, u32 color)
     m = (int)((hours - (float)h) * 60.0f);
     if (m < 0) m = 0;
     if (m > 59) m = 59;
-    pipboy_text_drawf(x, y, PIPBOY_TEXT_SCALE, color, "%02d:%02d", h, m);
+    snprintf(out, size, "%02d:%02d", h, m);
 }
 
 void pipboy_stat_reset(void)
@@ -60,9 +78,9 @@ void pipboy_stat_update(const PipBoyInput* in, const PipBoySnapshot* snap)
         return;
     for (i = 0; i < 7; ++i)
     {
-        int x = 162 + i * 20;
-        if (in->touch_x >= x && in->touch_x < x + 18 &&
-            in->touch_y >= 144 && in->touch_y < 160)
+        int x = 10 + i * 26;
+        if (in->touch_x >= x && in->touch_x < x + 24 &&
+            in->touch_y >= 154 && in->touch_y < 188)
         {
             s_special = i;
             return;
@@ -70,117 +88,115 @@ void pipboy_stat_update(const PipBoyInput* in, const PipBoySnapshot* snap)
     }
 }
 
+static void draw_title(const PipBoyTheme* th)
+{
+    pipboy_text_draw("STATS", 10, 24, 2, th->primary_bright);
+    pipboy_draw_hline(10, 44, 300, th->border);
+}
+
+static void draw_vitals(const PipBoySnapshot* snap, const PipBoyTheme* th)
+{
+    float hp_f = frac(snap->hp, snap->max_hp);
+    float ap_f = frac(snap->ap, snap->max_ap);
+    float xp_f = frac(snap->xp, snap->xp_next);
+    float rad_f = frac(snap->radiation, 1000);
+    float cond_f = frac(snap->condition, 100);
+
+    pipboy_text_draw("HP", 12, 48, 1, th->text_dim);
+    pipboy_text_drawf(34, 48, 1, health_color(th, hp_f), "%d/%d",
+                      snap->hp, snap->max_hp);
+    meter(12, 59, 180, hp_f, health_color(th, hp_f), th->disabled);
+
+    pipboy_text_draw("AP", 12, 66, 1, th->text_dim);
+    pipboy_text_drawf(34, 66, 1, th->primary, "%d/%d", snap->ap, snap->max_ap);
+    meter(12, 77, 180, ap_f, th->primary, th->disabled);
+
+    pipboy_text_draw("XP", 12, 84, 1, th->text_dim);
+    pipboy_text_drawf(34, 84, 1, th->primary_bright, "%d/%d",
+                      snap->xp, snap->xp_next);
+    meter(12, 95, 180, xp_f, th->primary_bright, th->disabled);
+
+    pipboy_text_draw("RAD", 12, 102, 1, th->text_dim);
+    pipboy_text_drawf(41, 102, 1, th->primary, "%d", snap->radiation);
+    meter(12, 113, 180, rad_f, th->primary, th->disabled);
+
+    pipboy_text_draw("CND", 12, 120, 1, th->text_dim);
+    pipboy_text_drawf(41, 120, 1, th->primary, "%d%%", snap->condition);
+    meter(12, 131, 180, cond_f, th->primary, th->disabled);
+}
+
+static void draw_vaultboy(const PipBoySnapshot* snap, const PipBoyTheme* th)
+{
+    char clock[8];
+    pipboy_icon_draw_atlas(UI_ICON_VAULTBOY, 232, 48, 64, th->primary);
+    pipboy_text_draw("LEVEL", 216, 118, 1, th->text_dim);
+    pipboy_text_drawf(268, 118, 1, th->primary_bright, "%d", snap->level);
+    pipboy_text_draw("CAPS", 216, 130, 1, th->text_dim);
+    pipboy_text_drawf(268, 130, 1, th->primary, "%d", snap->caps);
+    clock_text(snap->game_hours, clock, sizeof clock);
+    pipboy_text_draw("TIME", 216, 148, 1, th->text_dim);
+    pipboy_text_draw(clock, 268, 148, 1, th->primary);
+}
+
+static void draw_special(const PipBoySnapshot* snap, const PipBoyTheme* th)
+{
+    int i;
+    pipboy_draw_hline(10, 142, 300, th->border);
+    pipboy_text_draw("SPECIAL", 10, 146, 1, th->primary_bright);
+    for (i = 0; i < 7; ++i)
+    {
+        float x = 10.0f + (float)i * 26.0f;
+        bool selected = i == s_special;
+        if (selected)
+        {
+            pipboy_draw_rect(x - 2.0f, 156.0f, 25.0f, 29.0f, th->selection_bg);
+            pipboy_draw_frame(x - 2.0f, 156.0f, 25.0f, 29.0f, th->primary);
+        }
+        pipboy_icon_draw_atlas(s_special_icons[i], x + 5.0f, 157.0f, 12.0f,
+                               selected ? th->primary_bright : th->text_dim);
+        pipboy_text_drawf(x + 3.0f, 171.0f, 1,
+                          selected ? th->primary_bright : th->primary,
+                          "%c%d", s_special_letters[i],
+                          snap->special[i]);
+    }
+    pipboy_text_draw(s_special_names[s_special], 200, 158, 1, th->primary);
+    pipboy_text_drawf(200, 172, 1, th->primary_bright, "VALUE %d",
+                      snap->special[s_special]);
+}
+
+static void draw_effects(const PipBoySnapshot* snap, const PipBoyTheme* th)
+{
+    int i, n = snap->effect_count;
+    float x = 10.0f;
+    pipboy_text_draw("EFFECTS", 10, 190, 1, th->text_dim);
+    if (n <= 0 || !snap->effects)
+    {
+        pipboy_text_draw("NONE", 76, 190, 1, th->primary);
+        return;
+    }
+    if (n > 4) n = 4;
+    x = 76.0f;
+    for (i = 0; i < n; ++i)
+    {
+        const PipBoyEffect* e = &snap->effects[i];
+        if (!e->active)
+            continue;
+        pipboy_text_draw_clip(e->name ? e->name : "EFFECT", x, 190, 1,
+                              th->primary, 68.0f);
+        x += 72.0f;
+    }
+}
+
 void pipboy_stat_draw(const PipBoySnapshot* snap)
 {
     const PipBoyTheme* th = pipboy_theme_current();
-    float hp_f, ap_f, xp_f, rad_f, cond_f;
-    int i;
-    char buf[48];
     if (!snap)
         return;
-
-    hp_f = frac(snap->hp, snap->max_hp);
-    ap_f = frac(snap->ap, snap->max_ap);
-    xp_f = frac(snap->xp, snap->xp_next);
-    rad_f = frac(snap->radiation, 1000);
-    cond_f = frac(snap->condition, 100);
-
-    pipboy_draw_rect(6, 26, 308, 168, th->panel);
-    pipboy_draw_frame(6, 26, 308, 168, th->border);
-    pipboy_draw_corners(6, 26, 308, 168, th->primary, 10.0f);
-
-    /* Left column: vitals. */
-    pipboy_icon_draw(PIPBOY_ICON_HEALTH, 10, 30, 12, th->primary, th->panel);
-    pipboy_text_drawf(26, 31, PIPBOY_TEXT_SCALE, th->primary_bright, "LEVEL %d",
-                      snap->level);
-
-    pipboy_text_draw("HP", 10, 46, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_drawf(60, 46, PIPBOY_TEXT_SCALE, health_color(th, hp_f),
-                      "%d/%d", snap->hp, snap->max_hp);
-    pipboy_draw_segbar(10, 58, 130, 7, 10, hp_f, health_color(th, hp_f),
-                       th->disabled);
-
-    pipboy_text_draw("AP", 10, 70, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_drawf(60, 70, PIPBOY_TEXT_SCALE, th->primary,
-                      "%d/%d", snap->ap, snap->max_ap);
-    pipboy_draw_segbar(10, 82, 130, 7, 10, ap_f, th->primary, th->disabled);
-
-    pipboy_text_draw("XP", 10, 94, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_drawf(60, 94, PIPBOY_TEXT_SCALE, th->primary_bright,
-                      "%d/%d", snap->xp, snap->xp_next);
-    pipboy_draw_bar(10, 106, 130, 6, xp_f, th->primary_bright, th->disabled);
-
-    pipboy_icon_draw(PIPBOY_ICON_RAD, 10, 118, 10, th->warning, th->panel);
-    pipboy_text_drawf(26, 119, PIPBOY_TEXT_SCALE, th->warning, "RAD %d",
-                      snap->radiation);
-    pipboy_draw_bar(10, 130, 130, 6, rad_f, th->warning, th->disabled);
-
-    pipboy_text_draw("COND", 10, 142, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_drawf(60, 142, PIPBOY_TEXT_SCALE, th->primary, "%d%%",
-                      snap->condition);
-    pipboy_draw_bar(10, 154, 130, 6, cond_f, th->primary, th->disabled);
-
-    pipboy_draw_hline(10, 166, 130, th->secondary);
-    pipboy_icon_draw(PIPBOY_ICON_AMMO, 10, 170, 10, th->primary, th->panel);
-    pipboy_text_draw_clip(snap->weapon_name ? snap->weapon_name : "UNARMED",
-                          26, 171, PIPBOY_TEXT_SCALE, th->primary_bright, 78.0f);
-    pipboy_text_drawf(108, 171, PIPBOY_TEXT_SCALE, th->primary, "%d/%d",
-                      snap->ammo_current, snap->ammo_reserve);
-    pipboy_text_drawf(10, 184, PIPBOY_TEXT_SCALE, th->text_dim, "CAPS %d",
-                      snap->caps);
-
-    /* Right column: effects, location, time, SPECIAL. */
-    pipboy_text_draw("EFFECTS", 162, 30, PIPBOY_TEXT_SCALE, th->primary_bright);
-    if (snap->effect_count <= 0 || !snap->effects)
-        pipboy_text_draw("NONE", 162, 44, PIPBOY_TEXT_SCALE, th->text_dim);
-    else
-    {
-        int n = snap->effect_count;
-        if (n > 4) n = 4;
-        for (i = 0; i < n; ++i)
-        {
-            const PipBoyEffect* e = &snap->effects[i];
-            float y = (float)(44 + i * 13);
-            if (!e->active)
-                continue;
-            pipboy_draw_rect(162, y + 3, 4, 4, th->primary);
-            pipboy_text_draw_clip(e->name ? e->name : "EFFECT", 170, y,
-                                  PIPBOY_TEXT_SCALE, th->primary, 100.0f);
-            pipboy_text_drawf(276, y, PIPBOY_TEXT_SCALE, th->primary_bright,
-                              "+%d", e->magnitude);
-        }
-    }
-
-    pipboy_draw_hline(162, 100, 148, th->secondary);
-    pipboy_text_draw("LOC", 162, 104, PIPBOY_TEXT_SCALE, th->text_dim);
-    pipboy_text_draw_clip(snap->location ? snap->location : "UNKNOWN", 190, 104,
-                          PIPBOY_TEXT_SCALE, th->primary, 120.0f);
-    pipboy_text_draw("TIME", 162, 118, PIPBOY_TEXT_SCALE, th->text_dim);
-    draw_clock(snap->game_hours, 198, 118, th->primary);
-    pipboy_text_drawf(240, 118, PIPBOY_TEXT_SCALE, th->text_dim, "L%d",
-                      snap->level);
-
-    pipboy_text_draw("SPECIAL", 162, 132, PIPBOY_TEXT_SCALE, th->primary_bright);
-    for (i = 0; i < 7; ++i)
-    {
-        float x = (float)(162 + i * 20);
-        u32 color = i == s_special ? th->background : th->primary;
-        if (i == s_special)
-        {
-            pipboy_draw_rect(x, 144, 18, 16, th->primary);
-            pipboy_draw_frame(x, 144, 18, 16, th->primary_bright);
-        }
-        else
-        {
-            pipboy_draw_rect(x, 144, 18, 16, th->panel);
-            pipboy_draw_frame(x, 144, 18, 16, th->secondary);
-        }
-        snprintf(buf, sizeof buf, "%c", s_special_letters[i]);
-        pipboy_text_draw_center(buf, x + 9.0f, 148, PIPBOY_TEXT_SCALE, color);
-    }
-    pipboy_text_drawf(162, 166, PIPBOY_TEXT_SCALE, th->primary, "%s %d",
-                      s_special_names[s_special], snap->special[s_special]);
-
+    draw_title(th);
+    draw_vitals(snap, th);
+    draw_vaultboy(snap, th);
+    draw_special(snap, th);
+    draw_effects(snap, th);
     if (snap->placeholder)
-        pipboy_text_draw("SIM", 286, 166, PIPBOY_TEXT_SCALE, th->warning);
+        pipboy_text_draw("SIM", 288, 190, 1, th->text_dim);
 }

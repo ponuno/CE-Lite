@@ -29,6 +29,7 @@ unsigned long long os_ticks(void);
 unsigned long long os_tick_freq(void);
 const char* os_game_root(void);
 void os_log_open(void);
+void os_log_flush(void);
 int os_thread_start(void (*fn)(void*), void* arg, unsigned stack, int priority_delta, int core);
 void os_sleep_ns(long long ns);
 void fnv_hkshim_init(void);
@@ -373,6 +374,7 @@ int main()
         event_log_write(EVT_BOOT, "event=mode name=gameonly");
         stage5();
         SAY("gameonly: done\n");
+        os_log_flush();
         event_log_shutdown();
         gfxExit();
         return 0;
@@ -384,6 +386,7 @@ int main()
         event_log_write(EVT_BOOT, "event=mode name=worldonly");
         stage5_world();
         SAY("worldonly: done\n");
+        os_log_flush();
         event_log_shutdown();
         gfxExit();
         return 0;

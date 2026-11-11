@@ -1,11 +1,12 @@
-/* Small procedural status icons for the Pip-Boy.
+/* Status icons for the Pip-Boy.
  *
- * No atlas or image files: each icon is a handful of solid rectangles, so the
- * whole set costs no texture memory and scales cleanly at native resolution. */
+ * Most glyphs come from the original game atlases (ui_icon_data.c); a few
+ * utility marks remain procedural because they were SWF vectors. */
 #ifndef PIPBOY_ASSETS_H
 #define PIPBOY_ASSETS_H
 
 #include "pipboy_types.h"
+#include "ui_assets.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,6 +37,9 @@ enum
 /* bg is used for cut-outs (gear centre, door knob). */
 void pipboy_icon_draw(int icon, float x, float y, float size, u32 color,
                       u32 bg);
+/* Draw a specific original icon (Pip-Boy stat/category/marker). */
+void pipboy_icon_draw_atlas(UiIconId id, float x, float y, float size,
+                            u32 color);
 
 #ifdef __cplusplus
 }

@@ -50,9 +50,7 @@ void pipboy_map_update(PipBoyMapView* v, const PipBoyInput* in,
 /* Follow the player when the user has not panned away. */
 void pipboy_map_frame(PipBoyMapView* v, const PipBoySnapshot* snap);
 
-#ifndef PIPBOY_HOST
 void pipboy_map_draw(const PipBoyMapView* v, const PipBoySnapshot* snap);
-#endif
 
 #ifdef __cplusplus
 }

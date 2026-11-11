@@ -145,6 +145,7 @@ class WorldConvertTests(unittest.TestCase):
         args = Args()
         args.max_texture = 64
         args.max_normal = 32
+        args.max_detail = 256
         args.max_model_triangles = 20000
         args.max_cell_triangles = 20000
         args.signatures = None

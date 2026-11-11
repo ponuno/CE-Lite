@@ -240,6 +240,29 @@ static int s_log_tried;
 static int s_console_ready;        /* consoleInit has run: stdout is a real device */
 static char s_log_buf[64 * 1024];
 static size_t s_log_n;
+/* An fflush() per line is an SD write per line.  Cell streaming logs one to
+ * three lines per mesh, so on hardware the log cost more than the mesh data it
+ * described.  Buffer instead and flush on a size or time budget; os_log_flush()
+ * covers the points where the log has to be on the card already. */
+#define OS_LOG_FLUSH_BYTES (8 * 1024)
+#define OS_LOG_FLUSH_MS 1000
+static size_t s_log_pending;
+static uint64_t s_log_flushed_at;
+
+void os_log_flush(void)
+{
+    if (!s_log) return;
+    fflush(s_log);
+    s_log_pending = 0;
+    s_log_flushed_at = os_ticks();
+}
+
+static int log_flush_due(void)
+{
+    uint64_t freq = os_tick_freq();
+    if (!freq) return 0;
+    return (os_ticks() - s_log_flushed_at) * 1000ULL >= freq * OS_LOG_FLUSH_MS;
+}
 
 void os_log_open(void)
 {
@@ -252,13 +275,21 @@ void os_log_open(void)
     mkdir("sdmc:/3ds/fnv", 0777);
     s_log = fopen("sdmc:/3ds/fnv/fnvplat.log", "w");
     if (s_log && s_log_n) { fwrite(s_log_buf, 1, s_log_n, s_log); fflush(s_log); s_log_n = 0; }
+    s_log_flushed_at = os_ticks();
     if (!s_root_picked) pick_root();
 }
 
 void os_log_write(const char* text, size_t len)
 {
     if (s_console_ready) fwrite(text, 1, len, stdout);
-    if (s_log) { fwrite(text, 1, len, s_log); fflush(s_log); return; }
+    if (s_log)
+    {
+        fwrite(text, 1, len, s_log);
+        s_log_pending += len;
+        if (s_log_pending >= OS_LOG_FLUSH_BYTES || log_flush_due())
+            os_log_flush();
+        return;
+    }
     if (s_log_tried) return;                       /* the file could not be opened: console only */
     size_t room = sizeof s_log_buf - s_log_n;
     if (len > room) len = room;

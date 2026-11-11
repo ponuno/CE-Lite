@@ -6,10 +6,8 @@
 
 #include "pipboy_types.h"
 
-#ifndef PIPBOY_HOST
 #include "pipboy.h"
 #include "pipboy_input.h"
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,11 +58,9 @@ void pipboy_data_note_distance(float units);
 int pipboy_data_doors(void);
 float pipboy_data_distance(void);
 
-#ifndef PIPBOY_HOST
 void pipboy_data_ui_reset(void);
 void pipboy_data_ui_update(const PipBoyInput* in);
 void pipboy_data_ui_draw(const PipBoySnapshot* snap);
-#endif
 
 #ifdef __cplusplus
 }

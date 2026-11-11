@@ -35,6 +35,7 @@ import esm as esm_mod
 import f3m
 import game_data
 import nif as nif_mod
+import npc_objects
 from gamefs import GameFiles
 
 
@@ -421,7 +422,8 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                      spawn_yaw: float, lod_meshes, no_doors: bool = False,
                      game=None, no_collision: bool = False,
                      center=None, radius: float = 0.0,
-                     no_dynamic: bool = False, dynamic_stats: dict | None = None):
+                     no_dynamic: bool = False, dynamic_stats: dict | None = None,
+                     no_npcs: bool = False):
     """Build the G5M scene that mirrors the converted F3M cells."""
     cells = []
     cell_index = {item["cell"].form_id: index
@@ -447,6 +449,8 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                 break
         cells.append(game_cell)
         game_cells_by_grid[(gx, gy)] = game_cell
+        if not no_npcs:
+            npc_objects.append_npcs(game_cell, esm, cell, dynamic_stats)
 
         if game is None:
             continue
@@ -652,7 +656,8 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
         gscene = build_game_scene(
             esm, [item], None, spawn_pos, spawn_yaw, [],
             no_doors=args.no_doors, game=game_files,
-            no_collision=args.no_collision, no_dynamic=args.no_dynamic)
+            no_collision=args.no_collision, no_dynamic=args.no_dynamic,
+            no_npcs=args.no_npcs)
         game_data.write_g5m(game_path, [gscene])
         game_report = {
             "enabled": True,
@@ -772,6 +777,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not write REFR.XTEL door links into area.game")
     ap.add_argument("--no-collision", action="store_true",
                     help="do not extract bhk collision shapes into area.game")
+    ap.add_argument("--no-npcs", action="store_true",
+                    help="do not write G5M v4 NPC records")
     ap.add_argument("--no-dynamic", action="store_true",
                     help="do not extract G5M v3 dynamic physics objects")
     ap.add_argument("--lod-rings", type=int, default=1,
@@ -1025,6 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
                                  no_collision=args.no_collision,
                                  center=(cx, cy), radius=args.radius,
                                  no_dynamic=args.no_dynamic,
+                                 no_npcs=args.no_npcs,
                                  dynamic_stats=dynamic_stats)
         game_data.write_g5m(game_path, [scene])
         game_report = {

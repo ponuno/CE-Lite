@@ -57,6 +57,16 @@ def make_scene():
         mass=0.0, friction=0.9, restitution=0.0, material=1,
         interaction_flags=game_data.ACTION_ACTIVATE,
         breakable_id=7, linked_reference=0x00108546))
+    cell.npcs.append(game_data.GameNpc(
+        form_id=0x0010D2A1, base_form_id=0x000E77E1,
+        flags=game_data.NPC_FLAG_FRIENDLY,
+        pos=(120.0, 240.0, 1000.0), yaw=0.75, health=50.0,
+        radius=16.0, height=72.0, name="Ringo"))
+    cell.npcs.append(game_data.GameNpc(
+        form_id=0x0010D2A2, base_form_id=0x000E77E2,
+        flags=game_data.NPC_FLAG_HOSTILE | game_data.NPC_FLAG_PERSISTENT,
+        pos=(-60.0, 80.0, 1002.0), yaw=-2.0, health=35.0,
+        radius=24.0, height=48.0, name="Coyote"))
     scene = game_data.GameScene(form_id=0x000DA726, grid_x=-18, grid_y=0,
                                 flags=game_data.SCENE_EXTERIOR |
                                 game_data.SCENE_HAS_WATER)
@@ -191,20 +201,37 @@ class G5mTests(unittest.TestCase):
         self.assertEqual(door_body.shape_type, game_data.SHAPE_SPHERE)
         self.assertEqual(door_body.breakable_id, 7)
         self.assertEqual(door_body.linked_reference, 0x00108546)
+        self.assertEqual(len(cell.npcs), 2)
+        npc = cell.npcs[0]
+        self.assertEqual(npc.form_id, 0x0010D2A1)
+        self.assertEqual(npc.base_form_id, 0x000E77E1)
+        self.assertEqual(npc.flags, game_data.NPC_FLAG_FRIENDLY)
+        self.assertEqual(npc.pos, (120.0, 240.0, 1000.0))
+        self.assertAlmostEqual(npc.yaw, 0.75)
+        self.assertAlmostEqual(npc.health, 50.0)
+        self.assertAlmostEqual(npc.radius, 16.0)
+        self.assertAlmostEqual(npc.height, 72.0)
+        self.assertEqual(npc.name, "Ringo")
+        hostile = cell.npcs[1]
+        self.assertEqual(hostile.flags,
+                         game_data.NPC_FLAG_HOSTILE |
+                         game_data.NPC_FLAG_PERSISTENT)
+        self.assertEqual(hostile.name, "Coyote")
 
     def test_version_two_still_reads(self):
-        """A v2 file has no dynamic section; the reader must accept it."""
+        """A v2 file has no dynamic or NPC section; the reader accepts it."""
         scene = make_scene()
         for cell in scene.cells:
             cell.dynamics = []
+            cell.npcs = []
         with tempfile.TemporaryDirectory() as td:
-            path = os.path.join(td, "v3.game")
+            path = os.path.join(td, "v4.game")
             game_data.write_g5m(path, [scene])
             with open(path, "rb") as f:
                 blob = bytearray(f.read())
-        # Strip the 4-byte dynamic count that sits before the trailing
-        # 6-float lod_aabb, then relabel the file as version 2.
-        blob = blob[:-28] + blob[-24:]
+        # Strip the 4-byte dynamic count and the 4-byte NPC count that sit
+        # before the trailing 6-float lod_aabb, then relabel as version 2.
+        blob = blob[:-32] + blob[-24:]
         blob[4:8] = (2).to_bytes(4, "little")
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "v2.game")
@@ -214,20 +241,78 @@ class G5mTests(unittest.TestCase):
         self.assertEqual(len(loaded), 1)
         cell = loaded[0].cells[0]
         self.assertEqual(cell.dynamics, [])
+        self.assertEqual(cell.npcs, [])
         self.assertEqual(len(cell.shapes), 1)
         self.assertEqual(loaded[0].lod_aabb, (-1.0, -2.0, -3.0, 4.0, 5.0, 6.0))
 
-    def test_bad_dynamic_count(self):
+    def test_version_three_still_reads(self):
+        """A v3 file has no NPC section; the reader must accept it."""
         scene = make_scene()
         for cell in scene.cells:
-            cell.dynamics = []
+            cell.npcs = []
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v4.game")
+            game_data.write_g5m(path, [scene])
+            with open(path, "rb") as f:
+                blob = bytearray(f.read())
+        # Strip the 4-byte NPC count that sits before the trailing lod_aabb.
+        blob = blob[:-28] + blob[-24:]
+        blob[4:8] = (3).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v3.game")
+            with open(path, "wb") as f:
+                f.write(blob)
+            loaded = game_data.read_g5m(path)
+        self.assertEqual(len(loaded), 1)
+        cell = loaded[0].cells[0]
+        self.assertEqual(cell.npcs, [])
+        self.assertEqual(len(cell.dynamics), 2)
+        self.assertEqual(len(cell.shapes), 1)
+
+    def test_bad_npc_count(self):
+        scene = make_scene()
+        for cell in scene.cells:
+            cell.npcs = []
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "bad.game")
             game_data.write_g5m(path, [scene])
             with open(path, "rb") as f:
                 blob = bytearray(f.read())
-        # The dynamic count is the u32 just before the trailing lod_aabb.
+        # The NPC count is the u32 just before the trailing lod_aabb.
         offset = len(blob) - 28
+        blob[offset:offset + 4] = (0xFFFFFFFF).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bad.game")
+            with open(path, "wb") as f:
+                f.write(blob)
+            with self.assertRaises(game_data.G5mError):
+                game_data.read_g5m(path)
+
+    def test_npc_name_is_bounded(self):
+        scene = make_scene()
+        scene.cells[0].npcs = [game_data.GameNpc(
+            form_id=0x0010D2A3, name="LONG" * 20)]
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "name.game")
+            game_data.write_g5m(path, [scene])
+            loaded = game_data.read_g5m(path)
+        name = loaded[0].cells[0].npcs[0].name
+        self.assertLessEqual(len(name), game_data.NPC_NAME_MAX - 1)
+        self.assertTrue(name.startswith("LONGLONG"))
+
+    def test_bad_dynamic_count(self):
+        scene = make_scene()
+        for cell in scene.cells:
+            cell.dynamics = []
+            cell.npcs = []
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bad.game")
+            game_data.write_g5m(path, [scene])
+            with open(path, "rb") as f:
+                blob = bytearray(f.read())
+        # The dynamic count is the u32 two words before the trailing
+        # lod_aabb (the NPC count follows it).
+        offset = len(blob) - 32
         blob[offset:offset + 4] = (0xFFFFFFFF).to_bytes(4, "little")
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "bad.game")

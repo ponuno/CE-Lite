@@ -76,6 +76,9 @@ typedef struct GameState
 
     PersistentObjectState dynamic_objects[SAVE_MAX_DYNAMIC_OBJECTS];
     int dynamic_object_count;
+
+    SaveNpcState npcs[SAVE_MAX_NPCS];
+    int npc_count;
 } GameState;
 
 typedef enum GameStateEvent
@@ -86,6 +89,7 @@ typedef enum GameStateEvent
     GAME_STATE_EVENT_QUESTS,
     GAME_STATE_EVENT_TIME,
     GAME_STATE_EVENT_DYNAMIC,
+    GAME_STATE_EVENT_NPC,
     GAME_STATE_EVENT_LOAD_COMMIT,
     GAME_STATE_EVENT_SAVE_WRITTEN,
     GAME_STATE_EVENT_SAVE_FAILED,
@@ -164,6 +168,12 @@ int game_state_collect_dynamic_objects(PersistentObjectState* out,
                                        int capacity);
 bool game_state_restore_dynamic_object(const PersistentObjectState* state);
 const PersistentObjectState* game_state_dynamic_find(u32 form_id);
+
+/* ---- placed actors ------------------------------------------------------- */
+
+void game_state_npc_clear(void);
+bool game_state_npc_set(const SaveNpcState* npc);
+const SaveNpcState* game_state_npc_find(u32 form_id);
 
 /* ---- events -------------------------------------------------------------- */
 
