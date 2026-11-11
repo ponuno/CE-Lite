@@ -211,8 +211,9 @@ def apply_recipe(recipe: dict, *, out_dir: str,
         write_json(change_log, os.path.join(out_dir, "change_log.json"))
     if validation is not None:
         write_json(validation, os.path.join(out_dir, "validation.json"))
-    write_json(runtime_index(recipe, report, payloads),
-               os.path.join(runtime_dir, "world.idx"))
+    if not os.path.isfile(os.path.join(runtime_dir, "world.idx")):
+        write_json(runtime_index(recipe, report, payloads),
+                   os.path.join(runtime_dir, "world.idx"))
 
     hashes = _payload_hashes(out_dir)
     payload_sha = _payload_sha(hashes)
