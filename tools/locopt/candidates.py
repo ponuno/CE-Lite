@@ -417,6 +417,48 @@ def _op_texture_lod(state: _State, cuts: list[dict], spec: dict) -> None:
                       "max_side": max_side})
 
 
+def _op_impostor(state: _State, cuts: list[dict], spec: dict) -> None:
+    ratio = as_float(spec.get("impostor"))
+    if ratio <= 0 or ratio >= 1:
+        return
+    groups: dict[str, list[dict]] = {}
+    for ref in _static_refs(state):
+        if ref.get("protected"):
+            continue
+        text = (str(ref.get("model") or "") + " " + str(ref.get("edid") or "")) \
+            .lower()
+        if not any(word in text for word in
+                   ("tree", "foliage", "leaf", "plant", "bush")):
+            continue
+        groups.setdefault(str(ref.get("cell")), []).append(ref)
+    for cell_edid in sorted(groups):
+        refs = sorted(groups[cell_edid], key=lambda item: item["ref"])
+        before = {key: 0 for key in _METRIC_KEYS}
+        before["refs"] = len(refs)
+        for ref in refs:
+            counts = state.ref_counts(ref)
+            for key in ("triangles", "vertices", "draw_calls",
+                        "collision_triangles", "stream_bytes"):
+                before[key] += counts[key]
+        after = {key: 0 for key in _METRIC_KEYS}
+        after["refs"] = 0
+        # One crossed-quad impostor per cell, one material batch.
+        after["triangles"] = 4
+        after["vertices"] = 8
+        after["draw_calls"] = 1
+        after["collision_triangles"] = 0
+        after["stream_bytes"] = 0
+        for ref in refs:
+            state.active.discard(ref["ref"])
+        _cut(state, cuts, "impostor",
+             {"cell": cell_edid, "refs": [ref["ref"] for ref in refs],
+              "ref_count": len(refs)},
+             before, after,
+             "distant foliage replaced by a crossed-billboard impostor",
+             [f"location_report.json#cells/{cell_edid}"],
+             details={"ratio": ratio})
+
+
 def _op_atlas_textures(state: _State, cuts: list[dict], spec: dict) -> None:
     max_side = as_int(spec.get("atlas_textures"))
     if max_side <= 0:
@@ -547,6 +589,10 @@ def _plan_operations(spec: dict, budget: dict) -> list[dict]:
         operations.append({"type": "merge_batches",
                            "parameters": {"mesh_bin": as_int(
                                spec.get("mesh_bin"))}})
+    if as_float(spec.get("impostor")) > 0:
+        operations.append({"type": "impostor",
+                           "parameters": {"ratio": as_float(
+                               spec.get("impostor"))}})
     if as_int(spec.get("atlas_textures")) > 0:
         operations.append({"type": "atlas_textures",
                            "parameters": {"max_side": as_int(
@@ -590,6 +636,7 @@ def apply_plan(graph: LocationGraph, spec: dict, *, budget: dict,
     _op_hlod(state, cuts, spec)
     _op_decimate(state, cuts, spec)
     _op_merge_batches(state, cuts, spec)
+    _op_impostor(state, cuts, spec)
     _op_atlas_textures(state, cuts, spec)
     _op_texture_lod(state, cuts, spec)
     _op_remove_hidden(state, cuts, spec)

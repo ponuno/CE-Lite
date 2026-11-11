@@ -51,8 +51,7 @@ class SessionStore:
             graph_path = os.path.join(self.root, "location_graph.json")
             if os.path.isfile(graph_path):
                 self._synthesize_state()
-            elif fixture or not os.path.isdir(self.root) or not os.listdir(
-                    self.root):
+            elif fixture:
                 os.makedirs(self.root, exist_ok=True)
                 build_session(self.root)
             else:

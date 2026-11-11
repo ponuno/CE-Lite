@@ -42,7 +42,7 @@
 - **P14 fixture end-to-end** — synthetic Goodsprings 3×3 session, 5 candidates,
   selected `c002`, 37 cuts across 5 operations, budget pass, renders, hardware +
   estimated snapshots, mock AI decision/comments, applied pack, passing verify.
-- **P16 docs/tests** — 111 new locopt tests; docs and READMEs.
+- **P16 docs/tests** — 112 new locopt tests; docs and READMEs.
 
 ## Fixture
 
@@ -70,7 +70,7 @@ No game data, absolute game paths or API keys are used.
 
 | Command | Result |
 |---|---|
-| `py -3.13 -B -m unittest discover -s tools/locopt/tests` | **85 passed** |
+| `py -3.13 -B -m unittest discover -s tools/locopt/tests` | **86 passed** |
 | `py -3.13 -B -m unittest discover -s tools/locopt/gui/tests` | **26 passed** |
 | `py -3.13 -B -m unittest discover -s tools/niflod/tests` | 90 passed |
 | `py -3.13 -B -m unittest discover -s tools/niflod/texture/tests` | 19 passed |

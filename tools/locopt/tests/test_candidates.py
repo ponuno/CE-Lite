@@ -117,6 +117,38 @@ class CandidateTests(unittest.TestCase):
             self.assertLessEqual(cut["details"]["new_width"], 256)
             self.assertLessEqual(cut["details"]["new_height"], 256)
 
+    def test_impostor_operation(self):
+        from locopt.location_graph import build_synthetic_graph
+        graph = build_synthetic_graph({
+            "location": "Grove",
+            "kind": "cell",
+            "cells": [{
+                "edid": "Grove", "gx": -1, "gy": 0, "refs": [
+                    {"ref": "0x00001001", "base": "0x00002001",
+                     "signature": "STAT", "edid": "TreeA",
+                     "model": "meshes/treea.nif"},
+                    {"ref": "0x00001002", "base": "0x00002002",
+                     "signature": "STAT", "edid": "TreeB",
+                     "model": "meshes/treeb.nif"},
+                ]}],
+            "models": {
+                "meshes/treea.nif": {"triangles": 1000, "vertices": 600,
+                                     "materials": 1},
+                "meshes/treeb.nif": {"triangles": 1200, "vertices": 700,
+                                     "materials": 1},
+            },
+        })
+        budget = {"target_fps": 20, "frame_ms": 50.0, "triangles": 150000,
+                  "draw_calls": 250, "texture_vram": 4194304,
+                  "stream_bytes": 4000000, "actors": 12, "lights": 0}
+        result = candidates_mod.apply_plan(
+            graph, {"id": "c900", "name": "impostor", "impostor": 0.2},
+            budget=budget)
+        self.assertEqual(result["cuts_total"], 1)
+        self.assertEqual(result["by_operation"], {"impostor": 1})
+        self.assertEqual(result["after"]["triangles"], 4)
+        self.assertEqual(result["reconcile"], {})
+
     def _fixture_candidate(self):
         spec = next(item for item in candidates_mod.CANDIDATE_GRID
                     if item["id"] == "c002")
