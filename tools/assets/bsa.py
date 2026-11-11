@@ -125,6 +125,9 @@ class Bsa:
             if not self.flags & FLAG_FOLDERS or not self.flags & FLAG_FILES:
                 raise BsaError(f"{path}: archive has no folder or file table")
             self._read_tables(f)
+        self._index: dict[str, Entry] = {
+            normalize(entry.path): entry for entry in self.entries
+        }
 
     def _read_header(self, f) -> None:
         raw = f.read(HEADER.size)
@@ -207,11 +210,7 @@ class Bsa:
             ))
 
     def find(self, inner_path: str) -> Entry | None:
-        wanted = normalize(inner_path)
-        for e in self.entries:
-            if normalize(e.path) == wanted:
-                return e
-        return None
+        return self._index.get(normalize(inner_path))
 
     def glob(self, pattern: str) -> list[Entry]:
         pat = normalize(pattern)
@@ -256,6 +255,28 @@ class Bsa:
                     file=sys.stderr,
                 )
         return data
+
+
+_ARCHIVE_CACHE: dict[str, "Bsa"] = {}
+
+
+def open_cached(path: str) -> "Bsa":
+    """Return a shared read-only :class:`Bsa` for ``path``.
+
+    ``Bsa`` parses the whole folder/file table in its constructor and
+    ``read()`` re-opens the file per call, so one instance per archive is
+    safe to share and avoids re-parsing the table for every entry.
+    """
+    key = os.path.abspath(path)
+    archive = _ARCHIVE_CACHE.get(key)
+    if archive is None:
+        archive = Bsa(key)
+        _ARCHIVE_CACHE[key] = archive
+    return archive
+
+
+def clear_archive_cache() -> None:
+    _ARCHIVE_CACHE.clear()
 
 
 def _iter_archives(game_dir: str):

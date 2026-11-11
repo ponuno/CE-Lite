@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
 
 import convert_cell
 import convert_textures
+import dynamic_objects
 import esm as esm_mod
 import f3m
 import game_data
@@ -419,7 +420,8 @@ def append_collision_shapes(game_cell, ref, shapes) -> None:
 def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                      spawn_yaw: float, lod_meshes, no_doors: bool = False,
                      game=None, no_collision: bool = False,
-                     center=None, radius: float = 0.0):
+                     center=None, radius: float = 0.0,
+                     no_dynamic: bool = False, dynamic_stats: dict | None = None):
     """Build the G5M scene that mirrors the converted F3M cells."""
     cells = []
     cell_index = {item["cell"].form_id: index
@@ -446,7 +448,7 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
         cells.append(game_cell)
         game_cells_by_grid[(gx, gy)] = game_cell
 
-        if no_collision or game is None:
+        if game is None:
             continue
         used_models = {(m.get("model") or "").replace("\\", "/").lower()
                        for m in item["report"].get("models", [])}
@@ -484,7 +486,14 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                 model_shapes[model_key] = shapes
             if not shapes:
                 continue
-            append_collision_shapes(game_cell, ref, shapes)
+            if not no_collision:
+                append_collision_shapes(game_cell, ref, shapes)
+            if not no_dynamic:
+                dynamic_objects.append_dynamic(
+                    game_cell, ref, form, shapes,
+                    convert_cell.ref_matrix(ref),
+                    persistent=bool(ref.flags & 0x400),
+                    stats=dynamic_stats)
 
     if not no_doors:
         # Doors are often persistent references: their REFR lives in a
@@ -524,6 +533,9 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                 dest_pos=(ref.teleport.x, ref.teleport.y, ref.teleport.z),
                 dest_yaw=ref.teleport.rz,
             ))
+        if not no_dynamic:
+            for game_cell in cells:
+                dynamic_objects.append_door_bodies(game_cell, dynamic_stats)
 
     flags = (game_data.SCENE_INTERIOR
              if converted and all(item["cell"].is_interior
@@ -640,7 +652,7 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
         gscene = build_game_scene(
             esm, [item], None, spawn_pos, spawn_yaw, [],
             no_doors=args.no_doors, game=game_files,
-            no_collision=args.no_collision)
+            no_collision=args.no_collision, no_dynamic=args.no_dynamic)
         game_data.write_g5m(game_path, [gscene])
         game_report = {
             "enabled": True,
@@ -651,13 +663,15 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
             "shapes": sum(len(c.shapes) for c in gscene.cells),
             "triangles": sum(len(s.indices) // 3
                              for c in gscene.cells for s in c.shapes),
+            "dynamic": sum(len(c.dynamics) for c in gscene.cells),
             "spawn": [round(v, 3) for v in gscene.spawn],
             "spawn_yaw": round(gscene.spawn_yaw, 6),
         }
         print(f"wrote {game_path}: {game_report['bytes']} bytes, "
               f"{game_report['cells']} cells, {game_report['doors']} doors, "
               f"{game_report['shapes']} shapes, "
-              f"{game_report['triangles']} collision triangles")
+              f"{game_report['triangles']} collision triangles, "
+              f"{game_report['dynamic']} dynamic")
     else:
         print("game data: skipped (use --game-data)")
 
@@ -758,6 +772,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not write REFR.XTEL door links into area.game")
     ap.add_argument("--no-collision", action="store_true",
                     help="do not extract bhk collision shapes into area.game")
+    ap.add_argument("--no-dynamic", action="store_true",
+                    help="do not extract G5M v3 dynamic physics objects")
     ap.add_argument("--lod-rings", type=int, default=1,
                     help="LOD block rings around the selected cells (default 1)")
     ap.add_argument("--lod-max-blocks", type=int, default=24,
@@ -1001,12 +1017,15 @@ def main(argv: list[str] | None = None) -> int:
 
     game_report = {"enabled": False}
     if args.game_data:
+        dynamic_stats: dict = {}
         scene = build_game_scene(esm, converted, world_id, spawn_pos,
                                  spawn_yaw, lod_meshes,
                                  no_doors=args.no_doors,
                                  game=game_files,
                                  no_collision=args.no_collision,
-                                 center=(cx, cy), radius=args.radius)
+                                 center=(cx, cy), radius=args.radius,
+                                 no_dynamic=args.no_dynamic,
+                                 dynamic_stats=dynamic_stats)
         game_data.write_g5m(game_path, [scene])
         game_report = {
             "enabled": True,
@@ -1018,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
             "triangles": sum(len(shape.indices) // 3
                              for cell in scene.cells
                              for shape in cell.shapes),
+            "dynamic": sum(len(cell.dynamics) for cell in scene.cells),
             "spawn": [round(v, 3) for v in scene.spawn],
             "spawn_yaw": round(scene.spawn_yaw, 6),
         }
@@ -1025,6 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{game_report['cells']} cells, {game_report['doors']} doors, "
               f"{game_report['shapes']} shapes, "
               f"{game_report['triangles']} collision triangles, "
+              f"{game_report['dynamic']} dynamic, "
               f"spawn {game_report['spawn']} yaw {game_report['spawn_yaw']:.3f}")
     else:
         print("game data: skipped (use --game-data for stage 5)")

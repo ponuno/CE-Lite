@@ -43,6 +43,8 @@ These are the canonical checks from the project plan and CI.
 python -B -m unittest discover -s tools/assets
 py -3.13 -B -m unittest discover -s tools/niflod/tests
 py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
+py -3.13 -B -m unittest discover -s tools/converter/tests
+py -3.13 -B -m unittest discover -s tools/author/tests
 git diff --check
 ```
 
@@ -78,13 +80,16 @@ Select-String nl-tests.txt -Pattern '^Ran |^OK|^FAILED'
 | `tools/assets/test_assets.py` | ESM/NIF/BSA/DDS/F3M basics |
 | `tools/assets/test_cell.py` | Cell conversion |
 | `tools/assets/test_esm.py` | ESM parsing |
-| `tools/assets/test_game_data.py` | G5M round-trip |
+| `tools/assets/test_game_data.py` | G5M round-trip, v2/v3 compatibility, dynamic records |
+| `tools/assets/test_dynamic_objects.py` | Dynamic-object extraction: quaternions, box bodies, mass, materials, doors |
 | `tools/assets/test_terrain_bake.py` | Terrain compositing |
 | `tools/assets/test_trim_esm.py` | Test-ESM trimming |
 | `tools/assets/test_world_convert.py` | World conversion |
 | `tools/assets/test_world_index.py` | W5M1 round-trip |
 | `tools/niflod/tests/` | NIF import/export, LOD, runtime LOD, orchestrator, effects, skinning, assets |
 | `tools/niflod/texture/tests/` | Texture import, resize, mips, DDS, atlas, recipes, metrics |
+| `tools/converter/tests/` | VFS resolution, recipe packs, planning, build, validate/verify |
+| `tools/author/tests/` | Contracts, evidence, candidates, providers, sessions, recipes, engine, review, CLI, fixture suite |
 | `platform/test/test_plat.c` | Platform layer (host, ASan/UBSan) |
 | `platform/fnvload/tools/test_*.py` | Trap/tool unit tests |
 | `tools/dataextract/test/run_test.sh` | Extraction fixture test (Linux shell) |
@@ -203,6 +208,34 @@ hardware result is `platform/results/plattest-new3ds-2026-11-06.txt`:
 
 Do not claim host tests passed if the compiler is unavailable. Report exactly
 what was skipped.
+
+### 4.1 Runtime host suites (`platform/fnvload/tests`)
+
+The runtime modules that do not need libctru are built and tested on the host
+with the MSYS2 UCRT64 gcc. It is not on `PATH` by default:
+
+```bash
+export PATH="/c/msys64/ucrt64/bin:$PATH"
+make -C platform/fnvload/tests run
+```
+
+`make run` builds and runs all four suites:
+
+| Suite | Covers | Latest result |
+|---|---|---|
+| `test_pipboy` | Pip-Boy state, tabs, notifications, inventory | 152 checks, 0 failed |
+| `test_top_ui` | Top-screen HUD, crosshair, prompts, markers, dialogue | 146 checks, 0 failed |
+| `test_physics` | Shapes, quaternions, state machine, broadphase, solver, world step, sleep, interaction, projectiles, save | 174 checks, 0 failed |
+| `test_save` | CES1 header/sections, CRC, truncation, slots, atomic replace, hooks, dynamic bridge | see `make run` output |
+
+The save suite uses a temporary `platform/fnvload/tests/save_test_out/`
+directory as the slot root, so it never touches the game data folder or a real
+SD-card save. See `docs/SAVE.md`.
+
+The physics core is platform-neutral on purpose: it includes `pipboy_types.h`
+rather than `<3ds.h>` and reaches static world collision through the
+`PhysicsWorldQuery` callback, so the whole simulation runs on the host. See
+`docs/PHYSICS.md`.
 
 ---
 
@@ -412,6 +445,23 @@ failed checks, `validate_exported` carries errors for import/reimport failures,
 and the model viewer renders an Errors section. A failed report never presents
 "No warnings." as its only diagnostic.
 
+### 7.7 Authoring tool (`ce-author`)
+
+```powershell
+py -3.13 tools/author/ce_author.py init build/session extracted/
+py -3.13 tools/author/ce_author.py analyze build/session --no-ai
+py -3.13 tools/author/ce_author.py review build/session --open
+py -3.13 tools/author/ce_author.py approve build/session <asset-id> --actor me
+py -3.13 tools/author/ce_author.py export-recipes build/session `
+    --out build/recipe-pack --name ce-lite-fnv --version 1
+py -3.13 tools/author/ce_author.py verify build/recipe-pack
+py -3.13 tools/author/ce_author.py fixtures .tmp/author-fixtures --suite
+```
+
+Canonical contract: `docs/AUTHOR.md`. The fixture suite is the gate before any
+canary or base-game run. It generates synthetic NIF/DDS/PNG/BSA/MO2 fixtures
+and requires no game files.
+
 ---
 
 ## 8. CI
@@ -425,9 +475,10 @@ and the model viewer renders an Errors section. A failed report never presents
 5. `python -B -m unittest discover -s tools/niflod/tests -v`;
 6. `python -B -m unittest discover -s tools/niflod/texture/tests -v`;
 7. `python -B -m unittest discover -s tools/converter/tests -v`;
-8. `git diff --check`;
-9. separate line-ending check:
-   `python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter docs`.
+8. `python -B -m unittest discover -s tools/author/tests -v`;
+9. `git diff --check`;
+10. separate line-ending check:
+   `python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter tools/author docs`.
 
 CI does not build the 3DS binary and does not run an emulator. Phase 10 will
 extend it without making 3DS builds mandatory when devkitPro is unavailable.
@@ -551,6 +602,8 @@ Minimum gate for any runtime change:
 python -B -m unittest discover -s tools/assets
 py -3.13 -B -m unittest discover -s tools/niflod/tests
 py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
+py -3.13 -B -m unittest discover -s tools/converter/tests
+py -3.13 -B -m unittest discover -s tools/author/tests
 git diff --check
 ```
 

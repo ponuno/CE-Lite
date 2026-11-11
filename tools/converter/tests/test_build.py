@@ -73,6 +73,35 @@ class BuildTests(unittest.TestCase):
         verified = verify_build(build)
         self.assertEqual(verified["status"], "passed", verified)
 
+    def test_fallback_recipes_reapply_byte_identical(self):
+        # A model with no approved recipe goes through the safe fallback;
+        # the generated fallback recipe must store the full optimizer
+        # settings, otherwise verify reports "reapplied output hash differs".
+        empty_pack = support.write_pack(os.path.join(self.root, "empty-pack"))
+        result = run_build(
+            self.files["data"], recipes=empty_pack,
+            out_root=os.path.join(self.root, "fallback-build"),
+            profile="safe")
+        self.assertIn(result["status"], ("passed", "needs_review"))
+        used = json.load(open(os.path.join(
+            result["out"], "recipes_used.json"), encoding="utf-8"))
+        fallback_entries = [e for e in used.get("entries", [])
+                            if e.get("kind") == "model"]
+        self.assertTrue(fallback_entries)
+        for entry in fallback_entries:
+            recipe_rel = entry["recipe"]
+            recipe = json.load(open(os.path.join(
+                result["out"], *recipe_rel.split("/")), encoding="utf-8"))
+            for op in recipe.get("operations", []):
+                if op.get("type") == "simplify":
+                    settings = op.get("settings") or {}
+                    self.assertIn("silhouette_weight", settings,
+                                  "fallback recipe must store full settings")
+        verified = verify_build(result["out"])
+        hash_errors = [e for e in verified.get("errors", [])
+                       if "reapplied output hash differs" in e]
+        self.assertEqual(hash_errors, [], verified.get("errors"))
+
     def test_dry_run_writes_nothing(self):
         root = os.path.join(self.root, "build")
         result = run_build(self.files["data"], recipes=self.recipes,

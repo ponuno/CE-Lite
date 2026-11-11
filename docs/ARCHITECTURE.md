@@ -6,6 +6,8 @@ migrate toward. It does not describe features that are only planned.
 
 Related documents:
 
+- `docs/PHYSICS.md` — dynamic-object physics: modules, step order, converter
+  rules and game-loop wiring.
 - `docs/REPOSITORY-MAP.md` — where every current file lives.
 - `docs/BUILD-AND-TEST.md` — how to build and test the current baseline.
 - Historical/handoff notes: `docs/CONTEXT.md`, `docs/NIFLOD.md`,
@@ -149,7 +151,8 @@ working: `renderonly.txt`, `gameonly.txt`, `worldonly.txt`, `play.txt`,
 | `world.c/.h` | W5M1 index, per-cell ring, incremental load, prefetch, LOD slots, world draw order | `streaming/` |
 | `stream.c/.h` | Camera ring for monolithic F3M2 areas | `streaming/` |
 | `game_data.c/.h` | G5M1 reader, terrain, doors, static shapes | `runtime/` or `streaming/` |
-| `collision.c/.h` | Terrain height, capsule vs static shapes, floor resolution | `collision/` |
+| `collision.c/.h` | Terrain height, capsule vs static shapes, floor resolution, `collision_physics_query()` static-world adapter | `collision/` |
+| `physics*.c/.h` | Dynamic-object physics: shapes, events, body pool, broadphase, solver, world step, interaction, projectiles, save, debug draw | `physics/` |
 | `player.c/.h` | Capsule player, input, gravity, fixed-step motion | `player/` |
 | `interact.c/.h` | Door ray/AABB, prompt selection | `player/` or `runtime/` |
 | `hud.c/.h` | Bottom-screen debug HUD | `hud/` |
@@ -214,6 +217,9 @@ the public `render_f3m.h` interface and the emitted GPU commands stay the same.
 - Capsule radius 28, standing height 128, crouched 72, eye 108/64.
 - Fixed 60 Hz step; gravity and slide; door bboxes excluded from collision.
 - Door interaction: 128-unit ray, AABB test, prompt, fade, scene switch.
+- Dynamic bodies (`physics*.c`) run on the same 60 Hz step. They are
+  platform-neutral and reach static collision only through
+  `collision_physics_query()`. See `docs/PHYSICS.md`.
 - This is a vertical slice, not a complete game.
 
 ---
@@ -305,7 +311,7 @@ All formats are little-endian. Field-by-field contracts live in
 |---|---|---|---|---|
 | F3M1 | `F3M1` | 5 written; 1–5 read | One static cell/scene of meshes | v1 has 8-float vertices; v3 adds alpha-blend flag; v4 packs normals/tangents; v5 quantizes positions to int16 |
 | F3M2 | `F3M2` | 5 | Container of named cells for streaming/debug viewer | Same mesh encoding; per-cell header |
-| G5M1 | `G5M1` | 2 | Terrain, spawn, doors, static collision sidecar | v2 adds world AABB per static shape |
+| G5M1 | `G5M1` | 3 written; 2–3 read | Terrain, spawn, doors, static collision, dynamic objects | v2 adds world AABB per static shape; v3 adds the per-cell dynamic-object section |
 | W5M1 | `W5M1` | 1 | World grid, cell/LOD bounds, spawn, texture/cell/LOD roots | File names derived from grid; no offsets |
 | `.t3x` | tex3ds | — | ETC1/ETC1A4 diffuse, RGB8 normal maps | VRAM strongly preferred; compressed sampling from linear is not a supported hardware path |
 | DDS output | DDS | — | BC1/BC2/BC3/BC5 or uncompressed RGBA | Format defaults to source unless a recipe/profile allows otherwise |
@@ -455,7 +461,8 @@ Gates:
 | LOD runtime | Tools export policy; runtime does not consume it | Fixed distance heuristics only |
 | HLOD/impostors | Offline tools exist | No runtime shader/support |
 | Culling | Cell + mesh frustum + distance | No occlusion/portal/PVS |
-| Collision | Terrain + static bhk primitives | No dynamic bodies, no MOPP rebuild |
+| Collision | Terrain + static bhk primitives | No MOPP rebuild |
+| Dynamic physics | Box/sphere/capsule bodies, 64 max, one save file | No ragdolls/vehicles/cloth; convex hulls approximated as boxes; one static mesh per query |
 | Player slice | Movement, doors, HUD | No full game loop, inventory, scripts |
 | Skinning | Read-only analysis + policy | No skin-aware decimation |
 | Weather/water | Fixed clear-day sky + simple water | No WTHR/NNAM |

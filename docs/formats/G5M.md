@@ -1,15 +1,15 @@
 # G5M1 game-data sidecar format
 
-Status: canonical contract for version 2.
+Status: canonical contract for version 3.
 
 - Producer/reader: `tools/assets/game_data.py`.
 - Runtime reader: `platform/fnvload/game_data.c`.
 - Purpose: data the renderer does not store: terrain heights, spawn, door
-  links and static collision shapes.
+  links, static collision shapes and dynamic physics objects.
 - Endianness: little-endian.
 - Alignment: none; fields are written and read sequentially with no padding.
-- Variability: variable-length door/shape arrays and terrain grids.
-- Strings: none in G5M1 v2.
+- Variability: variable-length door/shape/dynamic arrays and terrain grids.
+- Strings: none in G5M1.
 
 ---
 
@@ -18,7 +18,7 @@ Status: canonical contract for version 2.
 | Type | Field | Notes |
 |---|---|---|
 | `char[4]` | magic | `G5M1` |
-| `u32` | version | must be 2 |
+| `u32` | version | 3 when written; readers accept 2 and 3 |
 | `u32` | scene_count | current reader limit: 64 |
 
 Then `scene_count` scene records.
@@ -68,13 +68,19 @@ After all cells:
 | `u32` | flags | cell flags |
 | `f32[1089]` | terrain | 33×33 world-space Z, row-major `y*33 + x` |
 | `u32` | door_count | current reader limit: 65536 |
-| door records | | see below |
-| `u32` | shape_count | no explicit reader limit beyond file size |
-| shape records | | see below |
+| door records | | see section 4 |
+| `u32` | shape_count | current reader limit: 65536 |
+| shape records | | see section 5 |
+| `u32` | dynamic_count | **v3 only**; current reader limit: 65536 |
+| dynamic records | | **v3 only**; see section 6 |
 
-Terrain is always present in v2. A cell without LAND data must still write the
-grid (the converter uses a flat/zero or fallback grid) and clear
+Terrain is always present. A cell without LAND data must still write the grid
+(the converter uses a flat/zero or fallback grid) and clear
 `CELL_HAS_TERRAIN`.
+
+The dynamic section is the only difference between v2 and v3. A v2 file ends
+the cell record after the last shape; a v3 file always writes `dynamic_count`,
+even when it is zero.
 
 ### 3.1 Cell flags
 
@@ -142,19 +148,103 @@ vertices still have a valid `dims`/`bounds` for primitives.
 
 ---
 
-## 6. Error handling
+## 6. Dynamic object record (v3)
+
+`DYNAMIC_RECORD`, `<IIIII 3f 4f 8f f f f IIII`, 108 bytes.
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | form_id | REFR form ID; unique within the cell |
+| `u32` | base_form_id | base object form ID |
+| `u32` | flags | `FLAG_*` bits, see 6.2 |
+| `u32` | body_type | `BODY_*`, see 6.1 |
+| `u32` | shape_type | same values as 5.1 |
+| `f32[3]` | position | world-space centre of mass |
+| `f32[4]` | rotation | quaternion `x, y, z, w` |
+| `f32[8]` | shape_data | shape parameters, see 6.3 |
+| `f32` | mass | kg-equivalent; 0 for static/kinematic |
+| `f32` | friction | 0..1 |
+| `f32` | restitution | 0..1 |
+| `u32` | material | material class index, 0 = default |
+| `u32` | interaction_flags | `ACTION_*` bits, see 6.4 |
+| `u32` | breakable_id | 0 = not breakable, else a breakable group ID |
+| `u32` | linked_reference | form ID this body drives (door leaf, breakable) |
+
+### 6.1 Body types
+
+| Value | Name | Meaning |
+|---:|---|---|
+| 0 | `BODY_STATIC` | never moves; solver treats as immovable |
+| 1 | `BODY_DYNAMIC` | full rigid body |
+| 2 | `BODY_KINEMATIC` | moved by script/door logic, pushes dynamics |
+| 3 | `BODY_TRIGGER` | no collision response, fires events |
+| 4 | `BODY_PROJECTILE` | swept-sphere integration |
+
+### 6.2 Body flags
+
+| Bit | Name | Meaning |
+|---:|---|---|
+| 0x0001 | `FLAG_PICKUP` | can be taken into the inventory |
+| 0x0002 | `FLAG_PUSH` | responds to the player push action |
+| 0x0004 | `FLAG_THROW` | can be thrown |
+| 0x0008 | `FLAG_ACTIVATE` | responds to the activate action |
+| 0x0010 | `FLAG_BREAKABLE` | participates in breakables |
+| 0x0020 | `FLAG_PERSISTENT` | always streamed with the cell |
+| 0x0040 | `FLAG_NO_PLAYER_COLLIDE` | excluded from player collision |
+| 0x0080 | `FLAG_APPROXIMATED` | shape is a bounding-box approximation |
+| 0x0100 | `FLAG_LOCKED` | door is locked |
+| 0x0200 | `FLAG_DOOR` | body is a door leaf |
+| 0x0400 | `FLAG_TRIGGER` | body is a trigger volume |
+
+`0x0800` (`PHYSICS_FLAG_HELD`) is runtime-only and never written to disk.
+
+### 6.3 `shape_data` layout
+
+| Index | Box | Sphere | Capsule | Convex / mesh |
+|---|---|---|---|---|
+| 0 | half x | radius | radius | unused |
+| 1 | half y | unused | half height | unused |
+| 2 | half z | unused | unused | unused |
+| 3..7 | unused | unused | unused | unused |
+
+Unused slots are written as 0.0. Convex and triangle-mesh dynamic bodies are
+not supported in v3: the converter must emit a box or sphere and set
+`FLAG_APPROXIMATED`. The runtime rejects a dynamic record whose `shape_type`
+is 4 or 5.
+
+### 6.4 Interaction flags
+
+| Bit | Name |
+|---:|---|
+| 0x01 | `ACTION_PUSH` |
+| 0x02 | `ACTION_PICKUP` |
+| 0x04 | `ACTION_DROP` |
+| 0x08 | `ACTION_THROW` |
+| 0x10 | `ACTION_ACTIVATE` |
+| 0x20 | `ACTION_OPEN` |
+| 0x40 | `ACTION_TRIGGER` |
+| 0x80 | `ACTION_DAMAGE` |
+
+---
+
+## 7. Error handling
 
 | Condition | Required behavior |
 |---|---|
 | Not `G5M1` | reject: "not a G5M1 file" |
-| Version != 2 | reject and name the version |
+| Version not in {2, 3} | reject and name the version |
 | `scene_count > 64` | reject |
 | `cell_count > 4096` | reject |
 | `door_count > 65536` | reject |
+| `shape_count > 65536` | reject |
+| `dynamic_count > 65536` | reject |
 | Truncated fixed/array data | reject and report the offset |
 | `shape.vertex_count * 3` not matching bytes | reject |
 | Door destination index out of range | keep the door, mark the link unusable |
 | Missing terrain flag | use the stored grid only if the flag is set; otherwise fall back |
+| Dynamic `shape_type` 4 or 5 | coerce to a box and set `FLAG_APPROXIMATED` |
+| Dynamic `body_type > 4` | coerce to `BODY_DYNAMIC` |
+| Dynamic `mass <= 0` on a `BODY_DYNAMIC` | clamp to 1.0 and warn |
 
 The Python reader rejects invalid counts and truncation. The runtime reader
 must not read past the file buffer and must fail the scene load rather than
@@ -162,10 +252,15 @@ continuing with partially initialized arrays.
 
 ---
 
-## 7. Compatibility rules
+## 8. Compatibility rules
 
-- v2 is the only version the current Python and runtime readers accept.
+- Writers always emit version 3. Readers accept 2 and 3.
+- A v2 file has no dynamic section; the runtime loads it with zero dynamic
+  bodies and the cell behaves exactly as before.
 - v1 files are not silently upgraded; a migration must be explicit.
 - Adding a field requires a version bump.
 - Shape type values are append-only.
 - Scene/cell flags are append-only bit assignments.
+- Body types, body flags and interaction flags are append-only and must stay
+  in sync with `platform/fnvload/physics_objects.h` and
+  `platform/fnvload/physics_interaction.h`.

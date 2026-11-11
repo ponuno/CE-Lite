@@ -208,3 +208,27 @@ Hard invariants:
   include them.
 - Adding a required field requires a `recipe_version` bump and a migration
   note.
+
+## 10. Authoring state and provenance
+
+Recipes created by `ce-author` add two optional top-level fields:
+
+| Field | Meaning |
+|---|---|
+| `state` | authoring state: `generated`, `validated`, `needs_review`, `approved` or `failed` |
+| `authoring` | provenance block |
+| `candidate_id` | selected deterministic candidate |
+| `protected_regions` | semantic region constraints |
+| `deterministic_reapply` | result of re-applying the recipe from source |
+
+`state` is stricter than `review.status`: `validated` means deterministic checks
+passed but human approval is still required. `review.status` remains the
+converter-facing approval flag (`approved` only after explicit approval).
+
+The `authoring` block records source and normalized hashes, target, profile,
+category, candidate id, evidence hash, protected regions, the advisory AI
+decision and the AI provider/model/prompt/request/response hashes. It must not
+contain absolute paths.
+
+Readers that do not know these fields ignore them; the converter still selects
+recipes by `source_sha256`, kind and `review.status == "approved"`.

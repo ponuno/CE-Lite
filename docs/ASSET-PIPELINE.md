@@ -12,8 +12,12 @@ Implementation:
 - `tools/niflod/` — NIF/texture optimization, metrics, validation, recipes.
 - `tools/niflod/recipe_schema.py` — shared portable recipe contract.
 - `tools/converter/` — VFS resolver, recipe-pack selection, transactional build.
+- `tools/author/` — deterministic evidence, candidate gates, provider-neutral AI
+  adapter, resumable sessions, review/approval and portable pack export.
 - `docs/formats/` — binary and recipe format contracts.
 - `docs/CONVERTER.md` — converter CLI, overlay and fallback-profile contract.
+- `docs/AUTHOR.md` — authoring loop, request/response contracts and provider
+  boundary.
 
 ---
 
@@ -210,6 +214,13 @@ Report invariants:
 ## 4. Current command surface
 
 ```powershell
+# authoring: sessions, evidence, candidates, review, approved pack
+py -3.13 tools/author/ce_author.py init build/session extracted/
+py -3.13 tools/author/ce_author.py analyze build/session --no-ai
+py -3.13 tools/author/ce_author.py review build/session --open
+py -3.13 tools/author/ce_author.py export-recipes build/session `
+    --out build/recipe-pack --name ce-lite-fnv --version 1
+
 # scan/profile/candidates
 py -3.13 tools/niflod/asset_tool_entry.py scan extracted/ --out build/asset_graph.json
 py -3.13 tools/niflod/asset_tool_entry.py profile --graph build/asset_graph.json --out build/profile.json

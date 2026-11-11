@@ -36,6 +36,27 @@ def make_scene():
         bounds=(-32.0, -32.0, -64.0, 32.0, 32.0, 64.0),
         vertices=[0.0, 0.0, 0.0],
         indices=[0, 0, 0]))
+    cell.dynamics.append(game_data.GameDynamic(
+        form_id=0x0010C1D2, base_form_id=0x0001F96A,
+        flags=game_data.FLAG_PICKUP | game_data.FLAG_PUSH,
+        body_type=game_data.BODY_DYNAMIC,
+        shape_type=game_data.SHAPE_BOX,
+        position=(100.0, 200.0, 1000.0),
+        rotation=(0.0, 0.0, 0.3826834, 0.9238795),
+        shape_data=(8.0, 8.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        mass=12.5, friction=0.55, restitution=0.2, material=3,
+        interaction_flags=game_data.ACTION_PICKUP | game_data.ACTION_THROW,
+        breakable_id=0, linked_reference=0x0010C1D2))
+    cell.dynamics.append(game_data.GameDynamic(
+        form_id=0x0010C1D3, base_form_id=0x0001F96B,
+        flags=game_data.FLAG_DOOR | game_data.FLAG_LOCKED,
+        body_type=game_data.BODY_KINEMATIC,
+        shape_type=game_data.SHAPE_SPHERE,
+        position=(-5.0, 7.5, 1002.0),
+        shape_data=(6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        mass=0.0, friction=0.9, restitution=0.0, material=1,
+        interaction_flags=game_data.ACTION_ACTIVATE,
+        breakable_id=7, linked_reference=0x00108546))
     scene = game_data.GameScene(form_id=0x000DA726, grid_x=-18, grid_y=0,
                                 flags=game_data.SCENE_EXTERIOR |
                                 game_data.SCENE_HAS_WATER)
@@ -148,6 +169,91 @@ class G5mTests(unittest.TestCase):
                                          32.0, 32.0, 64.0))
         self.assertEqual(shape.vertices, [0.0, 0.0, 0.0])
         self.assertEqual(shape.indices, [0, 0, 0])
+        self.assertEqual(len(cell.dynamics), 2)
+        dyn = cell.dynamics[0]
+        self.assertEqual(dyn.form_id, 0x0010C1D2)
+        self.assertEqual(dyn.base_form_id, 0x0001F96A)
+        self.assertEqual(dyn.body_type, game_data.BODY_DYNAMIC)
+        self.assertEqual(dyn.shape_type, game_data.SHAPE_BOX)
+        self.assertEqual(dyn.position, (100.0, 200.0, 1000.0))
+        for got, want in zip(dyn.rotation, (0.0, 0.0, 0.3826834, 0.9238795)):
+            self.assertAlmostEqual(got, want, places=6)
+        self.assertEqual(dyn.half_extents, (8.0, 8.0, 4.0))
+        self.assertAlmostEqual(dyn.mass, 12.5)
+        self.assertAlmostEqual(dyn.friction, 0.55)
+        self.assertAlmostEqual(dyn.restitution, 0.2)
+        self.assertEqual(dyn.material, 3)
+        self.assertEqual(dyn.interaction_flags,
+                         game_data.ACTION_PICKUP | game_data.ACTION_THROW)
+        self.assertEqual(dyn.linked_reference, 0x0010C1D2)
+        door_body = cell.dynamics[1]
+        self.assertEqual(door_body.body_type, game_data.BODY_KINEMATIC)
+        self.assertEqual(door_body.shape_type, game_data.SHAPE_SPHERE)
+        self.assertEqual(door_body.breakable_id, 7)
+        self.assertEqual(door_body.linked_reference, 0x00108546)
+
+    def test_version_two_still_reads(self):
+        """A v2 file has no dynamic section; the reader must accept it."""
+        scene = make_scene()
+        for cell in scene.cells:
+            cell.dynamics = []
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v3.game")
+            game_data.write_g5m(path, [scene])
+            with open(path, "rb") as f:
+                blob = bytearray(f.read())
+        # Strip the 4-byte dynamic count that sits before the trailing
+        # 6-float lod_aabb, then relabel the file as version 2.
+        blob = blob[:-28] + blob[-24:]
+        blob[4:8] = (2).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v2.game")
+            with open(path, "wb") as f:
+                f.write(blob)
+            loaded = game_data.read_g5m(path)
+        self.assertEqual(len(loaded), 1)
+        cell = loaded[0].cells[0]
+        self.assertEqual(cell.dynamics, [])
+        self.assertEqual(len(cell.shapes), 1)
+        self.assertEqual(loaded[0].lod_aabb, (-1.0, -2.0, -3.0, 4.0, 5.0, 6.0))
+
+    def test_bad_dynamic_count(self):
+        scene = make_scene()
+        for cell in scene.cells:
+            cell.dynamics = []
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bad.game")
+            game_data.write_g5m(path, [scene])
+            with open(path, "rb") as f:
+                blob = bytearray(f.read())
+        # The dynamic count is the u32 just before the trailing lod_aabb.
+        offset = len(blob) - 28
+        blob[offset:offset + 4] = (0xFFFFFFFF).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bad.game")
+            with open(path, "wb") as f:
+                f.write(blob)
+            with self.assertRaises(game_data.G5mError):
+                game_data.read_g5m(path)
+
+    def test_unsupported_version(self):
+        scene = make_scene()
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v9.game")
+            game_data.write_g5m(path, [scene])
+            with open(path, "rb") as f:
+                blob = bytearray(f.read())
+        blob[4:8] = (9).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "v9.game")
+            with open(path, "wb") as f:
+                f.write(blob)
+            with self.assertRaises(game_data.G5mError):
+                game_data.read_g5m(path)
+
+    def test_dynamic_shape_data_length(self):
+        with self.assertRaises(game_data.G5mError):
+            game_data.GameDynamic(shape_data=(1.0, 2.0, 3.0))
 
     def test_bad_magic(self):
         with tempfile.TemporaryDirectory() as td:

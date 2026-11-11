@@ -11,3 +11,39 @@ tools/niflod/variants/*
 # converter generated artifacts
 /build/
 .ce-convert-cache/
+
+# fnvload 3DS build outputs
+platform/fnvload/build/
+platform/fnvload/*.3dsx
+platform/fnvload/*.elf
+platform/fnvload/*.map
+
+# fnvload local decomp inputs/objects, generated from the user's exe
+platform/fnvload/inputs/
+platform/fnvload/obj/
+platform/fnvload/platform/
+platform/fnvload/data_alias.*
+platform/fnvload/data_defs.local.tsv
+platform/fnvload/data_refs.local.tsv
+platform/fnvload/defined.txt
+platform/fnvload/undef_d.txt
+platform/fnvload/have.txt
+platform/fnvload/vt_refs.txt
+platform/fnvload/objs.txt
+platform/fnvload/fnv_data.o
+platform/fnvload/fnv_data.ld
+platform/fnvload/tls_own.s
+platform/fnvload/tls_own.o
+platform/fnvload/named_traps.s
+platform/fnvload/named_traps.o
+platform/fnvload/main.o
+platform/fnvload/libfnvplat.a
+platform/fnvload/.fixobjs.done
+platform/fnvload/.initobjs.done
+
+# host test executables
+platform/fnvload/tests/*.exe
+platform/fnvload/tests/test_pipboy
+platform/fnvload/tests/test_top_ui
+platform/fnvload/tests/test_physics
+platform/fnvload/tests/test_save

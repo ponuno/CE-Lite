@@ -36,7 +36,7 @@ def _check_sources(manifest: dict) -> dict:
                 continue
             try:
                 import bsa as bsa_mod
-                archive = bsa_mod.Bsa(path)
+                archive = bsa_mod.open_cached(path)
                 entry = archive.find(source.get("inner") or virtual)
                 if entry is None:
                     errors.append(f"BSA entry disappeared: {virtual}")
@@ -160,7 +160,7 @@ def _materialize_verify_source(source: dict, directory: str) -> str | None:
         return source.get("path")
     try:
         import bsa as bsa_mod
-        archive = bsa_mod.Bsa(source["path"])
+        archive = bsa_mod.open_cached(source["path"])
         entry = archive.find(source.get("inner") or source["virtual_path"])
         if entry is None:
             return None

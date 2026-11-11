@@ -8,16 +8,17 @@
 extern "C" {
 #endif
 
-/* Stage 5 HUD: the bottom screen is a console with player/streaming/debug
- * values.  The top-screen crosshair is drawn by render_f3m. */
+/* Compatibility wrapper for the old stage-5 HUD.  The lower screen is now the
+ * Pip-Boy (see pipboy.h); these functions feed the optional debug overlay and
+ * keep existing call sites working. */
 void hud_init(void);
 void hud_update(const float pos[3], float yaw_deg, bool grounded,
                 bool crouched, bool running, int resident, int frames,
                 float fps, unsigned linear_free, const char* prompt);
-/* L toggles the streaming/collision counters; the playable HUD stays. */
+/* Toggles the Pip-Boy debug overlay (also available in settings). */
 void hud_set_debug(bool enabled);
 bool hud_debug(void);
-/* START pause menu: START resumes, SELECT quits. */
+/* Deprecated: pause is now an explicit reason stack in game_pause.h. */
 void hud_pause(bool paused);
 
 #ifdef __cplusplus

@@ -9,6 +9,38 @@
 #include "plat.h"
 #include "read_delay.h"
 #include "game_data.h"
+#include "event_log.h"
+#include "physics_objects.h"
+#include "physics_interaction.h"
+
+/* The on-disk constants in game_data.h must stay identical to the runtime
+ * ones; a mismatch would silently reinterpret saved bodies. */
+_Static_assert(G5M_BODY_STATIC == PHYSICS_STATIC, "body type drift");
+_Static_assert(G5M_BODY_DYNAMIC == PHYSICS_DYNAMIC, "body type drift");
+_Static_assert(G5M_BODY_KINEMATIC == PHYSICS_KINEMATIC, "body type drift");
+_Static_assert(G5M_BODY_TRIGGER == PHYSICS_TRIGGER, "body type drift");
+_Static_assert(G5M_BODY_PROJECTILE == PHYSICS_PROJECTILE, "body type drift");
+_Static_assert(G5M_FLAG_PICKUP == PHYSICS_FLAG_PICKUP, "flag drift");
+_Static_assert(G5M_FLAG_PUSH == PHYSICS_FLAG_PUSH, "flag drift");
+_Static_assert(G5M_FLAG_THROW == PHYSICS_FLAG_THROW, "flag drift");
+_Static_assert(G5M_FLAG_ACTIVATE == PHYSICS_FLAG_ACTIVATE, "flag drift");
+_Static_assert(G5M_FLAG_BREAKABLE == PHYSICS_FLAG_BREAKABLE, "flag drift");
+_Static_assert(G5M_FLAG_PERSISTENT == PHYSICS_FLAG_PERSISTENT, "flag drift");
+_Static_assert(G5M_FLAG_NO_PLAYER_COLLIDE == PHYSICS_FLAG_NO_PLAYER_COLLIDE,
+               "flag drift");
+_Static_assert(G5M_FLAG_APPROXIMATED == PHYSICS_FLAG_APPROXIMATED,
+               "flag drift");
+_Static_assert(G5M_FLAG_LOCKED == PHYSICS_FLAG_LOCKED, "flag drift");
+_Static_assert(G5M_FLAG_DOOR == PHYSICS_FLAG_DOOR, "flag drift");
+_Static_assert(G5M_FLAG_TRIGGER == PHYSICS_FLAG_TRIGGER, "flag drift");
+_Static_assert(G5M_ACTION_PUSH == PHYSICS_ACTION_PUSH, "action drift");
+_Static_assert(G5M_ACTION_PICKUP == PHYSICS_ACTION_PICKUP, "action drift");
+_Static_assert(G5M_ACTION_DROP == PHYSICS_ACTION_DROP, "action drift");
+_Static_assert(G5M_ACTION_THROW == PHYSICS_ACTION_THROW, "action drift");
+_Static_assert(G5M_ACTION_ACTIVATE == PHYSICS_ACTION_ACTIVATE, "action drift");
+_Static_assert(G5M_ACTION_OPEN == PHYSICS_ACTION_OPEN, "action drift");
+_Static_assert(G5M_ACTION_TRIGGER == PHYSICS_ACTION_TRIGGER, "action drift");
+_Static_assert(G5M_ACTION_DAMAGE == PHYSICS_ACTION_DAMAGE, "action drift");
 
 static G5mScene* s_scenes;
 static int s_scene_count;
@@ -95,6 +127,7 @@ static void free_scene(G5mScene* scene)
         }
         free(cell->shapes);
         free(cell->doors);
+        free(cell->dynamics);
     }
     free(scene->cells);
 }
@@ -132,7 +165,7 @@ bool game_data_load(const char* path)
         return false;
     }
     u32 version = rd_u32(&r);
-    if (version != 2)
+    if (version < G5M_VERSION_MIN || version > G5M_VERSION_MAX)
     {
         plat_log("game: %s: unsupported G5M version %u\n", path,
                  (unsigned)version);
@@ -275,6 +308,70 @@ bool game_data_load(const char* path)
                 }
             }
             if (r.error) break;
+            if (version >= 3)
+            {
+                u32 dynamic_count = rd_u32(&r);
+                if (r.error || dynamic_count > 65536)
+                {
+                    r.error = true;
+                    break;
+                }
+                cell->dynamic_count = (int)dynamic_count;
+                cell->dynamics = (G5mDynamic*)calloc(
+                    dynamic_count ? dynamic_count : 1, sizeof(G5mDynamic));
+                if (!cell->dynamics)
+                {
+                    cell->dynamic_count = 0;
+                    r.error = true;
+                    break;
+                }
+                for (u32 dyi = 0; dyi < dynamic_count; ++dyi)
+                {
+                    G5mDynamic* dyn = &cell->dynamics[dyi];
+                    dyn->form_id = rd_u32(&r);
+                    dyn->base_form_id = rd_u32(&r);
+                    dyn->flags = rd_u32(&r);
+                    dyn->body_type = rd_u32(&r);
+                    dyn->shape_type = rd_u32(&r);
+                    rd_vec(&r, dyn->position, 3);
+                    rd_vec(&r, dyn->rotation, 4);
+                    rd_vec(&r, dyn->shape_data, 8);
+                    dyn->mass = rd_f32(&r);
+                    dyn->friction = rd_f32(&r);
+                    dyn->restitution = rd_f32(&r);
+                    dyn->material = rd_u32(&r);
+                    dyn->interaction_flags = rd_u32(&r);
+                    dyn->breakable_id = rd_u32(&r);
+                    dyn->linked_reference = rd_u32(&r);
+                    if (r.error) break;
+                    if (dyn->body_type > G5M_BODY_PROJECTILE)
+                    {
+                        plat_log("game: 0x%08X: bad body type %u, using "
+                                 "dynamic\n", (unsigned)dyn->form_id,
+                                 (unsigned)dyn->body_type);
+                        dyn->body_type = G5M_BODY_DYNAMIC;
+                    }
+                    if (dyn->shape_type == G5M_SHAPE_CONVEX ||
+                        dyn->shape_type == G5M_SHAPE_TRIANGLE_MESH)
+                    {
+                        /* v3 has no dynamic mesh support: fall back to the
+                         * bounding box the converter should have written. */
+                        plat_log("game: 0x%08X: shape type %u approximated "
+                                 "as a box\n", (unsigned)dyn->form_id,
+                                 (unsigned)dyn->shape_type);
+                        dyn->shape_type = G5M_SHAPE_BOX;
+                        dyn->flags |= G5M_FLAG_APPROXIMATED;
+                    }
+                    if (dyn->body_type == G5M_BODY_DYNAMIC && dyn->mass <= 0.0f)
+                    {
+                        plat_log("game: 0x%08X: dynamic body with mass %.3f, "
+                                 "clamping to 1.0\n", (unsigned)dyn->form_id,
+                                 (double)dyn->mass);
+                        dyn->mass = 1.0f;
+                    }
+                }
+            }
+            if (r.error) break;
         }
         if (r.error) break;
         rd_vec(&r, scene->lod_aabb, 6);
@@ -300,17 +397,37 @@ bool game_data_load(const char* path)
     for (int si = 0; si < s_scene_count; ++si)
     {
         G5mScene* scene = &s_scenes[si];
-        int doors = 0, shapes = 0;
+        int doors = 0, shapes = 0, dynamics = 0;
+        size_t est_bytes = sizeof(G5mScene) +
+                           (size_t)scene->cell_count * sizeof(G5mCell);
         for (int ci = 0; ci < scene->cell_count; ++ci)
         {
             doors += scene->cells[ci].door_count;
             shapes += scene->cells[ci].shape_count;
+            dynamics += scene->cells[ci].dynamic_count;
+            est_bytes += (size_t)scene->cells[ci].shape_count * sizeof(G5mShape);
+            est_bytes += (size_t)scene->cells[ci].dynamic_count * sizeof(G5mDynamic);
+            for (int shi = 0; shi < scene->cells[ci].shape_count; ++shi)
+            {
+                const G5mShape* shape = &scene->cells[ci].shapes[shi];
+                est_bytes += (size_t)shape->vertex_count * 3u * sizeof(float);
+                est_bytes += (size_t)shape->index_count * sizeof(u16);
+            }
         }
         plat_log("game: scene %d: 0x%08X grid %d,%d, %d cells, %d doors, "
-                 "%d shapes, spawn %.1f %.1f %.1f yaw %.3f\n",
+                 "%d shapes, %d dynamic, spawn %.1f %.1f %.1f yaw %.3f\n",
                  si, (unsigned)scene->form_id, scene->grid_x, scene->grid_y,
-                 scene->cell_count, doors, shapes, scene->spawn[0],
+                 scene->cell_count, doors, shapes, dynamics, scene->spawn[0],
                  scene->spawn[1], scene->spawn[2], scene->spawn_yaw);
+        event_log_write(EVT_STREAM,
+                        "event=game_data_scene index=%d form=0x%08X "
+                        "grid=%d,%d cells=%d doors=%d shapes=%d dynamics=%d "
+                        "spawn=%.1f,%.1f,%.1f yaw=%.3f est_bytes=%u",
+                        si, (unsigned)scene->form_id, scene->grid_x,
+                        scene->grid_y, scene->cell_count, doors, shapes,
+                        dynamics, scene->spawn[0], scene->spawn[1],
+                        scene->spawn[2], scene->spawn_yaw,
+                        (unsigned)est_bytes);
         for (int ci = 0; ci < scene->cell_count; ++ci)
         {
             G5mCell* cell = &scene->cells[ci];
@@ -329,6 +446,20 @@ bool game_data_load(const char* path)
             plat_log("game: cell %d,%d: %d shapes (%d box, %d mesh, "
                      "%d verts, %d tris)\n", cell->gx, cell->gy,
                      cell->shape_count, boxes, meshes, verts, tris);
+            if (cell->dynamic_count)
+            {
+                int movable = 0, kinematic = 0, breakable = 0;
+                for (int dyi = 0; dyi < cell->dynamic_count; ++dyi)
+                {
+                    const G5mDynamic* dyn = &cell->dynamics[dyi];
+                    if (dyn->body_type == G5M_BODY_DYNAMIC) ++movable;
+                    else if (dyn->body_type == G5M_BODY_KINEMATIC) ++kinematic;
+                    if (dyn->breakable_id) ++breakable;
+                }
+                plat_log("game: cell %d,%d: %d dynamic (%d movable, "
+                         "%d kinematic, %d breakable)\n", cell->gx, cell->gy,
+                         cell->dynamic_count, movable, kinematic, breakable);
+            }
         }
     }
     return true;

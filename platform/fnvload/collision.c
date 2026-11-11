@@ -8,12 +8,19 @@
 
 #include <3ds.h>
 #include <math.h>
+#include <string.h>
 
 #include "collision.h"
 #include "game_data.h"
+#include "physics.h"
 
 #define COLLISION_EPS 0.01f
 #define COLLISION_PASSES 3
+
+/* Upper bound on the triangles handed to the solver for one query.  A cell
+ * mesh can hold thousands of triangles; the solver only needs the ones under
+ * the body, and a fixed window keeps the cost per body constant. */
+#define COLLISION_QUERY_TRIANGLES 64
 
 /* Stage 5 area mode keeps one G5M scene in the game_data singleton.  M5 world
  * mode supplies a lookup over its resident cells instead. */
@@ -502,4 +509,169 @@ void collision_move_capsule(float pos[3], float vel[3], float radius,
         }
     }
     *grounded = on_floor;
+}
+
+/* ---- physics static-world query ------------------------------------------ */
+
+/* Scratch triangle window.  ``collision_physics_query`` hands these pointers
+ * to the solver, which consumes them before the next query, so one buffer is
+ * enough and no allocation happens during a step. */
+static float s_query_vertices[COLLISION_QUERY_TRIANGLES * 9];
+static u16 s_query_indices[COLLISION_QUERY_TRIANGLES * 3];
+
+static bool sphere_overlaps_aabb(const float lo[3], const float hi[3],
+                                 float x, float y, float z, float radius)
+{
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+    if (x < lo[0]) dx = lo[0] - x;
+    else if (x > hi[0]) dx = x - hi[0];
+    if (y < lo[1]) dy = lo[1] - y;
+    else if (y > hi[1]) dy = y - hi[1];
+    if (z < lo[2]) dz = lo[2] - z;
+    else if (z > hi[2]) dz = z - hi[2];
+    return dx * dx + dy * dy + dz * dz <= radius * radius;
+}
+
+static bool sphere_overlaps_bounds(const float bounds[6], float x, float y,
+                                   float z, float radius)
+{
+    return sphere_overlaps_aabb(&bounds[0], &bounds[3], x, y, z, radius);
+}
+
+/* Copies the triangles of ``shape`` that overlap the sphere into the scratch
+ * window and returns how many were kept.  ``bounds`` receives their AABB. */
+static int collect_triangles(const G5mShape* shape, float x, float y, float z,
+                             float radius, float bounds[6])
+{
+    if (!shape->vertices || !shape->indices) return 0;
+    int tris = 0;
+    float lo[3] = { 1e30f, 1e30f, 1e30f };
+    float hi[3] = { -1e30f, -1e30f, -1e30f };
+    for (u32 i = 0; i + 2 < shape->index_count; i += 3)
+    {
+        if (tris >= COLLISION_QUERY_TRIANGLES) break;
+        u32 ia = shape->indices[i];
+        u32 ib = shape->indices[i + 1];
+        u32 ic = shape->indices[i + 2];
+        if (ia >= shape->vertex_count || ib >= shape->vertex_count ||
+            ic >= shape->vertex_count)
+            continue;
+        const float* a = &shape->vertices[ia * 3];
+        const float* b = &shape->vertices[ib * 3];
+        const float* c = &shape->vertices[ic * 3];
+        float tlo[3], thi[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            tlo[k] = fminf(a[k], fminf(b[k], c[k]));
+            thi[k] = fmaxf(a[k], fmaxf(b[k], c[k]));
+        }
+        if (!sphere_overlaps_aabb(tlo, thi, x, y, z, radius)) continue;
+        float* dst = &s_query_vertices[tris * 9];
+        for (int k = 0; k < 3; ++k)
+        {
+            dst[k] = a[k];
+            dst[3 + k] = b[k];
+            dst[6 + k] = c[k];
+        }
+        u16 base = (u16)(tris * 3);
+        s_query_indices[tris * 3] = base;
+        s_query_indices[tris * 3 + 1] = (u16)(base + 1);
+        s_query_indices[tris * 3 + 2] = (u16)(base + 2);
+        for (int k = 0; k < 3; ++k)
+        {
+            if (tlo[k] < lo[k]) lo[k] = tlo[k];
+            if (thi[k] > hi[k]) hi[k] = thi[k];
+        }
+        ++tris;
+    }
+    if (tris > 0)
+    {
+        bounds[0] = lo[0]; bounds[1] = lo[1]; bounds[2] = lo[2];
+        bounds[3] = hi[0]; bounds[4] = hi[1]; bounds[5] = hi[2];
+    }
+    return tris;
+}
+
+static void copy_box_shape(PhysicsStaticShape* dst, const G5mShape* shape)
+{
+    dst->type = G5M_SHAPE_BOX;
+    memcpy(dst->transform, shape->transform, sizeof(dst->transform));
+    memcpy(dst->dims, shape->dims, sizeof(dst->dims));
+    memcpy(dst->bounds, shape->bounds, sizeof(dst->bounds));
+    dst->vertices = NULL;
+    dst->vertex_count = 0;
+    dst->indices = NULL;
+    dst->index_count = 0;
+}
+
+static int query_static_shapes(void* user, float x, float y, float z,
+                               float radius, PhysicsStaticShape* out, int max)
+{
+    (void)user;
+    if (!out || max <= 0) return 0;
+    int gx = (int)floorf(x / 4096.0f);
+    int gy = (int)floorf(y / 4096.0f);
+    int count = 0;
+    int tri_count = 0;
+    float mesh_bounds[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    bool have_mesh = false;
+    const G5mCell* seen[9];
+    int seen_count = 0;
+
+    for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            const G5mCell* cell = find_cell(gx + dx, gy + dy);
+            if (!cell || seen_cell(seen, seen_count, cell)) continue;
+            seen[seen_count++] = cell;
+            for (int i = 0; i < cell->shape_count; ++i)
+            {
+                const G5mShape* shape = &cell->shapes[i];
+                if (!sphere_overlaps_bounds(shape->bounds, x, y, z, radius))
+                    continue;
+                if (shape->type == G5M_SHAPE_BOX)
+                {
+                    if (count >= max) continue;
+                    copy_box_shape(&out[count++], shape);
+                }
+                else if (shape->type == G5M_SHAPE_TRIANGLE_MESH && !have_mesh)
+                {
+                    /* One mesh per query: the solver merges its contacts, and
+                     * a second window would need a second scratch buffer. */
+                    have_mesh = true;
+                    tri_count = collect_triangles(shape, x, y, z, radius,
+                                                  mesh_bounds);
+                }
+            }
+        }
+
+    if (have_mesh && tri_count > 0 && count < max)
+    {
+        PhysicsStaticShape* dst = &out[count++];
+        dst->type = G5M_SHAPE_TRIANGLE_MESH;
+        for (int i = 0; i < 16; ++i)
+            dst->transform[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+        dst->dims[0] = dst->dims[1] = dst->dims[2] = 0.0f;
+        memcpy(dst->bounds, mesh_bounds, sizeof(dst->bounds));
+        dst->vertices = s_query_vertices;
+        dst->vertex_count = (u32)(tri_count * 3);
+        dst->indices = s_query_indices;
+        dst->index_count = (u32)(tri_count * 3);
+    }
+    return count;
+}
+
+static bool query_terrain_height(void* user, float x, float y, float* out_z)
+{
+    (void)user;
+    return collision_terrain_height(x, y, out_z);
+}
+
+PhysicsWorldQuery collision_physics_query(void)
+{
+    PhysicsWorldQuery query;
+    query.user = NULL;
+    query.terrain_height = query_terrain_height;
+    query.static_shapes = query_static_shapes;
+    return query;
 }

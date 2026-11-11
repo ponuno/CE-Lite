@@ -33,6 +33,9 @@ jobs:
       - name: Converter tests
         run: python -B -m unittest discover -s tools/converter/tests -v
 
+      - name: Authoring tests
+        run: python -B -m unittest discover -s tools/author/tests -v
+
       - name: Whitespace check
         run: git diff --check
 
@@ -44,4 +47,4 @@ jobs:
         with:
           python-version: "3.13"
       - name: Check line endings
-        run: python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter docs
+        run: python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter tools/author docs

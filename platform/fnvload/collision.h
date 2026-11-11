@@ -5,6 +5,7 @@
 #include <stdbool.h>
 
 #include "game_data.h"
+#include "physics.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +21,13 @@ bool collision_terrain_height(float x, float y, float* out_height);
  * the terrain.  ``pos`` is the feet position (Z up). */
 void collision_move_capsule(float pos[3], float vel[3], float radius,
                             float height, float dt, bool* grounded);
+/* Static-world view for the physics layer: terrain height plus the nearby
+ * G5M boxes and a bounded triangle window from the nearest mesh shape.
+ *
+ * The returned query borrows a module-static triangle scratch buffer, so the
+ * shapes it hands out stay valid only until the next ``static_shapes`` call.
+ * The solver consumes them immediately, which is the only supported use. */
+PhysicsWorldQuery collision_physics_query(void);
 
 #ifdef __cplusplus
 }

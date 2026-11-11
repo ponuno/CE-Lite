@@ -122,6 +122,70 @@ class DdsTests(unittest.TestCase):
         self.assertEqual(tuple(img.rgba[4:8]), (1, 2, 3, 4))
 
 
+class DdsNumpyEquivalenceTests(unittest.TestCase):
+    """The numpy fast path must be byte-identical to the pure-Python path."""
+
+    def _decode_both(self, data: bytes):
+        fast = dds.decode_bytes(data)
+        saved = dds.np
+        dds.np = None
+        try:
+            slow = dds.decode_bytes(data)
+        finally:
+            dds.np = saved
+        return fast, slow
+
+    def test_all_formats_match_reference(self):
+        if dds.np is None:
+            self.skipTest("numpy unavailable")
+        import random
+        rng = random.Random(20260511)
+        for w, h in ((4, 4), (5, 3), (8, 8), (7, 5), (1, 1)):
+            n = ((w + 3) // 4) * ((h + 3) // 4)
+            cases = [
+                (b"DXT1", n * 8),
+                (b"DXT2", n * 16),
+                (b"DXT3", n * 16),
+                (b"DXT4", n * 16),
+                (b"DXT5", n * 16),
+                (b"ATI1", n * 8),
+                (b"BC4U", n * 8),
+                (b"ATI2", n * 16),
+                (b"BC5U", n * 16),
+            ]
+            for fourcc, size in cases:
+                payload = bytes(rng.randrange(256) for _ in range(size))
+                fast, slow = self._decode_both(make_dds(w, h, fourcc, payload))
+                self.assertEqual(bytes(fast.rgba), bytes(slow.rgba),
+                                 f"{fourcc} {w}x{h}")
+                self.assertEqual(fast.src_format, slow.src_format)
+            payload = bytes(rng.randrange(256) for _ in range(w * h * 4))
+            fast, slow = self._decode_both(make_rgba_dds(w, h, payload))
+            self.assertEqual(bytes(fast.rgba), bytes(slow.rgba), "RGB32")
+
+    def test_trailing_mip_bytes_match(self):
+        if dds.np is None:
+            self.skipTest("numpy unavailable")
+        import random
+        rng = random.Random(7)
+        for fourcc, size in ((b"DXT1", 8), (b"DXT5", 16), (b"ATI2", 16)):
+            n = 4  # 8x8 image -> 4 blocks
+            payload = bytes(rng.randrange(256) for _ in range(n * size))
+            payload += bytes(rng.randrange(256) for _ in range(1024))
+            fast, slow = self._decode_both(make_dds(8, 8, fourcc, payload))
+            self.assertEqual(bytes(fast.rgba), bytes(slow.rgba), fourcc)
+
+    def test_dxt1_both_palette_modes_match(self):
+        if dds.np is None:
+            self.skipTest("numpy unavailable")
+        # block 0: c0 > c1 (4-colour), block 1: c0 < c1 (3-colour+transparent)
+        b0 = struct.pack("<HHI", 0xF800, 0x001F, 0xAAAAAAAA)
+        b1 = struct.pack("<HHI", 0x001F, 0xF800, 0x55555555)
+        data = make_dds(8, 4, b"DXT1", b0 + b1)
+        fast, slow = self._decode_both(data)
+        self.assertEqual(bytes(fast.rgba), bytes(slow.rgba))
+
+
 class ResizeTests(unittest.TestCase):
     def test_downscale_averages(self):
         pixels = bytearray([

@@ -45,7 +45,7 @@ def _resolved_source(scratch_dir: str, resolved: dict) -> str | None:
         return resolved.get("source_path")
     try:
         import bsa as bsa_mod
-        archive = bsa_mod.Bsa(resolved["source_path"])
+        archive = bsa_mod.open_cached(resolved["source_path"])
         entry = archive.find(resolved.get("inner") or resolved["virtual_path"])
         if entry is None:
             return None

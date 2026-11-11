@@ -19,6 +19,7 @@
 #include "world.h"
 #include "collision.h"
 #include "interact.h"
+#include "event_log.h"
 
 #define WORLD_INDEX_MAGIC "W5M1"
 #define WORLD_INDEX_VERSION 1
@@ -55,6 +56,7 @@ static bool s_dbg_no_sky;
 static bool s_dbg_no_lod;
 static bool s_dbg_no_cells;
 static bool s_dbg_no_fog;
+static bool s_dbg_trans_depth;
 /* Fog is off by default: New Vegas uses a very light aerial haze, not a
  * fog wall.  sdmc:/3ds/fnv/fog.txt opts in (nofog.txt still forces it off). */
 static bool s_dbg_fog;
@@ -83,6 +85,7 @@ static void world_debug_flags(void)
     s_dbg_no_lod = world_debug_file("nolod.txt");
     s_dbg_no_cells = world_debug_file("nocells.txt");
     s_dbg_no_fog = world_debug_file("nofog.txt");
+    s_dbg_trans_depth = world_debug_file("transdepth.txt");
     s_dbg_fog = world_debug_file("fog.txt");
     s_want_game = s_game_override >= 0 ? (s_game_override != 0)
                                       : world_debug_file("worldgame.txt");
@@ -236,12 +239,18 @@ static void unload_slot(WorldCellSlot* slot)
     {
         plat_log("world: abort load %d,%d (linear free %u)\n",
                  slot->gx, slot->gy, (unsigned)linearSpaceFree());
+        event_log_write(EVT_STREAM, "event=stream_abort gx=%d gy=%d",
+                        slot->gx, slot->gy);
         f3m_cell_load_abort(&slot->render);
     }
     else if (slot->loaded)
     {
         plat_log("world: unload %d,%d (linear free %u)\n", slot->gx, slot->gy,
                  (unsigned)linearSpaceFree());
+        event_log_write(EVT_STREAM,
+                        "event=stream_unload gx=%d gy=%d lod=%d linear_free=%u",
+                        slot->gx, slot->gy, slot->lod_file ? 1 : 0,
+                        (unsigned)linearSpaceFree());
         f3m_unload_cell(&slot->render);
     }
     if (slot->scene) game_data_scene_free(slot->scene);
@@ -310,17 +319,34 @@ static bool start_load_slot(WorldCellSlot* slot, int gx, int gy, bool lod)
         if ((defer_tick++ % 300) == 0)
             plat_log("world: defer %d,%d (%ld bytes, linear free %u)\n",
                      gx, gy, slot->meta.size, (unsigned)linearSpaceFree());
+        event_log_write(EVT_STREAM,
+                        "event=stream_defer gx=%d gy=%d lod=%d bytes=%ld "
+                        "linear_free=%u",
+                        gx, gy, lod ? 1 : 0, slot->meta.size,
+                        (unsigned)linearSpaceFree());
         return false;
     }
     if (!f3m_cell_load_begin(&slot->meta, &slot->render))
     {
         slot->failed = true;
+        event_log_write(EVT_ERROR,
+                        "event=stream_begin_failed gx=%d gy=%d lod=%d "
+                        "linear_free=%u",
+                        gx, gy, lod ? 1 : 0, (unsigned)linearSpaceFree());
         return false;
     }
     slot->loading = true;
+    slot->render.grid_x = gx;
+    slot->render.grid_y = gy;
     plat_log("world: stream %d,%d: %d meshes, resident %d, linear free %u\n",
              gx, gy, slot->render.mesh_count, world_resident_count(),
              (unsigned)linearSpaceFree());
+    event_log_write(EVT_STREAM,
+                    "event=stream_begin gx=%d gy=%d lod=%d meshes=%d "
+                    "file_bytes=%ld linear_free=%u resident=%d",
+                    gx, gy, lod ? 1 : 0, slot->render.mesh_count,
+                    slot->meta.size, (unsigned)linearSpaceFree(),
+                    world_resident_count());
     return true;
 }
 
@@ -352,6 +378,17 @@ static bool step_load_slot(WorldCellSlot* slot)
             if (ms >= 40.0f)
                 plat_log("world: slow collision %d,%d: %.0f ms\n",
                          slot->gx, slot->gy, ms);
+            event_log_write(EVT_PHYSICS,
+                            "event=collision_scene gx=%d gy=%d ms=%.1f "
+                            "shapes=%d doors=%d dynamics=%d linear_free=%u",
+                            slot->gx, slot->gy, ms,
+                            slot->scene && slot->scene->cell_count > 0
+                                ? slot->scene->cells[0].shape_count : 0,
+                            slot->scene && slot->scene->cell_count > 0
+                                ? slot->scene->cells[0].door_count : 0,
+                            slot->scene && slot->scene->cell_count > 0
+                                ? slot->scene->cells[0].dynamic_count : 0,
+                            (unsigned)linearSpaceFree());
         }
     }
     slot->loaded = true;
@@ -385,6 +422,8 @@ static bool load_lod_slot(WorldLodSlot* slot, int bx, int by)
         return false;
     }
     slot->loaded = true;
+    slot->render.grid_x = bx;
+    slot->render.grid_y = by;
     plat_log("world: load lod %d,%d: %d meshes, linear free %u\n",
              bx, by, slot->render.mesh_count, (unsigned)linearSpaceFree());
     return true;
@@ -655,11 +694,15 @@ static void update_center(const float eye[3])
 {
     int gx = (int)floorf(eye[0] / WORLD_CELL_SIZE);
     int gy = (int)floorf(eye[1] / WORLD_CELL_SIZE);
+    int old_gx = s_center_gx;
+    int old_gy = s_center_gy;
     if (!s_center_valid)
     {
         s_center_gx = gx;
         s_center_gy = gy;
         s_center_valid = true;
+        event_log_write(EVT_STREAM, "event=stream_center gx=%d gy=%d",
+                        gx, gy);
         return;
     }
     if (gx != s_center_gx)
@@ -678,6 +721,12 @@ static void update_center(const float eye[3])
         if (fabsf(eye[1] - edge) >= WORLD_CELL_HYSTERESIS)
             s_center_gy = gy;
     }
+    if (s_center_gx != old_gx || s_center_gy != old_gy)
+        event_log_write(EVT_STREAM,
+                        "event=stream_center gx=%d gy=%d from=%d,%d "
+                        "eye=%.1f,%.1f linear_free=%u",
+                        s_center_gx, s_center_gy, old_gx, old_gy,
+                        eye[0], eye[1], (unsigned)linearSpaceFree());
 }
 
 /* Smoothed camera velocity, used only to order cell prefetch. */
@@ -907,7 +956,8 @@ void world_draw(C3D_RenderTarget* target, const float eye[3],
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    C3D_DepthTest(true, GPU_GEQUAL,
+                  s_dbg_trans_depth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
     if (!s_dbg_no_cells)
     {
         for (int i = 0; i < WORLD_MAX_RESIDENT; ++i)
@@ -942,7 +992,8 @@ void world_draw_interior(C3D_RenderTarget* target, F3mCell* cell,
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    C3D_DepthTest(true, GPU_GEQUAL,
+                  s_dbg_trans_depth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
     f3m_draw_cell_pass(cell, true, 1);
     f3m_draw_cell_pass(cell, true, 0);
 }

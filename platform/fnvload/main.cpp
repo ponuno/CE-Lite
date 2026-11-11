@@ -11,10 +11,12 @@
 #include "render_test.h"
 #include "game.h"
 #include "world.h"
+#include "event_log.h"
 
 extern "C" {
 extern const char fnvload_build_id[];
 void plat_log(const char* fmt, ...);
+void os_clear_top_lcd(void);
 int plat_run_static_init(int first, int last);
 int plat_run_unit_ctors(int first, int last);
 int plat_run_c_init(void);
@@ -274,8 +276,9 @@ static void stage4(void)
     unsigned old_top_format = (unsigned)gfxGetScreenFormat(GFX_TOP);
     gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
     gfxSetDoubleBuffering(GFX_TOP, true);
-    gfxSwapBuffersGpu();
+    gfxScreenSwapBuffers(GFX_TOP, false);
     gspWaitForVBlank();
+    os_clear_top_lcd();
     SAY("stage 4: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
         old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
     const char* scenes[4] = {
@@ -335,9 +338,16 @@ static void stage5_world()
 int main()
 {
     gfxInitDefault();
+    /* consoleInit() must see the console pixel format explicitly.  A previous
+     * run (or a crash) can leave the top LCD in BGR8, which turns every boot
+     * log line into RGB565-in-BGR8 colour noise. */
+    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer
     os_log_open();                           // console is up and libctru has registered sdmc:
+    event_log_init(NULL);
+    event_log_write(EVT_BOOT, "event=boot build=%s root=%s auto=%d",
+                    fnvload_build_id, os_game_root(), auto_run());
     if (auto_run()) SAY("auto.txt found: no button prompts\n");
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
@@ -349,8 +359,10 @@ int main()
     if (render_only())
     {
         SAY("renderonly.txt found: skipping stages 0-3, drawing assets directly\n");
+        event_log_write(EVT_BOOT, "event=mode name=renderonly");
         stage4();
         SAY("renderonly: done\n");
+        event_log_shutdown();
         gfxExit();
         return 0;
     }
@@ -358,8 +370,10 @@ int main()
     if (game_only())
     {
         SAY("gameonly.txt found: skipping stages 0-3, starting stage 5\n");
+        event_log_write(EVT_BOOT, "event=mode name=gameonly");
         stage5();
         SAY("gameonly: done\n");
+        event_log_shutdown();
         gfxExit();
         return 0;
     }
@@ -367,8 +381,10 @@ int main()
     if (world_only())
     {
         SAY("worldonly.txt found: skipping stages 0-3, loading world catalog\n");
+        event_log_write(EVT_BOOT, "event=mode name=worldonly");
         stage5_world();
         SAY("worldonly: done\n");
+        event_log_shutdown();
         gfxExit();
         return 0;
     }
@@ -428,6 +444,7 @@ int main()
             stage4();
         wait_start("All done. Log: sdmc:/3ds/fnv/fnvplat.log");
     }
+    event_log_shutdown();
     gfxExit();
     return 0;
 }

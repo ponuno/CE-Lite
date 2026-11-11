@@ -13,7 +13,7 @@ sidecar with the data the renderer does not store:
 The format is binary little-endian and versioned.  It is deliberately flat so
 the 3DS runtime can read it with ``fread`` and no JSON parser.
 
-Layout (version 2)::
+Layout (version 3)::
 
     char magic[4] = "G5M1"
     u32 version = 2
@@ -46,6 +46,15 @@ Layout (version 2)::
                 f32 vertices[vertex_count*3]
                 u32 index_count
                 u16 indices[index_count]
+            u32 dynamic_count          # version 3 only
+            per dynamic object:
+                u32 form_id, u32 base_form_id
+                u32 flags, u32 body_type, u32 shape_type
+                f32 position[3], f32 rotation[4]
+                f32 shape_data[8]
+                f32 mass, f32 friction, f32 restitution
+                u32 material, u32 interaction_flags
+                u32 breakable_id, u32 linked_reference
         f32 lod_aabb[6]
 
 Door destinations use ``dest_scene`` to tell the runtime what to load:
@@ -60,6 +69,19 @@ and the cell index inside the scene for ``DOOR_SAME_CELL``.
 
 Version 2 adds the world AABB (``bounds[6]``) to every static shape so the
 runtime broadphase does not have to transform vertices at load time.
+
+Version 3 adds the dynamic-object section: one fixed 108-byte record per
+movable prop, door leaf or breakable.  ``shape_data`` is interpreted by
+``shape_type``:
+
+* ``SHAPE_BOX``     -- ``[0..2]`` half extents;
+* ``SHAPE_SPHERE``  -- ``[0]`` radius;
+* ``SHAPE_CAPSULE`` -- ``[0]`` radius, ``[1]`` half height;
+* ``SHAPE_CONVEX``  -- ``[0..2]`` hull bounds, ``[3]`` vertex count.
+
+A dynamic object never carries a triangle mesh: the converter rejects that and
+falls back to the bounding box.  Version 2 files stay readable; they simply
+have no dynamic objects.
 """
 
 from __future__ import annotations
@@ -68,7 +90,8 @@ import math
 import struct
 
 MAGIC = b"G5M1"
-VERSION = 2
+VERSION = 3
+READ_VERSIONS = (2, 3)
 TERRAIN_GRID = 33
 TERRAIN_POINTS = TERRAIN_GRID * TERRAIN_GRID
 
@@ -85,6 +108,36 @@ SHAPE_CAPSULE = 3
 SHAPE_CONVEX = 4
 SHAPE_TRIANGLE_MESH = 5
 
+# Dynamic body types (mirror platform/fnvload/physics_objects.h).
+BODY_STATIC = 0
+BODY_DYNAMIC = 1
+BODY_KINEMATIC = 2
+BODY_TRIGGER = 3
+BODY_PROJECTILE = 4
+
+# Dynamic body flags (mirror PHYSICS_FLAG_* in the runtime).
+FLAG_PICKUP = 0x0001
+FLAG_PUSH = 0x0002
+FLAG_THROW = 0x0004
+FLAG_ACTIVATE = 0x0008
+FLAG_BREAKABLE = 0x0010
+FLAG_PERSISTENT = 0x0020
+FLAG_NO_PLAYER_COLLIDE = 0x0040
+FLAG_APPROXIMATED = 0x0080
+FLAG_LOCKED = 0x0100
+FLAG_DOOR = 0x0200
+FLAG_TRIGGER = 0x0400
+
+# Interaction action bits (mirror PHYSICS_ACTION_* in the runtime).
+ACTION_PUSH = 0x01
+ACTION_PICKUP = 0x02
+ACTION_DROP = 0x04
+ACTION_THROW = 0x08
+ACTION_ACTIVATE = 0x10
+ACTION_OPEN = 0x20
+ACTION_TRIGGER = 0x40
+ACTION_DAMAGE = 0x80
+
 DOOR_UNKNOWN = -1
 DOOR_SAME_CELL = 0
 DOOR_EXTERIOR = 1
@@ -94,6 +147,7 @@ DOOR_RECORD = struct.Struct("<I3f f 6f i i 3f f I")
 SCENE_HEADER = struct.Struct("<IiiI f 3f f I")
 CELL_HEADER = struct.Struct("<IiiI")
 SHAPE_HEADER = struct.Struct("<I 16f 3f 6f I")
+DYNAMIC_RECORD = struct.Struct("<IIIII 3f 4f 8f f f f IIII")
 
 
 class G5mError(Exception):
@@ -161,8 +215,53 @@ class GameShape:
                 f"{len(self.indices)} indices)")
 
 
+class GameDynamic:
+    """One movable object, door leaf or breakable prop (G5M1 v3)."""
+
+    __slots__ = ("form_id", "base_form_id", "flags", "body_type",
+                 "shape_type", "position", "rotation", "shape_data", "mass",
+                 "friction", "restitution", "material", "interaction_flags",
+                 "breakable_id", "linked_reference")
+
+    def __init__(self, form_id: int = 0, base_form_id: int = 0,
+                 flags: int = 0, body_type: int = BODY_DYNAMIC,
+                 shape_type: int = SHAPE_BOX, position=(0.0, 0.0, 0.0),
+                 rotation=(0.0, 0.0, 0.0, 1.0), shape_data=None,
+                 mass: float = 1.0, friction: float = 0.6,
+                 restitution: float = 0.1, material: int = 0,
+                 interaction_flags: int = 0, breakable_id: int = 0,
+                 linked_reference: int = 0):
+        self.form_id = int(form_id)
+        self.base_form_id = int(base_form_id)
+        self.flags = int(flags)
+        self.body_type = int(body_type)
+        self.shape_type = int(shape_type)
+        self.position = tuple(float(v) for v in position)
+        self.rotation = tuple(float(v) for v in rotation)
+        data = list(shape_data or (0.0,) * 8)
+        if len(data) != 8:
+            raise G5mError(f"shape_data needs 8 floats, got {len(data)}")
+        self.shape_data = tuple(float(v) for v in data)
+        self.mass = float(mass)
+        self.friction = float(friction)
+        self.restitution = float(restitution)
+        self.material = int(material)
+        self.interaction_flags = int(interaction_flags)
+        self.breakable_id = int(breakable_id)
+        self.linked_reference = int(linked_reference)
+
+    @property
+    def half_extents(self):
+        return self.shape_data[0:3]
+
+    def __repr__(self) -> str:
+        return (f"GameDynamic(0x{self.form_id:08X}, body {self.body_type}, "
+                f"shape {self.shape_type} at {self.position!r})")
+
+
 class GameCell:
-    __slots__ = ("form_id", "gx", "gy", "flags", "terrain", "doors", "shapes")
+    __slots__ = ("form_id", "gx", "gy", "flags", "terrain", "doors", "shapes",
+                 "dynamics")
 
     def __init__(self, form_id: int = 0, gx: int = 0, gy: int = 0,
                  flags: int = 0):
@@ -173,6 +272,7 @@ class GameCell:
         self.terrain = [0.0] * TERRAIN_POINTS
         self.doors: list[GameDoor] = []
         self.shapes: list[GameShape] = []
+        self.dynamics: list[GameDynamic] = []
 
     @property
     def has_terrain(self) -> bool:
@@ -180,7 +280,8 @@ class GameCell:
 
     def __repr__(self) -> str:
         return (f"GameCell(0x{self.form_id:08X}, grid {self.gx},{self.gy}, "
-                f"{len(self.doors)} doors, {len(self.shapes)} shapes)")
+                f"{len(self.doors)} doors, {len(self.shapes)} shapes, "
+                f"{len(self.dynamics)} dynamic)")
 
 
 class GameScene:
@@ -360,6 +461,15 @@ def write_g5m(path: str, scenes) -> None:
                     if shape.indices:
                         f.write(struct.pack(f"<{len(shape.indices)}H",
                                             *shape.indices))
+                _write_u32(f, len(cell.dynamics))
+                for dyn in cell.dynamics:
+                    f.write(DYNAMIC_RECORD.pack(
+                        dyn.form_id, dyn.base_form_id, dyn.flags,
+                        dyn.body_type, dyn.shape_type,
+                        *dyn.position, *dyn.rotation, *dyn.shape_data,
+                        dyn.mass, dyn.friction, dyn.restitution,
+                        dyn.material, dyn.interaction_flags,
+                        dyn.breakable_id, dyn.linked_reference))
             _write_vec(f, scene.lod_aabb, 6)
 
 
@@ -397,7 +507,7 @@ def read_g5m(path: str) -> list[GameScene]:
         if r.raw(4) != MAGIC:
             raise G5mError(f"{path}: not a G5M1 file")
         version = r.u32()
-        if version != VERSION:
+        if version not in READ_VERSIONS:
             raise G5mError(f"{path}: unsupported G5M version {version}")
         scene_count = r.u32()
         if scene_count > 64:
@@ -460,6 +570,32 @@ def read_g5m(path: str) -> list[GameScene]:
                             struct.unpack(f"<{index_count}H",
                                           r.raw(index_count * 2)))
                     cell.shapes.append(shape)
+                if version >= 3:
+                    dynamic_count = r.u32()
+                    if dynamic_count > 65536:
+                        raise G5mError(
+                            f"{path}: too many dynamic objects "
+                            f"({dynamic_count})")
+                    for _ in range(dynamic_count):
+                        values = DYNAMIC_RECORD.unpack(
+                            r.raw(DYNAMIC_RECORD.size))
+                        dyn = GameDynamic()
+                        dyn.form_id = values[0]
+                        dyn.base_form_id = values[1]
+                        dyn.flags = values[2]
+                        dyn.body_type = values[3]
+                        dyn.shape_type = values[4]
+                        dyn.position = tuple(values[5:8])
+                        dyn.rotation = tuple(values[8:12])
+                        dyn.shape_data = tuple(values[12:20])
+                        dyn.mass = values[20]
+                        dyn.friction = values[21]
+                        dyn.restitution = values[22]
+                        dyn.material = values[23]
+                        dyn.interaction_flags = values[24]
+                        dyn.breakable_id = values[25]
+                        dyn.linked_reference = values[26]
+                        cell.dynamics.append(dyn)
                 scene.cells.append(cell)
             scene.lod_aabb = r.vec(6)
             scenes.append(scene)

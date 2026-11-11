@@ -12,6 +12,13 @@
 #include "collision.h"
 #include "player.h"
 #include "interact.h"
+#include "game_state.h"
+#include "game_pause.h"
+#include "pipboy.h"
+#include "pipboy_theme.h"
+#include "pipboy_settings.h"
+#include "top_ui.h"
+#include "event_log.h"
 
 #define WORLD_LOOK_SPEED 1.7f
 #define WORLD_MOVE_SPEED 600.0f
@@ -142,6 +149,18 @@ static bool autoplay_doors(void)
     return v != 0;
 }
 
+static bool debug_switch(const char* name)
+{
+    char path[128];
+    FILE* f;
+    snprintf(path, sizeof path, "sdmc:/3ds/fnv/%s", name);
+    f = fopen(path, "rb");
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
+}
+
 /* Crosshair is on by default now that the world path is stable; the debug
  * file keeps the old opt-out for A/B runs. */
 static bool crosshair_enabled(void)
@@ -160,26 +179,6 @@ static bool crosshair_enabled(void)
     return v != 0;
 }
 
-/* Returns true to resume, false to quit. */
-static bool pause_loop(void)
-{
-    hud_pause(true);
-    while (aptMainLoop())
-    {
-        hidScanInput();
-        u32 down = hidKeysDown();
-        if (down & KEY_START)
-        {
-            hud_pause(false);
-            return true;
-        }
-        if (down & KEY_SELECT)
-            return false;
-        gspWaitForVBlank();
-    }
-    return false;
-}
-
 static bool enter_interior(const char* dir, u32 form_id, const float pos[3],
                            float yaw, F3mCell* cell, G5mScene** scene)
 {
@@ -188,10 +187,15 @@ static bool enter_interior(const char* dir, u32 form_id, const float pos[3],
                          game_path, sizeof game_path);
     plat_log("world: enter interior 0x%08X at %.1f %.1f %.1f yaw %.3f\n",
              (unsigned)form_id, pos[0], pos[1], pos[2], yaw);
+    event_log_write(EVT_STREAM,
+                    "event=interior_enter id=0x%08X pos=%.1f,%.1f,%.1f yaw=%.3f "
+                    "linear_free=%u",
+                    (unsigned)form_id, pos[0], pos[1], pos[2], yaw,
+                    (unsigned)linearSpaceFree());
     /* The world ring and the interior must not compete for linear memory. */
     world_release_cells();
     C3D_FrameSync();
-    f3m_texture_cache_collect();
+    f3m_texture_cache_flush();
     if (!f3m_load_scene(scene_path, dir))
     {
         plat_log("world: interior scene missing: %s\n", scene_path);
@@ -227,6 +231,8 @@ static bool enter_interior(const char* dir, u32 form_id, const float pos[3],
 
 static void leave_interior(F3mCell* cell, G5mScene** scene)
 {
+    event_log_write(EVT_STREAM, "event=interior_leave linear_free=%u",
+                    (unsigned)linearSpaceFree());
     collision_set_cell_source(world_find_cell);
     s_interior_cell = NULL;
     if (*scene)
@@ -256,18 +262,52 @@ static bool read_spawn_override(float pos[3], float* yaw_rad, float* pitch_rad)
 }
 
 static void setup_screens(void)
-{    hud_init();
+{
     unsigned old_top_format = (unsigned)gfxGetScreenFormat(GFX_TOP);
     gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
     gfxSetDoubleBuffering(GFX_TOP, true);
-    gfxSwapBuffersGpu();
+    gfxScreenSwapBuffers(GFX_TOP, false);
     gspWaitForVBlank();
+    /* The console must leave GFX_TOP before the BGR8 world pass; clear the
+     * old console frame so it cannot flash as colour noise while loading. */
+    os_log_console(0);
+    os_clear_top_lcd();
     plat_log("world: top framebuffer format %u -> %u (BGR8), transfer RGB8\n",
              old_top_format, (unsigned)gfxGetScreenFormat(GFX_TOP));
 }
 
-static const char* world_dir(const char* fallback)
+/* Keep the Pip-Boy location and map markers in sync with the world viewer. */
+static void update_pipboy_world(const float pos[3], float yaw, bool interior,
+                                u32 interior_id)
 {
+    char name[48];
+    int gx = (int)floorf(pos[0] / 4096.0f);
+    int gy = (int)floorf(pos[1] / 4096.0f);
+    int dx, dy;
+    if (interior)
+        snprintf(name, sizeof name, "INTERIOR %08X", (unsigned)interior_id);
+    else
+        snprintf(name, sizeof name, "WASTELAND %d,%d", gx, gy);
+    game_state_set_location(name, pos[0], pos[1], pos[2], yaw, gx, gy);
+    game_state_clear_markers();
+    if (!interior)
+    {
+        for (dy = -1; dy <= 1; ++dy)
+        {
+            for (dx = -1; dx <= 1; ++dx)
+            {
+                const WorldIndexCell* c = world_index_cell_at(gx + dx, gy + dy);
+                if (!c)
+                    continue;
+                game_state_add_marker((u32)((c->gx + 4096) * 8192 + (c->gy + 4096)),
+                                      (c->min[0] + c->max[0]) * 0.5f,
+                                      (c->min[1] + c->max[1]) * 0.5f, 2, "CELL");
+            }
+        }
+    }
+}
+
+static const char* world_dir(const char* fallback){
     static char dir[512];
     static int loaded;
     if (!loaded)
@@ -302,10 +342,16 @@ int world_run(const char* dir, int max_frames)
     setup_screens();
     C3D_RenderTarget* target = NULL;
     if (!f3m_gpu_init(&target)) return -1;
+    game_state_init();
+    if (!pipboy_init(target))
+        plat_log("world: pipboy init failed; continuing without lower screen\n");
+    top_ui_init();
+    top_ui_set_debug(pipboy_debug_hud());
     plat_log("world: linear free after GPU init %u\n",
              (unsigned)linearSpaceFree());
     if (!world_load(dir))
     {
+        pipboy_shutdown();
         f3m_gpu_shutdown(target);
         return -1;
     }
@@ -373,6 +419,14 @@ int world_run(const char* dir, int max_frames)
         plat_log("world: player mode at %.1f %.1f %.1f (ground %.1f)\n",
                  feet[0], feet[1], feet[2], ground);
     }
+    event_log_write(EVT_STREAM,
+                    "event=world_loaded cells=%d lod=%d textures=%d "
+                    "resident=%d player=%d spawn=%.1f,%.1f,%.1f linear_free=%u",
+                    world_cell_count(), world_lod_count(),
+                    f3m_texture_cache_count(), world_resident_count(),
+                    player_mode ? 1 : 0, spawn[0], spawn[1], spawn[2],
+                    (unsigned)linearSpaceFree());
+    event_log_memory("world_loaded");
 
     /* M5 world-game doors: the world catalog is exterior-only, so a door with
      * an interior destination swaps the ring for interiors/<formid>.f3m. */
@@ -386,12 +440,16 @@ int world_run(const char* dir, int max_frames)
     float saved_pos[3] = { 0.0f, 0.0f, 0.0f };
     float saved_yaw = 0.0f;
     bool crosshair = crosshair_enabled();
+    top_ui_set_crosshair_enabled(crosshair);
+    top_ui_clear_markers();
 
     bool auto_play = autoplay();
     bool auto_turn = autoplay_turn();
     bool auto_look = autoplay_look();
     bool auto_pan = autoplay_pan();
     bool auto_doors = autoplay_doors();
+    bool skip_topui = debug_switch("notopui.txt");
+    bool skip_pipboy = debug_switch("nopipboy.txt");
     if (auto_play && max_frames <= 0) max_frames = 1800;
     if (max_frames <= 0) max_frames = read_max_frames();
     if (auto_play || max_frames > 0)
@@ -416,21 +474,40 @@ int world_run(const char* dir, int max_frames)
     long long win_tev = 0, win_texbind = 0, win_stat_frames = 0;
     long long all_draws = 0, all_tris = 0, all_meshes = 0, all_culled = 0;
     long long all_tev = 0, all_texbind = 0, all_stat_frames = 0;
+    bool was_paused = false;
+    update_pipboy_world(eye, yaw, false, 0);
+    pipboy_notify("PIP-BOY ONLINE", pipboy_theme_current()->primary_bright, 150);
 
     while (aptMainLoop())
     {
         hidScanInput();
         u32 held = hidKeysHeld();
         u32 down = hidKeysDown();
-        if (down & KEY_START)
+        event_log_set_frame((uint32_t)frames);
+        if (down & KEY_SELECT) break;
+        bool modal_before = game_is_paused();
         {
-            if (!player_mode) break;
-            if (!pause_loop()) break;
+            bool dialogue_was_active = top_ui_dialogue_active();
+            top_ui_update_input(down, held);
+            if (dialogue_was_active || top_ui_dialogue_active())
+                pipboy_update_input(0, 0);
+            else
+                pipboy_update_input(down, held);
+        }
+        bool paused = game_is_paused();
+        if (modal_before && !paused)
+        {
+            down = 0;
+            held = 0;
+        }
+        if (paused != was_paused)
+        {
             last = os_ticks();
             accum = 0.0f;
-            continue;
+            was_paused = paused;
+            event_log_write(EVT_INPUT, "event=pause active=%d reason=%d",
+                            paused ? 1 : 0, (int)game_pause_reason());
         }
-        if (down & KEY_L) hud_set_debug(!hud_debug());
         if (max_frames > 0 && frames >= max_frames) break;
 
         unsigned long long now = os_ticks();
@@ -463,6 +540,12 @@ int world_run(const char* dir, int max_frames)
                 down |= KEY_A;
         }
 
+        unsigned long long update_start = os_ticks();
+        unsigned long long update_end = update_start;
+        char prompt[64] = {0};
+        const G5mDoor* current_door = NULL;
+        if (!paused)
+        {
         circlePosition pad;
         hidCircleRead(&pad);
         float mx = (float)pad.dx / 156.0f;
@@ -485,6 +568,8 @@ int world_run(const char* dir, int max_frames)
                 accum += dt;
                 if (accum > 0.25f) accum = 0.25f;
                 int steps = 0;
+                player_set_look(pipboy_settings()->sensitivity,
+                                pipboy_settings()->invert_y);
                 while (accum >= WORLD_FIXED_DT && steps < 4)
                 {
                     player_update(&player, WORLD_FIXED_DT, held,
@@ -543,12 +628,18 @@ int world_run(const char* dir, int max_frames)
                 door = world_find_door(eye, player.yaw, player.pitch,
                                        WORLD_DOOR_DIST, &door_dist, NULL);
         }
-        char prompt[64] = {0};
+        current_door = door;
         if (door)
             snprintf(prompt, sizeof prompt, "%s",
                      door->locked ? "Locked" : "A: open");
         if (door && !door->locked && (down & KEY_A))
         {
+            event_log_write(EVT_STREAM,
+                            "event=door_use id=0x%08X scene=%d dest_cell=%d "
+                            "interior=%d linear_free=%u",
+                            (unsigned)door->form_id, (int)door->dest_scene,
+                            (int)door->dest_cell, in_interior ? 1 : 0,
+                            (unsigned)linearSpaceFree());
             float dest[3] = { door->dest_pos[0], door->dest_pos[1],
                               door->dest_pos[2] };
             float dest_yaw = door->dest_yaw + WORLD_PI;
@@ -638,10 +729,10 @@ int world_run(const char* dir, int max_frames)
                      (unsigned)door->form_id, door->dest_scene);
         }
 
-        unsigned long long update_start = os_ticks();
+        update_start = os_ticks();
         if (!in_interior)
             world_update(eye);
-        unsigned long long update_end = os_ticks();
+        update_end = os_ticks();
 
         if (waiting_world && !in_interior)
         {
@@ -662,6 +753,61 @@ int world_run(const char* dir, int max_frames)
                          gx, gy);
             }
         }
+        } /* !paused */
+
+        {
+            int gx = (int)floorf(pos[0] / 4096.0f);
+            int gy = (int)floorf(pos[1] / 4096.0f);
+            PipBoySnapshot snap;
+            TopInteraction interaction;
+            TopUiSnapshot top;
+            game_state_tick(paused ? 0.0f : dt);
+            game_state_set_position(pos[0], pos[1], pos[2], yaw, gx, gy);
+            if ((frames % 60) == 0)
+                update_pipboy_world(eye, yaw, in_interior, interior_id);
+            game_state_build_snapshot(&snap);
+            pipboy_set_snapshot(&snap);
+
+            memset(&interaction, 0, sizeof interaction);
+            if (current_door)
+            {
+                interaction.kind = TOP_INTERACT_DOOR;
+                interaction.reference_id = current_door->form_id;
+                interaction.available = true;
+                interaction.locked = current_door->locked;
+                snprintf(interaction.label, sizeof interaction.label, "DOOR");
+                snprintf(interaction.action, sizeof interaction.action, "OPEN");
+            }
+            top_ui_set_interaction(&interaction);
+
+            memset(&top, 0, sizeof top);
+            top.hp = snap.hp;
+            top.max_hp = snap.max_hp;
+            top.ap = snap.ap;
+            top.max_ap = snap.max_ap;
+            top.ammo_current = snap.ammo_current;
+            top.ammo_reserve = snap.ammo_reserve;
+            top.radiation = snap.radiation;
+            top.weapon_condition = snap.weapon_condition;
+            top.game_hours = snap.game_hours;
+            top.location = snap.location;
+            top.weapon_name = snap.weapon_name;
+            top.ammo_type = snap.ammo_type;
+            top.crouched = player_mode ? player.crouched : false;
+            top.running = player_mode ? player.running : false;
+            top.has_effect = snap.effect_count > 0;
+            top.effect_name = top.has_effect ? snap.effects[0].name : NULL;
+            top.eye[0] = eye[0];
+            top.eye[1] = eye[1];
+            top.eye[2] = eye[2];
+            top.camera_yaw = yaw;
+            top.camera_pitch = pitch;
+            top.interaction = &interaction;
+            top_ui_set_snapshot(&top);
+        }
+        top_ui_update(paused ? 0.0f : dt, (u32)frames);
+        top_ui_check_warnings(top_ui_snapshot(), (u32)frames);
+        top_ui_set_debug(pipboy_debug_hud());
 
         bool trace = world_trace_enabled();
         if (trace) plat_log("world: frame %d begin\n", frames);
@@ -669,6 +815,7 @@ int world_run(const char* dir, int max_frames)
         unsigned long long draw_start = os_ticks();
         C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
         C3D_FrameDrawOn(target);
+        f3m_gpu_begin_frame();
         if (in_interior)
             world_draw_interior(target, &interior_cell, eye,
                                 yaw * (180.0f / 3.14159265f),
@@ -687,16 +834,52 @@ int world_run(const char* dir, int max_frames)
             all_tev += fs->tev_updates; all_texbind += fs->tex_binds;
             ++win_stat_frames; ++all_stat_frames;
         }
-        if (crosshair)
+        if (!skip_topui)
+            top_ui_draw();
+        if (crosshair && trace)
         {
-            f3m_draw_crosshair();
-            if (trace)
-            {
-                C3D_FrameSync();
-                plat_log("world: trace crosshair\n");
-            }
+            C3D_FrameSync();
+            plat_log("world: trace top ui\n");
         }
         C3D_FrameEnd(0);
+        if (!skip_pipboy)
+            pipboy_draw();
+        if ((frames % 60) == 0)
+        {
+            EventFrameStats st;
+            const F3mStats* fs = f3m_stats();
+            const TopUiMetrics* tm = top_ui_metrics();
+            size_t tex_vram = 0, tex_linear = 0;
+            memset(&st, 0, sizeof st);
+            st.fps = fps;
+            st.gpu_ms = -1.0f;
+            if (freq)
+            {
+                st.update_ms = (float)((double)(update_end - update_start) *
+                                       1000.0 / (double)freq);
+                st.draw_ms = (float)((double)(draw_end - draw_start) *
+                                     1000.0 / (double)freq);
+            }
+            st.draws = fs->draws;
+            st.triangles = fs->triangles;
+            st.meshes = fs->meshes;
+            st.culled = fs->culled;
+            st.resident_cells = world_resident_count();
+            st.resident_lod = world_resident_lod_count();
+            st.textures = f3m_texture_cache_count();
+            st.ui_quads = (int)tm->quads;
+            st.ui_glyphs = (int)tm->text_glyphs;
+            st.physics_bodies = -1;
+            st.physics_awake = -1;
+            event_log_frame_stats(&st);
+            f3m_texture_cache_bytes(&tex_vram, &tex_linear);
+            event_log_write(EVT_MEM,
+                            "event=texture_cache count=%d vram_bytes=%u "
+                            "linear_bytes=%u deferred=%d",
+                            f3m_texture_cache_count(),
+                            (unsigned)tex_vram, (unsigned)tex_linear,
+                            f3m_deferred_free_count());
+        }
         if (trace)
         {
             plat_log("world: frame %d end\n", frames);
@@ -754,6 +937,50 @@ int world_run(const char* dir, int max_frames)
             timing_frames = 0;
             win_draws = win_tris = win_meshes = win_culled = 0;
             win_tev = win_texbind = win_stat_frames = 0;
+            {
+                const PipBoyMetrics* m = pipboy_metrics();
+                plat_log("pipboy: tab %d mode %d paused %d update %lu us draw %lu us "
+                         "glyphs %lu rects %lu notify %lu\n",
+                         m->tab, m->mode, game_is_paused() ? 1 : 0,
+                         (unsigned long)m->update_us, (unsigned long)m->draw_us,
+                         (unsigned long)m->text_glyphs, (unsigned long)m->draw_rects,
+                         (unsigned long)m->notifications);
+                {
+                    const TopUiMetrics* tm = top_ui_metrics();
+                    plat_log("topui: overlay %d update %lu us draw %lu us "
+                             "quads %lu glyphs %lu markers %lu/%lu notify %lu "
+                             "alloc %lu\n",
+                             tm->overlay, (unsigned long)tm->update_us,
+                             (unsigned long)tm->draw_us,
+                             (unsigned long)tm->quads,
+                             (unsigned long)tm->text_glyphs,
+                             (unsigned long)tm->markers,
+                             (unsigned long)tm->markers_skipped,
+                             (unsigned long)tm->notifications,
+                             (unsigned long)tm->allocations);
+                    event_log_write(EVT_UI,
+                                    "event=ui topui_overlay=%d "
+                                    "topui_update_us=%lu topui_draw_us=%lu "
+                                    "topui_quads=%lu topui_glyphs=%lu "
+                                    "markers=%lu/%lu pipboy_tab=%d "
+                                    "pipboy_mode=%d pipboy_update_us=%lu "
+                                    "pipboy_draw_us=%lu pipboy_glyphs=%lu "
+                                    "pipboy_rects=%lu pipboy_notify=%lu",
+                                    tm->overlay,
+                                    (unsigned long)tm->update_us,
+                                    (unsigned long)tm->draw_us,
+                                    (unsigned long)tm->quads,
+                                    (unsigned long)tm->text_glyphs,
+                                    (unsigned long)tm->markers,
+                                    (unsigned long)tm->markers_skipped,
+                                    m->tab, m->mode,
+                                    (unsigned long)m->update_us,
+                                    (unsigned long)m->draw_us,
+                                    (unsigned long)m->text_glyphs,
+                                    (unsigned long)m->draw_rects,
+                                    (unsigned long)m->notifications);
+                }
+            }
         }
     }
 
@@ -775,6 +1002,8 @@ int world_run(const char* dir, int max_frames)
                  (double)all_texbind / all_stat_frames);
     if (in_interior)
         leave_interior(&interior_cell, &interior_scene);
+    top_ui_shutdown();
+    pipboy_shutdown();
     world_free();
     f3m_gpu_shutdown(target);
     return frames;

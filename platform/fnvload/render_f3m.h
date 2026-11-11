@@ -13,6 +13,9 @@ extern "C" {
 #define F3M_MAX_MESHES 160
 #define F3M_MAX_CELLS 32
 #define F3M_CELL_NAME 64
+/* Maximum indices per submitted draw.  Very large plant meshes are split into
+ * chunks to keep one PICA/Vulkan draw bounded. */
+#define F3M_MAX_CHUNK_INDICES (8192 * 3)
 
 typedef struct
 {
@@ -139,6 +142,9 @@ const F3mStats* f3m_stats(void);
  * mesh shader; f3m_gpu_shutdown releases them. */
 bool f3m_gpu_init(C3D_RenderTarget** target);
 void f3m_gpu_shutdown(C3D_RenderTarget* target);
+/* Restore the F3M shader program / depth / cull state after another GPU pass
+ * changed it.  Call once per 3D frame, before drawing. */
+void f3m_gpu_begin_frame(void);
 
 /* Scene metadata: reads F3M1/F3M2 headers and skips geometry.  Cell geometry
  * is loaded on demand with f3m_load_cell_into so streaming keeps only a ring
@@ -172,6 +178,8 @@ void f3m_cell_load_abort(F3mCell* dst);
 bool f3m_cell_load_active(const F3mCell* dst);
 
 int f3m_texture_cache_count(void);
+void f3m_texture_cache_bytes(size_t* vram, size_t* linear);
+int f3m_deferred_free_count(void);
 void f3m_texture_cache_clear(void);
 /* Drop every cached texture no resident cell references any more.  Called by
  * f3m_unload_cell(); returns the number of freed entries. */
@@ -204,6 +212,20 @@ bool f3m_cell_visible(const F3mCell* cell, const float eye[3],
                       float yaw_deg, float pitch_deg);
 /* Minimal first-person crosshair in clip space, drawn after the world. */
 void f3m_draw_crosshair(void);
+/* Physics debug draw: an unlit box at a world-space centre with half extents
+ * and a quaternion rotation, coloured 0xRRGGBBAA.  Call after the cell pass
+ * and after f3m_camera_begin(); the camera modelView is restored before it
+ * returns.  Does nothing until f3m_gpu_init() has run. */
+void f3m_draw_debug_box(const float centre[3], const float half[3],
+                        const float rotation[4], u32 rgba);
+/* Screen-space 2D overlay batch for the top-screen HUD.  Coordinates are
+ * normalised device coordinates (-1..1); call inside the active C3D frame
+ * after the 3D pass.  Colours are 0xRRGGBBAA. */
+void f3m_ui_begin(void);
+void f3m_ui_quad(float x0, float y0, float x1, float y1, u32 rgba);
+void f3m_ui_tri(float x0, float y0, float x1, float y1, float x2, float y2,
+                u32 rgba);
+void f3m_ui_end(void);
 void f3m_draw_cell(C3D_RenderTarget* target, F3mCell* cell, const float eye[3],
                    float yaw_deg, float pitch_deg, float far_plane);
 /* Debug viewer: use the cell camera or the old auto-orbit framing. */

@@ -257,8 +257,8 @@ def _fallback_model(source: str, settings: dict, out_dir: str, game: str,
         }
 
     model = import_nif(source, game=game)
-    optimized, _stats = simplify_model(
-        model, settings_from_profile(profile, ratio))
+    full_settings = settings_from_profile(profile, ratio)
+    optimized, _stats = simplify_model(model, full_settings)
     metrics = metrics_report(model, optimized)
     limits = _limits(profile)
     validation = validate(model, optimized, metrics, limits=limits,
@@ -282,9 +282,12 @@ def _fallback_model(source: str, settings: dict, out_dir: str, game: str,
             "validation": export_validation,
             "cache": "miss",
         }
+    # Store the full optimizer settings in the recipe: reapplying with only
+    # {"target_ratio": ...} uses default weights and produces different bytes,
+    # which fails verify ("reapplied output hash differs").
     recipe = make_recipe(
         model, classification, profile,
-        [{"type": "simplify", "settings": {"target_ratio": ratio}}],
+        [{"type": "simplify", "settings": full_settings.to_dict()}],
         metrics, validation,
         review={"status": "pending", "author": "converter-fallback",
                 "notes": f"{settings.get('profile')} fallback profile"})
@@ -401,7 +404,7 @@ def _fallback_texture(source: str, settings: dict, out_dir: str, game: str,
 def _materialize_bsa(item: dict, out_dir: str) -> str:
     """Extract one winning BSA entry to a scratch file for conversion."""
     import bsa as bsa_mod
-    archive = bsa_mod.Bsa(item["source_path"])
+    archive = bsa_mod.open_cached(item["source_path"])
     entry = archive.find(item.get("inner") or item["virtual_path"])
     if entry is None:
         raise FileNotFoundError(item.get("inner") or item["virtual_path"])

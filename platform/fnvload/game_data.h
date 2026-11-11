@@ -32,6 +32,43 @@ extern "C" {
 #define G5M_DOOR_EXTERIOR 1
 #define G5M_DOOR_INTERIOR 2
 
+/* Version 3 added the per-cell dynamic-object section.  Readers accept both. */
+#define G5M_VERSION_MIN 2
+#define G5M_VERSION_MAX 3
+
+/* On-disk body types.  Must match PhysicsBodyType in physics_objects.h. */
+#define G5M_BODY_STATIC 0
+#define G5M_BODY_DYNAMIC 1
+#define G5M_BODY_KINEMATIC 2
+#define G5M_BODY_TRIGGER 3
+#define G5M_BODY_PROJECTILE 4
+
+/* On-disk body flags.  Must match PHYSICS_FLAG_* in physics_objects.h. */
+#define G5M_FLAG_PICKUP 0x0001u
+#define G5M_FLAG_PUSH 0x0002u
+#define G5M_FLAG_THROW 0x0004u
+#define G5M_FLAG_ACTIVATE 0x0008u
+#define G5M_FLAG_BREAKABLE 0x0010u
+#define G5M_FLAG_PERSISTENT 0x0020u
+#define G5M_FLAG_NO_PLAYER_COLLIDE 0x0040u
+#define G5M_FLAG_APPROXIMATED 0x0080u
+#define G5M_FLAG_LOCKED 0x0100u
+#define G5M_FLAG_DOOR 0x0200u
+#define G5M_FLAG_TRIGGER 0x0400u
+
+/* On-disk interaction bits.  Must match PHYSICS_ACTION_* in
+ * physics_interaction.h. */
+#define G5M_ACTION_PUSH 0x01u
+#define G5M_ACTION_PICKUP 0x02u
+#define G5M_ACTION_DROP 0x04u
+#define G5M_ACTION_THROW 0x08u
+#define G5M_ACTION_ACTIVATE 0x10u
+#define G5M_ACTION_OPEN 0x20u
+#define G5M_ACTION_TRIGGER 0x40u
+#define G5M_ACTION_DAMAGE 0x80u
+
+#define G5M_DYNAMIC_RECORD_SIZE 108
+
 typedef struct
 {
     u32 form_id;
@@ -60,6 +97,25 @@ typedef struct
 typedef struct
 {
     u32 form_id;
+    u32 base_form_id;
+    u32 flags;
+    u32 body_type;
+    u32 shape_type;
+    float position[3];
+    float rotation[4];     /* quaternion x, y, z, w */
+    float shape_data[8];
+    float mass;
+    float friction;
+    float restitution;
+    u32 material;
+    u32 interaction_flags;
+    u32 breakable_id;
+    u32 linked_reference;
+} G5mDynamic;
+
+typedef struct
+{
+    u32 form_id;
     int gx, gy;
     u32 flags;
     float terrain[G5M_TERRAIN_POINTS];
@@ -67,6 +123,8 @@ typedef struct
     G5mDoor* doors;
     int shape_count;
     G5mShape* shapes;
+    int dynamic_count;
+    G5mDynamic* dynamics;
 } G5mCell;
 
 typedef struct

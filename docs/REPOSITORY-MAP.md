@@ -43,6 +43,8 @@ There is no root `README.md`. The closest user-facing entry points are
 | `REPOSITORY-MAP.md` | **Canonical** | This file |
 | `BUILD-AND-TEST.md` | **Canonical** | Build, test, emulator, CI and debug-switch commands |
 | `ASSET-PIPELINE.md` | **Canonical** | Deterministic pipeline, AI boundary, status/hash rules |
+| `AUTHOR.md` | **Canonical** | `ce-author` contracts, evidence, candidates, providers, sessions, review, packs |
+| `PROMPT-fnv-full-conversion.md` | **Operational prompt** | End-to-end base-game conversion runbook and gates |
 | `CONVERTER.md` | **Canonical** | Converter CLI, VFS, recipe packs, fallback profiles, overlay |
 | `formats/F3M.md` | **Canonical** | F3M1/F3M2 binary contract |
 | `formats/G5M.md` | **Canonical** | G5M1 game-data contract |
@@ -55,6 +57,7 @@ There is no root `README.md`. The closest user-facing entry points are
 | `NIFLOD-NEXT.md` | Historical (Russian) | niflod handoff and milestones |
 | `NIFLOD-VERSIONS.md` | Historical | Version migration notes |
 | `PLAN-stage5.md` | Historical (Russian) | Stage-5 playable slice and M5 world plan |
+| `TOP-UI.md` | **Canonical** | Top-screen gameplay HUD: layout, modules, input, pause, tests |
 | `PLAN-optimization.md` | Historical (Russian) | Render/streaming optimization measurements and plan |
 | `AGENT_PROMPT.md` | **Contract input** | External agent role, rules and JSON API usage |
 | `HANDOFF.md` | Historical | Large handoff log |
@@ -112,10 +115,59 @@ similar 3DS OS code. Any deduplication must preserve both build paths.
 | `world_run.c` | Free-fly M5 viewer, autoplay, profiling log | `runtime/` + `diagnostics/` |
 | `game.c/.h` | Stage-5 game loop, transitions, fade | `runtime/` |
 | `game_data.c/.h` | G5M1 reader and scene structures | `runtime/` or `streaming/` |
-| `collision.c/.h` | Terrain height, capsule vs static shapes | `collision/` |
+| `collision.c/.h` | Terrain height, capsule vs static shapes, `collision_physics_query()` static-world adapter | `collision/` |
+| `physics_shapes.c/.h` | Dynamic shapes, quaternions, narrowphase | `physics/` |
+| `physics_events.c/.h` | Bounded physics event ring | `physics/` |
+| `physics_objects.c/.h` | Body pool and object state machine | `physics/` |
+| `physics_broadphase.c/.h` | AABB bucket grid and large-body list | `physics/` |
+| `physics_solver.c/.h` | Sequential-impulse contact solver | `physics/` |
+| `physics.c/.h` | Physics world, config, metrics, fixed step | `physics/` |
+| `physics_interaction.c/.h` | Probe, pickup, drop, throw, push, activate, damage, hold | `physics/` |
+| `physics_projectiles.c/.h` | Swept-sphere projectiles | `physics/` |
+| `physics_save.c/.h` | `PHS1` v1 persistent state | `physics/` |
+| `physics_debug.c/.h` | Debug draw callback, metrics formatting | `physics/` |
 | `player.c/.h` | Player capsule and movement | `player/` |
 | `interact.c/.h` | Door ray, prompt | `player/` or `runtime/` |
-| `hud.c/.h` | Bottom-screen HUD | `hud/` |
+| `hud.c/.h` | Compatibility shim: feeds the Pip-Boy debug overlay | `hud/` |
+| `game_pause.c/.h` | Explicit pause-reason stack (inventory/settings/dialogue/dead) | `runtime/` |
+| `game_state.c/.h` | Authoritative gameplay state, events, player/inventory/world/quest/time, Pip-Boy snapshot | `runtime/` |
+| `save_format.c/.h` | `CES1` header, bounded writer/reader, CRC, section parser | `persistence/` |
+| `save_player.c/.h` | Player transform/vitals/status-effect section | `persistence/` |
+| `save_inventory.c/.h` | Inventory section with stable FormIDs and flags | `persistence/` |
+| `save_world.c/.h` | Persistent reference state by FormID and cell | `persistence/` |
+| `save_quests.c/.h` | Quest and game-time sections | `persistence/` |
+| `save_physics.c/.h` | Dynamic-object logical state section | `persistence/` |
+| `save_metadata.c/.h` | Slot-list summary section | `persistence/` |
+| `save_game.c/.h` | Slot API, atomic replace, verification, load bridge | `persistence/` |
+| `save_debug.c/.h` | Save diagnostics, section summaries | `persistence/` |
+| `save_physics_bridge.c/.h` | Physics world <-> GameState dynamic registry adapter | `persistence/` + `physics/` |
+| `pipboy.c/.h` | Live lower-screen device, input routing, notifications, metrics | `hud/pipboy/` |
+| `pipboy_state.c/.h` | Tabs, modal stack, pause push/pop | `hud/pipboy/` |
+| `pipboy_input.c/.h` | Hit testing, focus movement, layout rects, bindings | `hud/pipboy/` |
+| `pipboy_draw.c/.h` | Software 2D primitives into the BGR8 framebuffer | `hud/pipboy/` |
+| `pipboy_text.c/.h`, `pipboy_font_data.h` | Procedural 3x5 pixel font | `hud/pipboy/` |
+| `pipboy_theme.c/.h` | Palette object (green/amber/blue) | `hud/pipboy/` |
+| `pipboy_assets.c/.h` | Procedural status icons | `hud/pipboy/` |
+| `pipboy_notify.c/.h` | Bounded notification queue | `hud/pipboy/` |
+| `pipboy_settings.c/.h` | Settings screen + versioned `pipboy.cfg` persistence | `hud/pipboy/` |
+| `pipboy_inventory.c/.h` | Inventory provider vtable + placeholder items | `hud/pipboy/` |
+| `pipboy_items.c/.h` | ITEMS modal | `hud/pipboy/` |
+| `pipboy_stat.c/.h` | STAT tab | `hud/pipboy/` |
+| `pipboy_data.c/.h` | DATA tab (quests, log, locations, stats) | `hud/pipboy/` |
+| `pipboy_map.c/.h` | MAP tab (world/screen conversion, pan, zoom) | `hud/pipboy/` |
+| `top_ui.c/.h` | Top-screen HUD orchestration, snapshot copy, metrics | `hud/top/` |
+| `top_ui_theme.c/.h` | Top HUD palette derived from the Pip-Boy theme | `hud/top/` |
+| `top_ui_draw.c/.h` | Screen-space quad/triangle batch into the F3M shader pass | `hud/top/` |
+| `top_ui_text.c/.h` | Bitmap text, wrapping and clipping | `hud/top/` |
+| `top_ui_crosshair.c/.h` | Crosshair states and debounce | `hud/top/` |
+| `top_ui_prompt.c/.h` | Interaction prompt from `TopInteraction` | `hud/top/` |
+| `top_ui_feedback.c/.h` | Damage indicators and bounded notifications | `hud/top/` |
+| `top_ui_status.c/.h` | Compact HP/AP/ammo/radiation/effect status | `hud/top/` |
+| `top_ui_markers.c/.h` | World marker projection, edge clamping and drawing | `hud/top/` |
+| `top_ui_dialogue.c/.h` | Dialogue overlay and shared pause reason | `hud/top/` |
+| `top_ui_assets.c/.h`, `top_ui_assets.manifest` | Procedural HUD icons + converted-atlas contract | `hud/top/` |
+| `tests/` | Host unit tests for the platform-neutral UI logic | `tests/` |
+| `tools/gen_pipboy_font.py` | Generates `pipboy_font_data.h` | `tools/` |
 | `read_delay.c/.h` | Deterministic SD read delay | `diagnostics/` |
 | `os_3ds.c` | 3DS OS support used by this build | `runtime/` |
 | `shims.c` | Local shims for this build | `runtime/` |
@@ -194,7 +246,8 @@ scene, run length and CPU/GPU settings.
 | `nif.py` | NIF 20.2.0.7 reader, meshes, materials, bhk collision | library |
 | `dds.py` | DDS decode/encode | library |
 | `f3m.py` | F3M1/F3M2 reader/writer (v1–v5) | library |
-| `game_data.py` | G5M1 reader/writer (v2) | library |
+| `game_data.py` | G5M1 reader/writer (v3 written, v2–v3 read) | library |
+| `dynamic_objects.py` | REFR + base form → G5M v3 dynamic-object records | library |
 | `world_index.py` | W5M1 reader/writer (v1) | library |
 | `terrain_bake.py` | Terrain layer compositing | library |
 | `cell_probe.py` | Inspect candidate cells | CLI |
@@ -206,7 +259,7 @@ scene, run length and CPU/GPU settings.
 | `convert_textures.py` | DDS → resized DDS/TGA → `.t3x` | CLI |
 | `convert_model.py` | One NIF/model → F3M/model assets | CLI |
 | `README.md` | Detailed format and usage documentation (Russian) | docs |
-| `test_*.py` | Asset tests | unittest |
+| `test_*.py` | Asset tests (`test_game_data.py`, `test_dynamic_objects.py`, ...) | unittest |
 
 Output naming is a contract. The current names are:
 
@@ -308,6 +361,31 @@ Canonical contract: `docs/CONVERTER.md`.
 
 ---
 
+## 6.1 `tools/author/` — AI recipe authoring frontend
+
+| File | Responsibility |
+|---|---|
+| `ce_author.py`, `__main__.py`, `ce-author.cmd` | CLI entry points |
+| `cli.py` | `init`, `scan`, `profile`, `candidates`, `analyze`, `review`, `approve`, `reject`, `export-recipes`, `verify`, `status`, `fixtures`, `migrate` |
+| `schemas.py` | Frozen request/response/session/region/recipe-state contracts |
+| `evidence.py` | Deterministic evidence package and view rendering |
+| `classify.py` | Deterministic classification and policy planner |
+| `candidates.py` | Bounded candidates, hard gates, documented ranking |
+| `regions.py` | Semantic region normalization and optimizer constraints |
+| `providers.py` | Provider-neutral `RecipeAgent`, JSONL/HTTP/static/null adapters |
+| `sessions.py` | Resumable session queue, append-only decisions, content-addressed cache |
+| `recipes.py` | Recipe writer, provenance, approval, migration, portable pack export |
+| `engine.py` | Inspect → classify → plan → candidates → AI → recipe orchestration |
+| `batch.py` | Deterministic queue, category concurrency, AI budgets, resume |
+| `review.py` | Portable review HTML and `review.json` |
+| `fixtures.py` | Synthetic fixture corpus and acceptance suite |
+| `tests/` | Contract, evidence, candidate, provider, session, recipe, engine, CLI and fixture tests |
+
+Canonical contract: `docs/AUTHOR.md`. The authoring tool writes recipes; the
+converter applies them. Neither duplicates the other.
+
+---
+
 ## 7. `tools/decompcc/`, `tools/stitch/`, `tools/dataextract/`
 
 | Path | Role | Constraints |
@@ -374,6 +452,7 @@ Emulator support must not be removed. Emulator timing is not hardware timing.
 | `convert_textures.py` | `.t3x`, resized DDS/TGA |
 | `convert_model.py` | Model F3M |
 | `tools/converter/ce_convert.py` | Resolved VFS, plan, transactional overlay, report |
+| `tools/author/ce_author.py` | Evidence, candidates, AI decisions, review, portable recipe packs |
 
 ### Optimization tooling
 

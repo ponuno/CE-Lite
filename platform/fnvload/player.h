@@ -20,6 +20,8 @@ typedef struct
 } Player;
 
 void player_init(Player* p, const float spawn[3], float yaw);
+/* Pip-Boy settings: look sensitivity multiplier and inverted pitch. */
+void player_set_look(float sensitivity, bool invert_y);
 void player_update(Player* p, float dt, u32 held, u32 down,
                    float pad_x, float pad_y);
 void player_eye(const Player* p, float eye[3]);

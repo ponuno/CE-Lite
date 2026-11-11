@@ -47,6 +47,7 @@ import convert_cell
 import convert_textures
 import esm as esm_mod
 import f3m
+import dynamic_objects
 import game_data
 import nif as nif_mod
 import terrain_bake
@@ -308,7 +309,8 @@ def write_cell_lod(esm, game, cell, out: str, esm_path: str, args, base,
 def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
                     refs, collision_cache, game: GameFiles,
                     no_collision: bool, no_doors: bool,
-                    shape_stats: dict) -> game_data.GameScene:
+                    shape_stats: dict,
+                    no_dynamic: bool = False) -> game_data.GameScene:
     gx = cell.grid_x
     gy = cell.grid_y
     game_cell = game_data.GameCell(form_id=cell.form_id, gx=gx, gy=gy)
@@ -345,6 +347,28 @@ def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
                 len(shape.indices) // 3
                 for shape in game_cell.shapes[before:])
 
+    if not no_dynamic:
+        for ref in refs:
+            form = esm.form(ref.base_id)
+            if form is None or not form.model or form.is_actor:
+                continue
+            if form.signature not in dynamic_objects.MOVABLE_SIGNATURES:
+                continue
+            model_key = form.model.replace("\\", "/").lower()
+            shapes = collision_cache.get(model_key)
+            if shapes is None:
+                try:
+                    data, _archive, _resolved = game.read_model(form.model)
+                    shapes = nif_mod.NifFile(data).collision_shapes()
+                except Exception:
+                    shapes = []
+                collision_cache[model_key] = shapes
+            if not shapes:
+                continue
+            dynamic_objects.append_dynamic(
+                game_cell, ref, form, shapes, convert_cell.ref_matrix(ref),
+                persistent=bool(ref.flags & 0x400), stats=shape_stats)
+
     if not no_doors:
         for ref in refs:
             if ref.teleport is None:
@@ -364,6 +388,8 @@ def build_cell_game(esm: esm_mod.EsmFile, converted, cell, spawn, spawn_yaw,
                 dest_pos=(ref.teleport.x, ref.teleport.y, ref.teleport.z),
                 dest_yaw=ref.teleport.rz,
             ))
+        if not no_dynamic:
+            dynamic_objects.append_door_bodies(game_cell, shape_stats)
 
     flags = game_data.SCENE_EXTERIOR
     if cell.water_height is not None:
@@ -468,7 +494,7 @@ def convert_interior_cell(esm: esm_mod.EsmFile, game: GameFiles, cell, out: str,
     gscene = convert_area.build_game_scene(
         esm, [item], None, spawn, spawn_yaw, [],
         no_doors=args.no_doors, game=game,
-        no_collision=args.no_collision)
+        no_collision=args.no_collision, no_dynamic=args.no_dynamic)
     game_data.write_g5m(game_path, [gscene])
     entry_cache[key] = {
         "signature": signature,
@@ -682,6 +708,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not write bhk collision shapes")
     ap.add_argument("--no-doors", action="store_true",
                     help="do not write REFR.XTEL door links")
+    ap.add_argument("--no-dynamic", action="store_true",
+                    help="do not write G5M v3 dynamic physics objects")
     ap.add_argument("--no-interiors", action="store_true",
                     help="do not convert interior cells reachable from the "
                          "region's doors")
@@ -845,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
     index.lod_dir = "lod/"
 
     collision_cache: dict[str, list] = {}
-    shape_stats = {"shapes": 0, "triangles": 0}
+    shape_stats = {"shapes": 0, "triangles": 0, "dynamic": 0, "doors": 0}
     converted_cells = []
     errors: list[str] = []
     missing_textures: set[str] = set()
@@ -911,7 +939,8 @@ def main(argv: list[str] | None = None) -> int:
             scene = build_cell_game(
                 esm, result, cell, spawn_pos, spawn_yaw,
                 refs_by_grid.get((gx, gy), []), collision_cache, GAME,
-                args.no_collision, args.no_doors, shape_stats)
+                args.no_collision, args.no_doors, shape_stats,
+                args.no_dynamic)
             game_data.write_g5m(game_path, [scene])
             if want_lod:
                 write_cell_lod(esm, GAME, cell, out, esm_path, args, base,
@@ -1036,6 +1065,8 @@ def main(argv: list[str] | None = None) -> int:
         "triangles": total_triangles,
         "collision_shapes": shape_stats["shapes"],
         "collision_triangles": shape_stats["triangles"],
+        "dynamic_objects": shape_stats.get("dynamic", 0),
+        "dynamic_doors": shape_stats.get("doors", 0),
         "missing_textures": sorted(missing_textures),
         "missing_normals": sorted(missing_normals),
         "sky_textures": sky_report,

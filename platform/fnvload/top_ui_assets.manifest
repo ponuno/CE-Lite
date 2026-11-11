@@ -1,0 +1,53 @@
+# CE-Lite top-screen UI atlas manifest
+#
+# The top-screen HUD can consume a single converted atlas.  Until the
+# conversion pipeline emits it, top_ui_assets.c draws procedural fallbacks
+# from solid rectangles and triangles; the slots below are the stable contract
+# between the converter and the renderer.
+#
+# Source assets are derived copies from Fallout: New Vegas interface data.
+# Never edit the source game files.
+#
+# Format:
+#   atlas <name> <width> <height> <format>
+#   slot <id> <x> <y> <w> <h> <source> <fallback>
+#
+# The converter may repack the coordinates; ids stay stable.
+
+atlas top_ui 512 512 RGBA8
+
+# Crosshair states (16x16 cells).
+slot crosshair_neutral     0   0   16 16  interface/crosshairs/neutral      procedural
+slot crosshair_interact    16  0   16 16  interface/crosshairs/interact     procedural
+slot crosshair_door        32  0   16 16  interface/crosshairs/door         procedural
+slot crosshair_actor       48  0   16 16  interface/crosshairs/actor        procedural
+slot crosshair_hostile     64  0   16 16  interface/crosshairs/hostile      procedural
+slot crosshair_item        80  0   16 16  interface/crosshairs/item         procedural
+slot crosshair_terminal    96  0   16 16  interface/crosshairs/terminal     procedural
+slot crosshair_locked      112 0   16 16  interface/crosshairs/locked       procedural
+
+# Action and warning icons (16x16 cells).
+slot icon_health           0   16  16 16  interface/icons/health           procedural
+slot icon_ammo             16  16  16 16  interface/icons/ammo             procedural
+slot icon_rad              32  16  16 16  interface/icons/radiation        procedural
+slot icon_effect           48  16  16 16  interface/icons/effect           procedural
+slot icon_warning          64  16  16 16  interface/icons/warning          procedural
+
+# World markers (12x12 cells).
+slot marker_quest          0   32  12 12  interface/markers/quest          procedural
+slot marker_door           12  32  12 12  interface/markers/door           procedural
+slot marker_location       24  32  12 12  interface/markers/location       procedural
+slot marker_npc            36  32  12 12  interface/markers/npc            procedural
+slot marker_loot           48  32  12 12  interface/markers/loot           procedural
+slot marker_transition     60  32  12 12  interface/markers/transition     procedural
+
+# Button glyphs and dialogue decorations.
+slot button_a              0   48  16 16  interface/buttons/a              procedural
+slot button_b              16  48  16 16  interface/buttons/b              procedural
+slot dialogue_frame        0   64  64 32  interface/dialogue/frame         procedural
+slot speaker_portrait      72  64  32 32  interface/dialogue/portrait      procedural
+
+# Fonts: the renderer keeps the procedural 3x5 font (pipboy_font_data.h) as a
+# low-cost fallback.  A converted bitmap font can replace it by filling
+# glyph cells here and switching top_ui_text.c to atlas sampling.
+font top_ui_3x5 fallback=pipboy_font_3x5

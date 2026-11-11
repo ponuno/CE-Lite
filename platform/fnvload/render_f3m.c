@@ -17,6 +17,7 @@
 #include "read_delay.h"
 #include "render_f3m.h"
 #include "meshview_shbin.h"
+#include "event_log.h"
 
 static F3mCell s_cells[F3M_MAX_CELLS];
 static F3mCell s_active;
@@ -34,6 +35,10 @@ static int s_uLoc_tex1scale;
 static int s_uLoc_posscale;
 static int s_uLoc_origin;
 static C3D_Mtx s_projection;
+/* View matrix captured by f3m_camera_begin().  The physics debug draw needs
+ * it to place world-space boxes without re-deriving the camera. */
+static C3D_Mtx s_view;
+static bool s_view_valid;
 static C3D_LightEnv s_light_env;
 static C3D_Light s_light;
 static C3D_LightLut s_lut;
@@ -56,6 +61,11 @@ static C3D_Tex* s_sky_game_tex;
 static Tex3DS_Texture s_sky_game_t3x;
 static C3D_FogLut s_fog_lut;
 static void* s_cross_block;
+/* Physics debug draw: a unit cube in [-1,1] with flat per-face normals. */
+#define F3M_DEBUG_BOX_VERTS 24
+#define F3M_DEBUG_BOX_INDICES 36
+static void* s_debug_box_block;
+static u16 s_debug_box_index_count;
 /* Per-mesh frustum state, captured by f3m_camera_begin().  PICA has no
  * hardware vertex clipper: every mesh behind or beside the camera still
  * costs its full vertex load, so rejecting whole AABBs is a real win. */
@@ -85,6 +95,15 @@ static bool s_batch_colors;
  *   notrans.txt  - skip the transparent pass entirely */
 static bool s_dbg_notex;
 static bool s_dbg_noalpha;
+static bool s_dbg_noatestblend;
+static bool s_dbg_noatest;
+static bool s_dbg_atest_opaque;
+static bool s_dbg_nowater;
+static bool s_dbg_noeffects;
+static bool s_dbg_notrans_untex;
+static bool s_dbg_all_opaque;
+static bool s_dbg_notrans_big;
+static bool s_dbg_big_meshes;
 static bool s_dbg_notrans;
 /* nomip.txt: sample only mip level 0.  Useful for telling a texture-content
  * artefact (visible at any distance) from a mip-chain artefact (only far). */
@@ -154,6 +173,38 @@ static u32 batch_color(int index)
 
 static int s_cross_index_count;
 
+/* Top-screen HUD batch.  Vertices match the F3M shader attributes (position,
+ * UV, packed normal, packed tangent) but are only 28 bytes each.  The batch is
+ * built once per frame and submitted as one draw per colour run, so the vertex
+ * buffer is never overwritten while the GPU may still be reading it. */
+typedef struct
+{
+    float position[3];
+    float uv[2];
+    s8 normal[4];
+    s8 tangent[4];
+} F3mUiVertex;
+
+#define F3M_UI_MAX_QUADS 1024
+#define F3M_UI_MAX_VERTS (F3M_UI_MAX_QUADS * 6)
+#define F3M_UI_MAX_RUNS  96
+
+typedef struct
+{
+    int first;
+    int count;
+    u32 color;
+} F3mUiRun;
+
+static F3mUiVertex* s_ui_verts;
+static u16* s_ui_indices;
+static F3mUiRun s_ui_runs[F3M_UI_MAX_RUNS];
+static int s_ui_vert_count;
+static int s_ui_run_count;
+static u32 s_ui_color;
+static bool s_ui_has_color;
+static C3D_TexEnv* s_ui_env0;
+
 /* Path-keyed texture cache shared by every resident cell.  A streamed world
  * repeats the same wall/terrain textures in neighbouring cells; importing a
  * .t3x once keeps the linear heap flat and avoids SD reads on every swap. */
@@ -165,12 +216,56 @@ typedef struct
     Tex3DS_Texture t3x;
     int refs;
     bool failed;
+    bool on_vram;
+    size_t bytes;
 } F3mTexEntry;
 static F3mTexEntry s_tex_cache[F3M_TEX_CACHE_MAX];
 static int s_tex_cache_count;
+/* Keep a slice of VRAM free for the render target/depth and for the next
+ * texture.  The 3DS has 6 MiB of VRAM; five full Goodsprings cells otherwise
+ * consume almost all of it, and allocations at that point are where the
+ * emulator's Vulkan backend becomes unstable. */
+#define F3M_TEX_VRAM_BUDGET  (4u * 1024u * 1024u)
+#define F3M_TEX_VRAM_RESERVE (768u * 1024u)
+static size_t s_tex_vram_bytes;
+static size_t s_tex_linear_bytes;
 /* Frees are deferred until the next draw, which happens after
  * C3D_FrameBegin(SYNCDRAW) has waited for the previous frame. */
 static bool s_collect_pending;
+/* Streamed cell geometry has the same lifetime rule as textures: unloads run
+ * before C3D_FrameBegin(SYNCDRAW), while the GPU may still be reading the
+ * previous frame's vertex/index buffers.  linearFree() would hand that memory
+ * straight to the next cell, so only queue it here and release it at the same
+ * safe point as the textures. */
+#define F3M_DEFERRED_FREE_MAX 4096
+static void* s_deferred_free[F3M_DEFERRED_FREE_MAX];
+static int s_deferred_free_count;
+
+static void defer_linear_free(void* ptr)
+{
+    if (!ptr) return;
+    if (s_deferred_free_count < F3M_DEFERRED_FREE_MAX)
+    {
+        s_deferred_free[s_deferred_free_count++] = ptr;
+        return;
+    }
+    /* Should not happen with the 5-cell ring, but never let the queue grow
+     * into an overflow: leak one block rather than free memory the GPU may
+     * still be reading. */
+    plat_log("render: deferred free queue full; leaking %p\n", ptr);
+}
+
+static void flush_deferred_frees(void)
+{
+    for (int i = 0; i < s_deferred_free_count; ++i)
+        linearFree(s_deferred_free[i]);
+    s_deferred_free_count = 0;
+}
+
+int f3m_deferred_free_count(void)
+{
+    return s_deferred_free_count;
+}
 
 static void release_texture_slot(int slot)
 {
@@ -190,6 +285,12 @@ int f3m_texture_cache_count(void)
     return n;
 }
 
+void f3m_texture_cache_bytes(size_t* vram, size_t* linear)
+{
+    if (vram) *vram = s_tex_vram_bytes;
+    if (linear) *linear = s_tex_linear_bytes;
+}
+
 static void free_texture_entry(F3mTexEntry* entry)
 {
     if (entry->t3x) Tex3DS_TextureFree(entry->t3x);
@@ -197,6 +298,15 @@ static void free_texture_entry(F3mTexEntry* entry)
     {
         if (entry->tex->data) C3D_TexDelete(entry->tex);
         free(entry->tex);
+    }
+    if (entry->bytes)
+    {
+        if (entry->on_vram)
+            s_tex_vram_bytes = s_tex_vram_bytes > entry->bytes
+                             ? s_tex_vram_bytes - entry->bytes : 0;
+        else
+            s_tex_linear_bytes = s_tex_linear_bytes > entry->bytes
+                               ? s_tex_linear_bytes - entry->bytes : 0;
     }
     memset(entry, 0, sizeof *entry);
 }
@@ -210,6 +320,8 @@ void f3m_texture_cache_clear(void)
     for (int i = 0; i < s_tex_cache_count; ++i)
         free_texture_entry(&s_tex_cache[i]);
     s_tex_cache_count = 0;
+    s_tex_vram_bytes = 0;
+    s_tex_linear_bytes = 0;
 }
 
 int f3m_texture_cache_collect(void)
@@ -236,10 +348,21 @@ int f3m_texture_cache_collect(void)
         ++freed;
     }
     if (freed)
+    {
         plat_log("render: texture cache collect %d (%u KiB), vram free %u KiB, "
                  "linear free %u KiB\n", freed, (unsigned)(bytes >> 10),
                  (unsigned)(vramSpaceFree() >> 10),
                  (unsigned)(linearSpaceFree() >> 10));
+        event_log_write(EVT_GPU,
+                        "event=texture_collect freed=%d bytes=%u entries=%d "
+                        "cache_vram=%u cache_linear=%u vram_free=%u "
+                        "linear_free=%u",
+                        freed, (unsigned)bytes, f3m_texture_cache_count(),
+                        (unsigned)s_tex_vram_bytes,
+                        (unsigned)s_tex_linear_bytes,
+                        (unsigned)vramSpaceFree(),
+                        (unsigned)linearSpaceFree());
+    }
     return freed;
 }
 
@@ -273,6 +396,22 @@ static int find_texture(const char* key)
 static bool read_exact(FILE* f, void* out, size_t size)
 {
     return fread(out, 1, size, f) == size;
+}
+
+/* Bytes of GPU vertex/index storage a cell currently owns. */
+static size_t cell_gpu_bytes(const F3mCell* c)
+{
+    size_t bytes = 0;
+    int count = c ? c->mesh_count : 0;
+    if (count < 0) count = 0;
+    if (count > F3M_MAX_MESHES) count = F3M_MAX_MESHES;
+    for (int i = 0; i < count; ++i)
+    {
+        const F3mMesh* m = &c->meshes[i];
+        bytes += (size_t)m->vertex_count * m->vertex_stride;
+        bytes += (size_t)m->index_count * sizeof(u16);
+    }
+    return bytes;
 }
 
 /* Optional camera.txt for a single F3M1 scene: "x y z yaw_deg pitch_deg". */
@@ -342,13 +481,22 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
     /* Exteriors repeat the same wall/terrain textures in every cell.  PICA
      * samples ETC1 straight out of VRAM, so keeping them there leaves the
      * 12 MiB linear heap to streamed mesh data.  VRAM is a separate 6 MiB
-     * pool; if it is full or fragmented, fall back to linear memory rather
-     * than dropping the texture.  The .t3x is read via read_file_delayed()
-     * so the optional test latency applies to textures too. */
-    bool on_vram = true;
+     * pool; keep a budget for the render target/depth and for the next
+     * texture, and fall back to linear memory before the pool is full.  The
+     * .t3x is read via read_file_delayed() so the optional test latency
+     * applies to textures too. */
+    bool try_vram = true;
+#ifdef __3DS__
+    /* The .t3x payload is already the compressed image data, so its size is a
+     * good upper-bound estimate of the VRAM block. */
+    if (s_tex_vram_bytes + size + 8192u > F3M_TEX_VRAM_BUDGET ||
+        vramSpaceFree() < F3M_TEX_VRAM_RESERVE + size + 8192u)
+        try_vram = false;
+#endif
+    bool on_vram = try_vram;
     Tex3DS_Texture t3x = Tex3DS_TextureImport(data, size, entry->tex, NULL,
-                                              true);
-    if (!t3x)
+                                              try_vram);
+    if (!t3x && try_vram)
     {
         memset(entry->tex, 0, sizeof *entry->tex);
         on_vram = false;
@@ -363,6 +511,25 @@ static Tex3DS_Texture load_texture(const char* asset_root, const char* rel,
     }
     entry->t3x = t3x;
     entry->refs = 1;
+    entry->on_vram = on_vram;
+    /* Account for the allocated block before maxLevel is clamped for the
+     * no-mipmap path below; otherwise mipmapped textures are undercounted. */
+    entry->bytes = C3D_TexCalcTotalSize(entry->tex->size, entry->tex->maxLevel);
+    if (on_vram)
+        s_tex_vram_bytes += entry->bytes;
+    else
+        s_tex_linear_bytes += entry->bytes;
+    event_log_write(EVT_GPU,
+                    "event=texture_import path=%s w=%u h=%u fmt=%d bytes=%u "
+                    "where=%s cache_vram=%u cache_linear=%u vram_free=%u "
+                    "linear_free=%u",
+                    rel, (unsigned)entry->tex->width,
+                    (unsigned)entry->tex->height, (int)entry->tex->fmt,
+                    (unsigned)entry->bytes, on_vram ? "vram" : "linear",
+                    (unsigned)s_tex_vram_bytes,
+                    (unsigned)s_tex_linear_bytes,
+                    (unsigned)vramSpaceFree(),
+                    (unsigned)linearSpaceFree());
     unsigned long long freq = os_tick_freq();
     if (freq)
     {
@@ -735,8 +902,12 @@ static void free_meshes(F3mCell* c)
         if (m->normal_slot >= 0) release_texture_slot(m->normal_slot);
         m->tex_slot = -1;
         m->normal_slot = -1;
-        if (m->vertices) linearFree(m->vertices);
-        if (m->indices) linearFree(m->indices);
+        /* The GPU may still be reading these buffers from the previous
+         * frame; release them only after the next SYNCDRAW. */
+        if (m->vertices) defer_linear_free(m->vertices);
+        if (m->indices) defer_linear_free(m->indices);
+        m->vertices = NULL;
+        m->indices = NULL;
     }
     memset(c->meshes, 0, sizeof c->meshes);
     init_cell_slots(c);
@@ -986,6 +1157,8 @@ bool f3m_reload_cell_file(const F3mCell* meta, F3mCell* dst)
     dst->size = meta->size;
     dst->mesh_count = meta->mesh_count;
     dst->version = meta->version;
+    dst->grid_x = meta->grid_x;
+    dst->grid_y = meta->grid_y;
     snprintf(dst->path, sizeof dst->path, "%s", meta->path);
     dst->is_cell = true;
     s_version = meta->version ? meta->version : s_version;
@@ -1025,6 +1198,7 @@ bool f3m_reload_cell_file(const F3mCell* meta, F3mCell* dst)
 
 void f3m_texture_cache_flush(void)
 {
+    flush_deferred_frees();
     if (!s_collect_pending) return;
     s_collect_pending = false;
     f3m_texture_cache_collect();
@@ -1033,6 +1207,15 @@ void f3m_texture_cache_flush(void)
 void f3m_unload_cell(F3mCell* c)
 {
     if (!c) return;
+    if (c->mesh_count > 0)
+    {
+        event_log_write(EVT_STREAM,
+                        "event=cell_unload name=%s meshes=%d gpu_bytes=%u "
+                        "linear_free=%u",
+                        c->name[0] ? c->name : "-", c->mesh_count,
+                        (unsigned)cell_gpu_bytes(c),
+                        (unsigned)linearSpaceFree());
+    }
     free_meshes(c);
     memset(c, 0, sizeof *c);
     init_cell_slots(c);
@@ -1048,6 +1231,36 @@ static FILE* s_load_file;
 static void* s_load_buffer;
 static F3mCell* s_load_dst;
 static int s_load_next;
+static unsigned long long s_load_start_ticks;
+
+static void log_cell_loaded(const F3mCell* dst)
+{
+    unsigned long long freq = os_tick_freq();
+    float ms = 0.0f;
+    int big = 0;
+    for (int i = 0; i < dst->mesh_count && i < F3M_MAX_MESHES; ++i)
+    {
+        const F3mMesh* m = &dst->meshes[i];
+        if (m->vertex_count > 32767u ||
+            (m->transparent && m->index_count > 16384u * 3u))
+            ++big;
+    }
+    if (freq)
+        ms = (float)((double)(os_ticks() - s_load_start_ticks) * 1000.0 /
+                     (double)freq);
+    event_log_write(EVT_STREAM,
+                    "event=cell_loaded name=%s gx=%d gy=%d meshes=%d "
+                    "big_meshes=%d gpu_bytes=%u ms=%.1f linear_free=%u path=%s",
+                    dst->name[0] ? dst->name : "-", dst->grid_x, dst->grid_y,
+                    dst->mesh_count, big,
+                    (unsigned)cell_gpu_bytes(dst), ms,
+                    (unsigned)linearSpaceFree(), dst->path);
+    if (big && !s_dbg_big_meshes)
+        event_log_write(EVT_GPU,
+                        "event=mesh_skipped reason=vertices meshes=%d "
+                        "threshold=32767v/16384t path=%s",
+                        big, dst->path);
+}
 
 static void load_abort_current(void)
 {
@@ -1076,9 +1289,12 @@ bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst)
     dst->size = meta->size;
     dst->mesh_count = meta->mesh_count;
     dst->version = meta->version;
+    dst->grid_x = meta->grid_x;
+    dst->grid_y = meta->grid_y;
     snprintf(dst->path, sizeof dst->path, "%s", meta->path);
     dst->is_cell = true;
     dst->loaded = false;
+    s_load_start_ticks = os_ticks();
     /* load_mesh() reads the version of the file it is parsing; another cell
      * (or an LOD block) may have changed it since the metadata was read. */
     s_version = meta->version ? meta->version : s_version;
@@ -1088,6 +1304,12 @@ bool f3m_cell_load_begin(const F3mCell* meta, F3mCell* dst)
      * take many seconds.  A single large read then fmemopen() keeps the same
      * parser but removes the per-read latency. */
     size_t total = (size_t)meta->offset + (size_t)meta->size;
+    event_log_write(EVT_STREAM,
+                    "event=cell_load_begin name=%s gx=%d gy=%d path=%s "
+                    "meshes=%d file_bytes=%u linear_free=%u",
+                    dst->name, dst->grid_x, dst->grid_y, dst->path,
+                    dst->mesh_count, (unsigned)total,
+                    (unsigned)linearSpaceFree());
     if (total < (size_t)meta->offset || total == 0 || total > 64u * 1024u * 1024u)
     {
         plat_log("render: %s: bad size %u\n", meta->path, (unsigned)total);
@@ -1147,6 +1369,7 @@ int f3m_cell_load_step(F3mCell* dst)
         dst->loaded = true;
         for (int i = 0; i < 3; ++i)
             dst->center[i] = (dst->min[i] + dst->max[i]) * 0.5f;
+        log_cell_loaded(dst);
         return 1;
     }
     int index = s_load_next;
@@ -1157,6 +1380,9 @@ int f3m_cell_load_step(F3mCell* dst)
     {
         plat_log("render: cell '%s' mesh %d failed (linear free %u)\n",
                  dst->name, index, (unsigned)linearSpaceFree());
+        event_log_write(EVT_ERROR,
+                        "event=cell_load_failed name=%s mesh=%d linear_free=%u",
+                        dst->name, index, (unsigned)linearSpaceFree());
         load_abort_current();
         f3m_unload_cell(dst);
         return -1;
@@ -1168,6 +1394,7 @@ int f3m_cell_load_step(F3mCell* dst)
         dst->loaded = true;
         for (int i = 0; i < 3; ++i)
             dst->center[i] = (dst->min[i] + dst->max[i]) * 0.5f;
+        log_cell_loaded(dst);
         return 1;
     }
     return 0;
@@ -1471,6 +1698,62 @@ static bool setup_crosshair(void)
     return true;
 }
 
+static bool setup_debug_box(void)
+{
+    /* Unit cube in [-1,1] with one quad per face so the normals stay flat.
+     * f3m_draw_debug_box scales it by the body's half extents. */
+    size_t vb = (size_t)F3M_DEBUG_BOX_VERTS * sizeof(F3mVertex);
+    s_debug_box_block = linearAlloc(vb +
+                                    (size_t)F3M_DEBUG_BOX_INDICES * sizeof(u16));
+    if (!s_debug_box_block) return false;
+    memset(s_debug_box_block, 0,
+           vb + (size_t)F3M_DEBUG_BOX_INDICES * sizeof(u16));
+    F3mVertex* v = (F3mVertex*)s_debug_box_block;
+    u16* idx = (u16*)((u8*)s_debug_box_block + vb);
+    static const float axes[6][3] = {
+        { 1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f},
+        { 0.0f, 1.0f, 0.0f}, { 0.0f, -1.0f, 0.0f},
+        { 0.0f, 0.0f, 1.0f}, { 0.0f, 0.0f, -1.0f},
+    };
+    for (int f = 0; f < 6; ++f)
+    {
+        const float* n = axes[f];
+        float u[3] = { 0.0f, 0.0f, 0.0f };
+        if (fabsf(n[0]) > 0.5f) u[1] = 1.0f;
+        else u[0] = 1.0f;
+        float w[3] = {
+            n[1] * u[2] - n[2] * u[1],
+            n[2] * u[0] - n[0] * u[2],
+            n[0] * u[1] - n[1] * u[0],
+        };
+        for (int c = 0; c < 4; ++c)
+        {
+            float su = (c == 0 || c == 3) ? -1.0f : 1.0f;
+            float sw = (c < 2) ? -1.0f : 1.0f;
+            F3mVertex* vert = &v[f * 4 + c];
+            for (int k = 0; k < 3; ++k)
+            {
+                vert->position[k] = n[k] + u[k] * su + w[k] * sw;
+                vert->normal[k] = (s8)(n[k] * 127.0f);
+                vert->tangent[k] = (s8)(u[k] * 127.0f);
+            }
+            vert->uv[0] = 0.0f;
+            vert->uv[1] = 0.0f;
+        }
+        u16 base = (u16)(f * 4);
+        idx[f * 6 + 0] = base;
+        idx[f * 6 + 1] = (u16)(base + 1);
+        idx[f * 6 + 2] = (u16)(base + 2);
+        idx[f * 6 + 3] = base;
+        idx[f * 6 + 4] = (u16)(base + 2);
+        idx[f * 6 + 5] = (u16)(base + 3);
+    }
+    s_debug_box_index_count = F3M_DEBUG_BOX_INDICES;
+    GSPGPU_FlushDataCache(s_debug_box_block,
+                          vb + F3M_DEBUG_BOX_INDICES * sizeof(u16));
+    return true;
+}
+
 static void setup_vertex_attrs(bool packed, bool quantized)
 {
     C3D_AttrInfo* attr = C3D_GetAttrInfo();
@@ -1545,6 +1828,43 @@ static void setup_gpu(void)
         plat_log("render: sky setup failed; keeping clear colour\n");
     if (!setup_crosshair())
         plat_log("render: crosshair setup failed\n");
+    if (!setup_debug_box())
+        plat_log("render: physics debug box setup failed\n");
+    s_ui_verts = linearAlloc((size_t)F3M_UI_MAX_QUADS * 6u *
+                             sizeof(F3mUiVertex));
+    s_ui_indices = (u16*)linearAlloc((size_t)F3M_UI_MAX_VERTS * sizeof(u16));
+    if (!s_ui_verts || !s_ui_indices)
+    {
+        plat_log("render: top UI batch allocation failed\n");
+        if (s_ui_verts) { linearFree(s_ui_verts); s_ui_verts = NULL; }
+        if (s_ui_indices) { linearFree(s_ui_indices); s_ui_indices = NULL; }
+    }
+    else
+    {
+        for (int i = 0; i < F3M_UI_MAX_VERTS; ++i)
+            s_ui_indices[i] = (u16)i;
+        GSPGPU_FlushDataCache(s_ui_indices,
+                              (size_t)F3M_UI_MAX_VERTS * sizeof(u16));
+        plat_log("render: top UI batch %d quads, %u bytes + %u indices\n",
+                 F3M_UI_MAX_QUADS,
+                 (unsigned)((size_t)F3M_UI_MAX_QUADS * 6u *
+                            sizeof(F3mUiVertex)),
+                 (unsigned)F3M_UI_MAX_VERTS);
+    }
+    event_log_write(EVT_GPU,
+                    "event=static_gpu ui_verts_bytes=%u ui_index_bytes=%u "
+                    "sky_verts_bytes=%u sky_index_bytes=%u crosshair_bytes=%u "
+                    "debug_box_bytes=%u linear_free=%u vram_free=%u",
+                    (unsigned)((size_t)F3M_UI_MAX_QUADS * 6u *
+                               sizeof(F3mUiVertex)),
+                    (unsigned)((size_t)F3M_UI_MAX_VERTS * sizeof(u16)),
+                    (unsigned)((size_t)s_sky_vertex_count * sizeof(F3mVertex)),
+                    (unsigned)((size_t)s_sky_index_count * sizeof(u16)),
+                    (unsigned)(8 * sizeof(F3mVertex) +
+                               (size_t)s_cross_index_count * sizeof(u16)),
+                    (unsigned)((size_t)F3M_DEBUG_BOX_VERTS * sizeof(F3mVertex) +
+                               (size_t)F3M_DEBUG_BOX_INDICES * sizeof(u16)),
+                    (unsigned)linearSpaceFree(), (unsigned)vramSpaceFree());
 }
 
 bool f3m_gpu_init(C3D_RenderTarget** target)
@@ -1581,6 +1901,18 @@ bool f3m_gpu_init(C3D_RenderTarget** target)
     }
     s_dbg_notex = debug_file("notex.txt");
     s_dbg_noalpha = debug_file("noalpha.txt");
+    s_dbg_noatestblend = debug_file("noatestblend.txt");
+    s_dbg_noatest = debug_file("noatest.txt");
+    s_dbg_atest_opaque = debug_file("atestopaque.txt");
+    s_dbg_nowater = debug_file("nowater.txt");
+    s_dbg_noeffects = debug_file("noeffects.txt");
+    s_dbg_notrans_untex = debug_file("notransuntex.txt");
+    s_dbg_all_opaque = debug_file("allopaque.txt");
+    s_dbg_notrans_big = debug_file("notransbig.txt");
+    /* Very large merged meshes (the maize field is 33-46k vertices) are the
+     * class that trips the emulator's Vulkan backend.  Keep them opt-in via
+     * bigmeshes.txt so hardware can still A/B the full asset. */
+    s_dbg_big_meshes = debug_file("bigmeshes.txt");
     s_dbg_notrans = debug_file("notrans.txt");
     s_dbg_nomip = !debug_file("mips.txt");
     if (debug_file("nomip.txt")) s_dbg_nomip = true;
@@ -1610,9 +1942,20 @@ bool f3m_gpu_init(C3D_RenderTarget** target)
     return true;
 }
 
-void f3m_gpu_shutdown(C3D_RenderTarget* target)
+void f3m_gpu_begin_frame(void)
 {
-    /* No C3D_FrameSync here: after the main loop exits (or the power menu
+    /* Restore the world renderer's state after another GPU pass changed it.
+     * Per-mesh TEV/attribute/buffer state is still set by the draw path. */
+    if (!s_dvlb)
+        return;
+    C3D_BindProgram(&s_program);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_LightEnvBind(&s_light_env);
+}
+
+void f3m_gpu_shutdown(C3D_RenderTarget* target)
+{    /* No C3D_FrameSync here: after the main loop exits (or the power menu
      * is open) VBlank callbacks may no longer run, and the sync would block
      * forever, preventing the console from powering off. */
     plat_log("render: gpu shutdown begin\n");
@@ -1621,6 +1964,26 @@ void f3m_gpu_shutdown(C3D_RenderTarget* target)
         linearFree(s_cross_block);
         s_cross_block = NULL;
         s_cross_index_count = 0;
+    }
+    if (s_debug_box_block)
+    {
+        linearFree(s_debug_box_block);
+        s_debug_box_block = NULL;
+        s_debug_box_index_count = 0;
+    }
+    if (s_ui_verts)
+    {
+        linearFree(s_ui_verts);
+        s_ui_verts = NULL;
+        s_ui_vert_count = 0;
+        s_ui_run_count = 0;
+        s_ui_has_color = false;
+        s_ui_env0 = NULL;
+    }
+    if (s_ui_indices)
+    {
+        linearFree(s_ui_indices);
+        s_ui_indices = NULL;
     }
     if (s_sky_game_tex)
     {
@@ -1696,6 +2059,8 @@ void f3m_camera_begin(const float eye[3], float yaw_deg, float pitch_deg,
                   C3D_AspectRatioTop, 1.0f, far_plane, false);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &s_projection);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+    s_view = view;
+    s_view_valid = true;
 }
 
 void f3m_draw_sky(const float eye[3], float yaw_deg, float pitch_deg,
@@ -1902,6 +2267,242 @@ void f3m_draw_crosshair(void)
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
 }
 
+/* ---- physics debug draw -------------------------------------------------- */
+
+void f3m_draw_debug_box(const float centre[3], const float half[3],
+                        const float rotation[4], u32 rgba)
+{
+    if (!s_debug_box_block || s_debug_box_index_count == 0) return;
+    if (!s_view_valid) return;
+
+    /* model = T(centre) * R(quat) * S(half), column-vector convention. */
+    float x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3];
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    C3D_Mtx model, mv;
+    model.r[0].x = (1.0f - 2.0f * (yy + zz)) * half[0];
+    model.r[0].y = (2.0f * (xy - wz)) * half[1];
+    model.r[0].z = (2.0f * (xz + wy)) * half[2];
+    model.r[0].w = centre[0];
+    model.r[1].x = (2.0f * (xy + wz)) * half[0];
+    model.r[1].y = (1.0f - 2.0f * (xx + zz)) * half[1];
+    model.r[1].z = (2.0f * (yz - wx)) * half[2];
+    model.r[1].w = centre[1];
+    model.r[2].x = (2.0f * (xz - wy)) * half[0];
+    model.r[2].y = (2.0f * (yz + wx)) * half[1];
+    model.r[2].z = (1.0f - 2.0f * (xx + yy)) * half[2];
+    model.r[2].w = centre[2];
+    model.r[3].x = 0.0f;
+    model.r[3].y = 0.0f;
+    model.r[3].z = 0.0f;
+    model.r[3].w = 1.0f;
+    Mtx_Multiply(&mv, &s_view, &model);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_LightEnvBind(&s_light_env);
+    C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvColor(env, rgba);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_TexEnv* env1 = C3D_GetTexEnv(1);
+    C3D_TexEnvInit(env1);
+    C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, 0, 0);
+    C3D_TexEnvFunc(env1, C3D_Both, GPU_REPLACE);
+
+    setup_vertex_attrs(false, false);
+    set_position_uniforms(1.0f, 0.0f, 0.0f, 0.0f);
+    C3D_BufInfo* buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, s_debug_box_block, sizeof(F3mVertex), 4, 0x3210);
+    u16* idx = (u16*)((u8*)s_debug_box_block +
+                      F3M_DEBUG_BOX_VERTS * sizeof(F3mVertex));
+    C3D_DrawElements(GPU_TRIANGLES, s_debug_box_index_count,
+                     C3D_UNSIGNED_SHORT, idx);
+
+    /* Put the camera modelView back so the next pass is unaffected. */
+    C3D_Mtx identity;
+    Mtx_Identity(&identity);
+    Mtx_Multiply(&mv, &s_view, &identity);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &mv);
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+}
+
+/* ---- top-screen HUD batch ------------------------------------------------ */
+
+static u32 ui_tev_color(u32 rgba)
+{
+    u32 r = (rgba >> 24) & 0xFFu;
+    u32 g = (rgba >> 16) & 0xFFu;
+    u32 b = (rgba >> 8) & 0xFFu;
+    u32 a = rgba & 0xFFu;
+    /* TEV constants are ABGR. */
+    return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
+static void ui_prepare_vertex(F3mUiVertex* v, int index, float x, float y)
+{
+    (void)index;
+    v->position[0] = x;
+    v->position[1] = y;
+    v->position[2] = 0.5f;
+    v->uv[0] = 0.0f;
+    v->uv[1] = 0.0f;
+    v->normal[0] = 0;
+    v->normal[1] = 0;
+    v->normal[2] = 127;
+    v->normal[3] = 0;
+    v->tangent[0] = 127;
+    v->tangent[1] = 0;
+    v->tangent[2] = 0;
+    v->tangent[3] = 0;
+}
+
+void f3m_ui_begin(void)
+{
+    C3D_Mtx projection;
+    C3D_Mtx identity;
+    C3D_TexEnv* env;
+    C3D_TexEnv* env1;
+    C3D_BufInfo* buf;
+    if (!s_ui_verts)
+        return;
+    s_ui_vert_count = 0;
+    s_ui_run_count = 0;
+    s_ui_has_color = false;
+    s_ui_color = 0;
+    C3D_BindProgram(&s_program);
+
+    /* The top screen is stored rotated.  Mtx_OrthoTilt applies the same
+     * quarter-turn as Mtx_PerspTilt, so NDC y=+1 is physical up and NDC
+     * x=+1 is physical right, exactly like the world pass. */
+    Mtx_OrthoTilt(&projection, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f,
+                  false);
+    Mtx_Identity(&identity);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_projection, &projection);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_uLoc_modelView, &identity);
+
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_LightEnvBind(&s_light_env);
+    C3D_LightEnvBumpMode(&s_light_env, GPU_BUMP_NOT_USED);
+
+    env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvColor(env, 0xFFFFFFFF);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    env1 = C3D_GetTexEnv(1);
+    C3D_TexEnvInit(env1);
+    C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, 0, 0);
+    C3D_TexEnvFunc(env1, C3D_Both, GPU_REPLACE);
+    s_ui_env0 = env;
+
+    /* Packed byte normals/tangents, float positions: the F3mUiVertex layout. */
+    setup_vertex_attrs(true, false);
+    set_position_uniforms(1.0f, 0.0f, 0.0f, 0.0f);
+    buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, s_ui_verts, sizeof(F3mUiVertex), 4, 0x3210);
+}
+
+void f3m_ui_quad(float x0, float y0, float x1, float y1, u32 rgba)
+{
+    F3mUiVertex* v;
+    if (!s_ui_verts)
+        return;
+    if (s_ui_vert_count + 6 > F3M_UI_MAX_VERTS)
+        return;
+    if (!s_ui_has_color || s_ui_color != rgba)
+    {
+        if (s_ui_run_count >= F3M_UI_MAX_RUNS)
+            return;
+        s_ui_runs[s_ui_run_count].first = s_ui_vert_count;
+        s_ui_runs[s_ui_run_count].count = 0;
+        s_ui_runs[s_ui_run_count].color = rgba;
+        ++s_ui_run_count;
+        s_ui_color = rgba;
+        s_ui_has_color = true;
+    }
+    v = &s_ui_verts[s_ui_vert_count];
+    ui_prepare_vertex(v + 0, 0, x0, y0);
+    ui_prepare_vertex(v + 1, 1, x1, y0);
+    ui_prepare_vertex(v + 2, 2, x1, y1);
+    ui_prepare_vertex(v + 3, 3, x0, y0);
+    ui_prepare_vertex(v + 4, 4, x1, y1);
+    ui_prepare_vertex(v + 5, 5, x0, y1);
+    s_ui_vert_count += 6;
+    s_ui_runs[s_ui_run_count - 1].count += 6;
+}
+
+void f3m_ui_tri(float x0, float y0, float x1, float y1, float x2, float y2,
+                u32 rgba)
+{
+    F3mUiVertex* v;
+    if (!s_ui_verts)
+        return;
+    if (s_ui_vert_count + 3 > F3M_UI_MAX_VERTS)
+        return;
+    if (!s_ui_has_color || s_ui_color != rgba)
+    {
+        if (s_ui_run_count >= F3M_UI_MAX_RUNS)
+            return;
+        s_ui_runs[s_ui_run_count].first = s_ui_vert_count;
+        s_ui_runs[s_ui_run_count].count = 0;
+        s_ui_runs[s_ui_run_count].color = rgba;
+        ++s_ui_run_count;
+        s_ui_color = rgba;
+        s_ui_has_color = true;
+    }
+    v = &s_ui_verts[s_ui_vert_count];
+    ui_prepare_vertex(v + 0, 0, x0, y0);
+    ui_prepare_vertex(v + 1, 1, x1, y1);
+    ui_prepare_vertex(v + 2, 2, x2, y2);
+    s_ui_vert_count += 3;
+    s_ui_runs[s_ui_run_count - 1].count += 3;
+}
+
+void f3m_ui_end(void)
+{
+    int i;
+    if (!s_ui_verts || !s_ui_indices || s_ui_run_count == 0)
+        return;
+    GSPGPU_FlushDataCache(s_ui_verts,
+                          (size_t)s_ui_vert_count * sizeof(F3mUiVertex));
+    for (i = 0; i < s_ui_run_count; ++i)
+    {
+        if (s_ui_runs[i].count <= 0)
+            continue;
+        C3D_TexEnvColor(s_ui_env0, ui_tev_color(s_ui_runs[i].color));
+        /* The constant is shadow state; mark it dirty or every run after the
+         * first draws with the first colour of the frame. */
+        C3D_DirtyTexEnv(s_ui_env0);
+        /* The UI is a plain triangle list.  Indexed draws go through the same
+         * PICA path as the world geometry; C3D_DrawArrays on the emulator is
+         * both slower and, after long runs, a source of driver crashes. */
+        C3D_DrawElements(GPU_TRIANGLES, s_ui_runs[i].count,
+                         C3D_UNSIGNED_SHORT, s_ui_indices + s_ui_runs[i].first);
+    }
+    s_ui_vert_count = 0;
+    s_ui_run_count = 0;
+    s_ui_has_color = false;
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+}
+
 /* Conservative per-mesh frustum test.  The AABB is treated as a sphere, so a
  * mesh is only rejected when it is fully outside all four side planes (or
  * behind the eye / past the far plane).  Meshes straddling the near plane are
@@ -1954,6 +2555,14 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
     /* Safe point: FrameBegin(SYNCDRAW) has already waited for the previous
      * frame, so textures whose last user was streamed out can be freed now. */
     f3m_texture_cache_flush();
+    if (s_dbg_drawtrace || s_dbg_loadtrace)
+        event_log_write(EVT_GPU,
+                        "event=pass cell=%s gx=%d gy=%d transparent=%d water=%d "
+                        "meshes=%d",
+                        c->name[0] ? c->name : "-", c->grid_x, c->grid_y,
+                        transparent ? 1 : 0, water_filter, c->mesh_count);
+    if (s_dbg_nowater && transparent && water_filter == 1)
+        return;
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnv* env1 = C3D_GetTexEnv(1);
     /* Every C3D_* setter queues GPU commands.  Neighbouring world batches
@@ -1984,11 +2593,30 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
     for (int i = 0; i < c->mesh_count; ++i)
     {
         F3mMesh* m = &c->meshes[i];
-        if (m->transparent != transparent) continue;
+        /* Alpha-tested cutouts (foliage, fences, vehicle glass) are opaque for
+         * depth purposes.  Drawing them in the blend pass with depth writes
+         * off is both visually wrong and, on the emulator, the state that
+         * precedes a driver fault in the transparent batch. */
+        bool as_opaque = !m->transparent || s_dbg_all_opaque ||
+                         (s_dbg_atest_opaque && m->alpha_test);
+        if (as_opaque != !transparent) continue;
         if (s_dbg_notrans && transparent) continue;
+        if (s_dbg_notrans_big && transparent &&
+            m->index_count > 20000u * 3u) continue;
+        if (s_dbg_notrans_untex && transparent && !m->has_texture) continue;
+        if (s_dbg_noeffects && transparent && m->unlit) continue;
         if (transparent && (int)m->water != water) continue;
         if ((int)m->has_texture != textured) continue;
         ++s_stats.meshes;
+        if (!s_dbg_big_meshes &&
+            (m->vertex_count > 32767u ||
+             (m->transparent && m->index_count > 16384u * 3u)))
+        {
+            /* 16-bit vertex indices and very large transparent foliage
+             * batches are the two classes that crash the emulator driver. */
+            ++s_stats.culled;
+            continue;
+        }
         if (!mesh_visible(m))
         {
             ++s_stats.culled;
@@ -2088,11 +2716,16 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
             }
             st_tev0 = tev0;
             st_color = 0xFFFFFFFFu;   /* prove the constant below is rewritten */
+            C3D_DirtyTexEnv(env);
             ++s_stats.tev_updates;
         }
         if (color != st_color || tev0 == TEV0_FLAT)
         {
             C3D_TexEnvColor(env, color);
+            /* C3D_TexEnvColor only updates the shadow state; without this the
+             * GPU keeps using the first colour of the pass for every mesh,
+             * which breaks material tints and transparency. */
+            C3D_DirtyTexEnv(env);
             st_color = color;
         }
         int tev1 = (use_detail && !s_dbg_notex && !s_batch_colors)
@@ -2121,6 +2754,7 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
                 C3D_TexEnvFunc(env1, C3D_Both, GPU_REPLACE);
             }
             st_tev1 = tev1;
+            C3D_DirtyTexEnv(env1);
             ++s_stats.tev_updates;
         }
         if (m->has_texture && m->tex != st_tex0)
@@ -2140,7 +2774,8 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
         }
 
         int blend = 0;
-        if (transparent && !s_dbg_noalpha && !s_batch_colors)
+        if (transparent && !s_dbg_noalpha && !s_batch_colors &&
+            !(m->alpha_test && s_dbg_noatestblend))
             blend = 1 + ((int)m->blend_src << 8) + (int)m->blend_dst;
         if (blend != st_blend)
         {
@@ -2158,7 +2793,8 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
             st_blend = blend;
         }
         int atest = -1;
-        if (!s_dbg_noalpha && !s_batch_colors && m->alpha_test)
+        if (!s_dbg_noalpha && !s_dbg_noatest && !s_batch_colors &&
+            m->alpha_test)
             atest = ((int)m->alpha_func << 8) | m->alpha_threshold;
         if (atest != st_atest)
         {
@@ -2197,14 +2833,46 @@ void f3m_draw_cell_pass(F3mCell* c, bool transparent, int water_filter)
         BufInfo_Init(buf);
         BufInfo_Add(buf, m->vertices, (int)m->vertex_stride, 4, 0x3210);
         if (s_dbg_drawtrace)
-            plat_log("render: draw %s mesh %d: %u verts, %u tris, %s%s\n",
-                     c->name[0] ? c->name : "cell", i,
+            plat_log("render: draw %s(%d,%d) mesh %d: %u verts, %u tris, %s%s\n",
+                     c->name[0] ? c->name : "cell", c->grid_x, c->grid_y, i,
                      (unsigned)m->vertex_count,
                      (unsigned)(m->index_count / 3),
                      m->packed ? "packed" : "float",
                      m->quantized ? "+q" : "");
-        C3D_DrawElements(GPU_TRIANGLES, m->index_count, C3D_UNSIGNED_SHORT,
-                         m->indices);
+        {
+            /* A single very large index batch (the maize/plant meshes are
+             * ~40-55k triangles) is what the emulator's Vulkan backend trips
+             * over.  Split it into bounded draws; the vertex buffer and all
+             * state stay the same, only the index range changes. */
+            int remaining = (int)m->index_count;
+            int start = 0;
+            int chunks = 0;
+            while (remaining > 0)
+            {
+                int count = remaining;
+                if (count > F3M_MAX_CHUNK_INDICES)
+                    count = F3M_MAX_CHUNK_INDICES;
+                count -= count % 3;
+                if (count <= 0)
+                    break;
+                C3D_DrawElements(GPU_TRIANGLES, count, C3D_UNSIGNED_SHORT,
+                                 m->indices + start);
+                start += count;
+                remaining -= count;
+                ++chunks;
+            }
+            if (chunks > 1)
+            {
+                s_stats.draws += chunks - 1;
+                if (s_dbg_drawtrace)
+                    event_log_write(EVT_GPU,
+                                    "event=mesh_chunks cell=%s gx=%d gy=%d "
+                                    "mesh=%d verts=%u tris=%u chunks=%d",
+                                    c->name[0] ? c->name : "-", c->grid_x,
+                                    c->grid_y, i, (unsigned)m->vertex_count,
+                                    (unsigned)(m->index_count / 3), chunks);
+            }
+        }
         if (s_dbg_nostate)
         {
             st_tev0 = st_tev1 = st_cull = st_blend = st_atest = st_bump = -1;

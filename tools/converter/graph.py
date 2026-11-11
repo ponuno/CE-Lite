@@ -38,7 +38,7 @@ def _read_source(item: dict) -> bytes:
     if item.get("source_type") == "bsa":
         import bsa as bsa_mod
         archive_path = path
-        archive = bsa_mod.Bsa(archive_path)
+        archive = bsa_mod.open_cached(archive_path)
         entry = archive.find(item.get("inner") or item["virtual_path"])
         if entry is None:
             raise FileNotFoundError(item.get("inner") or item["virtual_path"])
@@ -80,7 +80,6 @@ def build_graph(resolved: dict, *, include_external: bool = True) -> dict:
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
     warnings: list[str] = []
-    cache: dict[str, object] = {}
 
     ordered = sorted(files, key=lambda item: (
         item.get("kind") or "", item["virtual_path"].lower()))
@@ -121,7 +120,6 @@ def build_graph(resolved: dict, *, include_external: bool = True) -> dict:
                 "sha256": item.get("sha256", ""),
             },
         }
-        cache[path.lower()] = data
 
     models = [nid for nid, node in nodes.items() if node["kind"] == "model"]
     animations = [nid for nid, node in nodes.items()
@@ -134,6 +132,11 @@ def build_graph(resolved: dict, *, include_external: bool = True) -> dict:
             texture_by_basename.setdefault(
                 os.path.basename(node["path"]).lower(), nid)
     model_by_path = {nodes[nid]["path"].lower(): nid for nid in models}
+    anim_stems = [
+        (anim_id, os.path.splitext(os.path.basename(
+            nodes[anim_id]["path"]))[0].lower())
+        for anim_id in animations
+    ]
 
     for node_id in models:
         node = nodes[node_id]
@@ -172,9 +175,7 @@ def build_graph(resolved: dict, *, include_external: bool = True) -> dict:
                 edges.append({"from": node_id, "to": target, "kind": "lod"})
                 meta.setdefault("lods", []).append(nodes[target]["path"])
         stem = os.path.splitext(os.path.basename(node["path"]))[0].lower()
-        for anim_id in animations:
-            anim_stem = os.path.splitext(os.path.basename(
-                nodes[anim_id]["path"]))[0].lower()
+        for anim_id, anim_stem in anim_stems:
             if anim_stem and (anim_stem in stem or stem in anim_stem):
                 edges.append({"from": node_id, "to": anim_id,
                               "kind": "animation"})

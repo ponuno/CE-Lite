@@ -266,6 +266,26 @@ void os_log_write(const char* text, size_t len)
     s_log_n += len;
 }
 
+void os_log_console(int enabled)
+{
+    s_console_ready = enabled != 0;
+}
+
+void os_clear_top_lcd(void)
+{
+    /* Clear the visible and the back buffer; a single pass would leave the
+     * previous console frame visible until the first C3D clear. */
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+        if (fb)
+            memset(fb, 0, 400u * 240u * 3u);
+        gfxFlushBuffers();
+        gfxScreenSwapBuffers(GFX_TOP, false);
+        gspWaitForVBlank();
+    }
+}
+
 void os_fatal_hook(void)
 {
     printf("\nFATAL. Log: sdmc:/3ds/fnv/fnvplat.log\nPress START to exit.\n");

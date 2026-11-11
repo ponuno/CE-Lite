@@ -19,7 +19,18 @@ PLATOBJ   := $(PLAT:%=build/%.o)
 # which would keep an archive member from being loaded (and the weak trap would win).
 IMPOBJ    := build/imports.o
 BUILDID   := build/build_id.o
-GAMESRC   := render_f3m stream game_data collision player hud interact game render_test world world_run read_delay
+GAMESRC   := render_f3m stream game_data collision player hud interact game render_test world world_run read_delay \
+             game_pause game_state save_format save_player save_inventory save_world \
+             save_quests save_physics save_metadata save_game save_debug \
+             save_physics_bridge \
+             pipboy pipboy_theme pipboy_text pipboy_draw pipboy_assets \
+             pipboy_input pipboy_state pipboy_notify pipboy_settings pipboy_inventory \
+             pipboy_stat pipboy_items pipboy_data pipboy_map \
+             top_ui top_ui_theme top_ui_draw top_ui_text top_ui_crosshair top_ui_prompt \
+             top_ui_feedback top_ui_status top_ui_markers top_ui_dialogue top_ui_assets \
+             physics_shapes physics_events physics_objects physics_broadphase \
+             physics_solver physics physics_interaction physics_projectiles \
+             physics_save physics_debug event_log
 GAMEOBJ   := $(GAMESRC:%=build/%.o) build/meshview_shbin.o
 .DELETE_ON_ERROR:
 
@@ -78,6 +89,11 @@ build/meshview.shbin: meshview.v.pica
 build/meshview_shbin.s: build/meshview.shbin
 	@mkdir -p build
 	$(DEVKITPRO)/tools/bin/bin2s -a 4 -H build/meshview_shbin.h $< > $@
+
+# bin2s writes both the assembly and the include header.  The header needs its
+# own rule so a clean build can create it before compiling render_f3m.c.
+build/meshview_shbin.h: build/meshview_shbin.s
+	@test -f $@ || $(DEVKITPRO)/tools/bin/bin2s -a 4 -H $@ build/meshview.shbin > /dev/null
 
 build/meshview_shbin.o: build/meshview_shbin.s
 	$(PREFIX)as -march=armv6k $< -o $@

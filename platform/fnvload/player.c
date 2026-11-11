@@ -26,6 +26,17 @@
 #define ACCEL_GROUND 12.0f
 #define ACCEL_AIR 3.0f
 
+static float s_look_scale = 1.0f;
+static bool s_invert_y;
+
+void player_set_look(float sensitivity, bool invert_y)
+{
+    if (sensitivity < 0.25f) sensitivity = 0.25f;
+    if (sensitivity > 3.0f) sensitivity = 3.0f;
+    s_look_scale = sensitivity;
+    s_invert_y = invert_y;
+}
+
 float player_height(const Player* p)
 {
     return p->crouched ? CROUCH_HEIGHT : STAND_HEIGHT;
@@ -62,15 +73,16 @@ void player_update(Player* p, float dt, u32 held, u32 down,
     if (dt <= 0.0f) return;
 
     /* Look: C-stick (New 3DS) and D-pad (all models). */
-    float look = LOOK_SPEED * dt;
+    float look = LOOK_SPEED * s_look_scale * dt;
+    float pitch_dir = s_invert_y ? -1.0f : 1.0f;
     if (held & KEY_DLEFT)        p->yaw -= look;
     if (held & KEY_DRIGHT)       p->yaw += look;
-    if (held & KEY_DUP)          p->pitch += look;
-    if (held & KEY_DDOWN)        p->pitch -= look;
+    if (held & KEY_DUP)          p->pitch += look * pitch_dir;
+    if (held & KEY_DDOWN)        p->pitch -= look * pitch_dir;
     if (held & KEY_CSTICK_LEFT)  p->yaw -= look * 1.5f;
     if (held & KEY_CSTICK_RIGHT) p->yaw += look * 1.5f;
-    if (held & KEY_CSTICK_UP)    p->pitch += look * 1.2f;
-    if (held & KEY_CSTICK_DOWN)  p->pitch -= look * 1.2f;
+    if (held & KEY_CSTICK_UP)    p->pitch += look * 1.2f * pitch_dir;
+    if (held & KEY_CSTICK_DOWN)  p->pitch -= look * 1.2f * pitch_dir;
     if (p->pitch > 1.4835f) p->pitch = 1.4835f;      /* +85 deg */
     if (p->pitch < -1.4835f) p->pitch = -1.4835f;
 

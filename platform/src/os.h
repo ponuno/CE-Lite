@@ -56,6 +56,13 @@ const char* os_game_root(void);                      /* the game folder: "sdmc:/
 void os_set_game_root(const char* root);             /* tests: another folder (ends with '/') */
 void os_log_write(const char* text, size_t len);     /* console + log file */
 void os_log_open(void);                              /* open the log file (from main, after libctru is up) */
+/* Fill both top-screen LCD buffers with black.  Call after switching the top
+ * screen to BGR8 so old RGB565 console text cannot linger as colour noise
+ * while the first scene loads. */
+void os_clear_top_lcd(void);
+/* Stage 5 draws into both LCD framebuffers; writing console text to them would
+ * flash log lines over the 3D output and corrupt their pixel format. */
+void os_log_console(int enabled);
 void os_fatal_hook(void);                            /* before abort: show the console, wait for a key */
 
 #ifdef __cplusplus

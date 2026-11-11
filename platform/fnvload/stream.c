@@ -9,11 +9,13 @@
 #include <3ds.h>
 #include <citro3d.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "plat.h"
 #include "render_f3m.h"
 #include "stream.h"
+#include "event_log.h"
 
 static F3mCell s_resident[F3M_MAX_CELLS];
 static bool s_defer_logged[F3M_MAX_CELLS];
@@ -94,11 +96,16 @@ void stream_update(const float eye[3])
         int dy = meta->grid_y - cgy;
         if (dx < 0) dx = -dx;
         if (dy < 0) dy = -dy;
-        bool want = dx <= s_radius && dy <= s_radius;
+        bool want = dx + dy <= s_radius;
         if (!want && s_resident[i].loaded)
         {
             plat_log("stream: unload '%s' (camera cell %d,%d)\n",
                      meta->name, cgx, cgy);
+            event_log_write(EVT_STREAM,
+                            "event=stream_unload name=%s gx=%d gy=%d "
+                            "linear_free=%u",
+                            meta->name, meta->grid_x, meta->grid_y,
+                            (unsigned)linearSpaceFree());
             f3m_unload_cell(&s_resident[i]);
         }
     }
@@ -116,7 +123,7 @@ void stream_update(const float eye[3])
             int dy = meta->grid_y - cgy;
             if (dx < 0) dx = -dx;
             if (dy < 0) dy = -dy;
-            want = dx <= s_radius && dy <= s_radius;
+            want = dx + dy <= s_radius;
         }
         else
             continue;
@@ -137,11 +144,24 @@ void stream_update(const float eye[3])
         }
         s_defer_logged[i] = false;
         if (f3m_load_cell_into(i, &s_resident[i]))
+        {
             plat_log("stream: load '%s' (camera cell %d,%d, resident %d)\n",
                      meta->name, cgx, cgy, stream_resident_count());
+            event_log_write(EVT_STREAM,
+                            "event=stream_load name=%s gx=%d gy=%d "
+                            "meshes=%d file_bytes=%ld resident=%d "
+                            "linear_free=%u",
+                            meta->name, meta->grid_x, meta->grid_y,
+                            s_resident[i].mesh_count, meta->size,
+                            stream_resident_count(),
+                            (unsigned)linearSpaceFree());
+        }
         else
         {
             plat_log("stream: failed to load '%s'\n", meta->name);
+            event_log_write(EVT_ERROR,
+                            "event=stream_load_failed name=%s linear_free=%u",
+                            meta->name, (unsigned)linearSpaceFree());
             s_resident[i].failed = true;
         }
     }
@@ -151,6 +171,14 @@ void stream_draw(C3D_RenderTarget* target, const float eye[3],
                  float yaw_deg, float pitch_deg)
 {
     (void)target;
+    f3m_stats_reset();
+    static int trans_depth = -1;
+    if (trans_depth < 0)
+    {
+        FILE* f = fopen("sdmc:/3ds/fnv/transdepth.txt", "rb");
+        trans_depth = f != NULL;
+        if (f) fclose(f);
+    }
     f3m_camera_begin(eye, yaw_deg, pitch_deg, 60000.0f);
 
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
@@ -164,7 +192,8 @@ void stream_draw(C3D_RenderTarget* target, const float eye[3],
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    C3D_DepthTest(true, GPU_GEQUAL,
+                  trans_depth ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
     for (int i = 0; i < s_count; ++i)
         if (s_resident[i].loaded &&
             f3m_cell_visible(&s_resident[i], eye, yaw_deg, pitch_deg))

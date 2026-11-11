@@ -10,7 +10,9 @@ every replacement and writes a transactional overlay.
 It is usable without a network connection and without an AI after the recipe
 pack has been downloaded.
 
-Implementation: `tools/converter/`.
+Implementation: `tools/converter/`. Recipe packs can be created by
+`tools/author/` (`docs/AUTHOR.md`); the converter only applies approved packs
+and never calls an AI.
 
 ---
 
