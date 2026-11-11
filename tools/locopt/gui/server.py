@@ -779,6 +779,14 @@ def create_app(session_dir: str, *, fixture: bool = False) -> FastAPI:
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
 
+    @app.get("/api/profiling/stream")
+    async def api_profiling_stream(request: Request):
+        return await api_events(request)
+
+    @app.get("/api/agent/stream")
+    async def api_agent_stream(request: Request):
+        return await api_events(request)
+
     # -- static UI -------------------------------------------------------
     if os.path.isdir(STATIC_DIR):
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
