@@ -214,6 +214,8 @@ class SessionStore:
             graph, spec, budget, chosen)
         validation = validate_mod.validate_candidate(
             graph, report, chosen, recipe=recipe, summary=summary)
+        recipe["result"]["validation"] = validation["status"]
+        recipe["recipe_sha256"] = recipes_mod.location_recipe_sha256(recipe)
         folder = os.path.join(self.root, "selected")
         os.makedirs(folder, exist_ok=True)
         write_json({

@@ -233,6 +233,8 @@ def orchestrate_location(graph, *, budget: dict | None = None,
             graph, spec, budget, chosen)
         validation = validate_mod.validate_candidate(
             graph, report, chosen, recipe=recipe, summary=summary)
+        recipe["result"]["validation"] = validation["status"]
+        recipe["recipe_sha256"] = recipes_mod.location_recipe_sha256(recipe)
         if out_dir:
             folder = os.path.join(out_dir, "selected")
             os.makedirs(folder, exist_ok=True)

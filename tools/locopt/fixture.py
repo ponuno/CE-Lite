@@ -591,6 +591,8 @@ def build_session(out_dir: str) -> dict:
     validation = validate_mod.validate_candidate(
         graph, report, selected, recipe=recipe, summary=summary,
         output_sha256=first["output_sha256"])
+    recipe["result"]["validation"] = validation["status"]
+    recipe["recipe_sha256"] = recipes_mod.location_recipe_sha256(recipe)
     applied = recipes_mod.apply_recipe(
         recipe, out_dir=pack_dir, report=report, metrics=metrics_doc,
         summary=summary, plan=selected_plan, change_log=change_log,

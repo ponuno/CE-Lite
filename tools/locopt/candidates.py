@@ -749,7 +749,7 @@ def build_location_recipe(graph: LocationGraph, spec: dict, budget: dict,
             "triangles": metrics["after"]["triangles"],
             "draw_calls": metrics["after"]["draw_calls"],
             "texture_vram": metrics["after"]["texture_vram"],
-            "validation": metrics.get("status", "pending"),
+            "validation": "pending",
             "output_sha256": output_sha256,
         },
     }

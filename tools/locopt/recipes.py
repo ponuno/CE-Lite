@@ -110,7 +110,6 @@ def runtime_index(recipe: dict, report: dict | None,
         "schema_version": 1,
         "tool_version": LOCATION_VERSION,
         "location": recipe.get("location"),
-        "recipe_sha256": location_recipe_sha256(recipe),
         "target_fps": (recipe.get("budget") or {}).get("target_fps"),
         "cells": sorted(cells, key=lambda item: (
             str(item.get("gx")), str(item.get("gy")),
