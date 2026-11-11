@@ -154,6 +154,7 @@ tools/locopt/changes.py
 tools/locopt/fixture.py
 tools/locopt/util.py
 tools/locopt/README.md
+tools/locopt/requirements.txt
 tools/locopt/gui/__init__.py
 tools/locopt/gui/main.py
 tools/locopt/gui/server.py

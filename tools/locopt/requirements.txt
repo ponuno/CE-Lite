@@ -1,0 +1,5 @@
+# locopt dashboard/runtime dependencies.
+# The deterministic core uses the standard library only.
+fastapi>=0.110
+uvicorn>=0.29
+Pillow>=10
