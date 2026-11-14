@@ -46,7 +46,7 @@ Facts established this way (all re-runnable with the tools in this repository):
 | A script header (`SCHR`) is 20 bytes: `u32 unknown, u32 ref_count, u32 compiled_size, u32 variable_count+1, u16 type, u16 flags`. | `SCRO`, `SCDA` and `SLSD` counts in the same record agree. |
 | `SCRO` is the reference table a script's `0x72` operands index (1-based). | `SetObjectiveDisplayed VMS16b 10 1` → `72 01 00` when `SCRO[0]` is `VMS16b`. |
 | `SCDA` is a stream of `u16 opcode, u16 payload_length, payload`, except `0x001C` which is `u16 opcode, u16 reference_index`. | Parsing the corpus with the exception succeeds; without it, 99% of units desynchronise. |
-| Control opcodes: `0x0010` begin, `0x0011` end, `0x0015` set, `0x0016` if, `0x0017` else, `0x0018` elseif, `0x0019` endif, `0x001D` return, `0x001E` end-of-script. | Counts match the source keywords in 10,232 of 10,844 script units; the 8 exceptions are listed by the audit. |
+| Control opcodes: `0x0010` begin, `0x0011` end, `0x0015` set, `0x0016` if, `0x0017` else, `0x0018` elseif, `0x0019` endif, `0x001D` return, `0x001E` end-of-script. | Counts match the source keywords in 10,147 of 10,844 script units; the 8 exceptions are listed by the audit. |
 | An `if` payload is `u16 line, u16 expression_length, expression`, and expressions are postfix tokens separated by `0x20`, with refs (`0x72`), vars (`0x73`), calls (`0x58` + a full command instruction) and ASCII literals/operators. | `if doOnce == 0` → `20 73 02 00 20 30 20 3d 3d`; `if Player.GetItemCount X >= 5` → ref + call + `5` + `>=`. |
 | Command arguments are declared per command: `SetAV` writes a raw actor-value index, `AddItem` typed values (`0x72` ref, `0x6e` int, `0x73` var, `0x7a` double), strings appear as raw text. | `SetAV Variable07 1` → `02 00 44 00 6e 01…`; `AddItem` → `02 00 72 … 6e …`. |
 | An `INFO` record's replies are `TRDT` + `NAM1` repeated; the reply links are `TCLT`; the speaker is `ANAM`; there are two script slots separated by an empty `NEXT`. | 2,827 INFO records have only the first slot, 4,544 only the second, 990 both (counts from the shipped file). |
@@ -79,7 +79,7 @@ Reasons, in order:
 Limits, stated rather than hidden:
 
 * A unit with bytecode but no source (1 in the shipped file) is not executed.
-* A unit whose source does not parse (203 of 10,844) is not executed.
+* A unit whose source does not parse (288 of 10,844) is not executed.
 * A unit whose control flow disagrees with its bytecode (8) is not executed.
 * `while` has no confirmed opcode in this corpus; a unit using one is not
   executed until the mapping is verified.

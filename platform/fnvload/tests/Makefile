@@ -47,9 +47,14 @@ COMBAT_SRC := test_combat.c ../item.c ../combat.c ../inventory_runtime.c \
 COMBAT_HDR := $(wildcard ../item.h ../combat.h ../inventory_runtime.h \
        ../game_state.h ../save_player.h ../save_format.h \
        ../pipboy_inventory.h ../pipboy_types.h)
+SCRIPT_SRC := test_script_vm.c ../script_vm.c
+SCRIPT_HDR := $(wildcard ../script_*.h)
+GAMEPLAY_SRC := test_gameplay.c ../gameplay.c ../script_vm.c ../script_host.c
+GAMEPLAY_HDR := $(wildcard ../gameplay.h ../script_*.h)
 
 all: test_pipboy test_top_ui test_physics test_save test_npc test_perf \
-     test_render_sort test_tex_budget test_lod_select test_combat
+     test_render_sort test_tex_budget test_lod_select test_combat \
+     test_script_vm test_gameplay
 
 test_pipboy: $(PIPBOY_SRC) $(PIPBOY_HDR)
 	$(CC) $(CFLAGS) -I.. $(PIPBOY_SRC) -lm -o $@
@@ -81,8 +86,15 @@ test_lod_select: $(LOD_SRC) $(LOD_HDR)
 test_combat: $(COMBAT_SRC) $(COMBAT_HDR)
 	$(CC) $(CFLAGS) -I.. $(COMBAT_SRC) -lm -o $@
 
+test_script_vm: $(SCRIPT_SRC) $(SCRIPT_HDR)
+	$(CC) $(CFLAGS) -I.. $(SCRIPT_SRC) -lm -o $@
+
+test_gameplay: $(GAMEPLAY_SRC) $(GAMEPLAY_HDR)
+	$(CC) $(CFLAGS) -I.. $(GAMEPLAY_SRC) -lm -o $@
+
 run: test_pipboy test_top_ui test_physics test_save test_npc test_perf \
-     test_render_sort test_tex_budget test_lod_select test_combat
+     test_render_sort test_tex_budget test_lod_select test_combat \
+     test_script_vm test_gameplay
 	./test_pipboy
 	./test_top_ui
 	./test_physics
@@ -93,6 +105,8 @@ run: test_pipboy test_top_ui test_physics test_save test_npc test_perf \
 	./test_tex_budget
 	./test_lod_select
 	./test_combat
+	./test_script_vm
+	./test_gameplay
 
 clean:
 	rm -f test_pipboy test_pipboy.exe test_top_ui test_top_ui.exe \
@@ -101,6 +115,8 @@ clean:
 	      test_render_sort test_render_sort.exe \
 	      test_tex_budget test_tex_budget.exe \
 	      test_lod_select test_lod_select.exe test_combat test_combat.exe \
+	      test_script_vm test_script_vm.exe \
+	      test_gameplay test_gameplay.exe gameplay_test.g6m \
 	      pipboy_test.cfg pipboy_bad.cfg
 	rm -rf save_test_out
 

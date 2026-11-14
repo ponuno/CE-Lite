@@ -1,0 +1,210 @@
+/* Shared gameplay state: quests, dialogue-less script execution, and the host
+ * commands that connect the two.
+ *
+ * This is the canonical state the gameplay plan asks for.  The pack
+ * (`G6M1`, see docs/formats/G6M.md) carries the records; this module owns the
+ * mutable side - a quest's stage, objectives, variables, running/completed
+ * flags, reputation and clock - and the only code path that mutates them.
+ *
+ * The layer below is a `GmpWorld`: the actor/inventory/cell operations that
+ * already exist in the renderer and physics world.  game.c supplies them.  A
+ * NULL operation means "this build cannot do that"; the script then stops with
+ * a structured failure instead of receiving a fake result.
+ *
+ * Commands that have no engine yet (AI packages, sounds, image-space
+ * modifiers) are accepted and forwarded to `notify()` so they are visible in
+ * the trace, but they do not claim an effect.  docs/GAMEPLAY-MATRIX.md lists
+ * them; they are no-ops, not parity.
+ */
+#ifndef FNVLOAD_GAMEPLAY_H
+#define FNVLOAD_GAMEPLAY_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "script_ir.h"
+#include "script_vm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GMP_VERSION 1u
+#define GMP_MAX_QUESTS 32
+#define GMP_MAX_STAGES 512
+#define GMP_MAX_OBJECTIVES 256
+#define GMP_MAX_OBJECTIVE_TARGETS 8
+#define GMP_MAX_UNITS 512
+#define GMP_MAX_STRINGS 4096
+#define GMP_MAX_FORMS 2048
+#define GMP_MAX_VARIABLES 64
+#define GMP_MAX_FACTION_PAIRS 32
+#define GMP_MAX_REPUTATION 32
+#define GMP_QUEST_SCRIPT_INTERVAL 0.25f
+
+#define GMP_QUEST_STARTED 0x01u
+#define GMP_QUEST_COMPLETED 0x02u
+#define GMP_QUEST_FAILED 0x04u
+
+/* --- pack view (read-only, points into the loaded file) ----------------- */
+
+typedef struct GmpUnit
+{
+    uint32_t uid;
+    uint16_t local_count;
+    uint16_t flags;          /* bit0: runnable */
+    const uint8_t* code;
+    uint32_t code_size;
+    const char* label;       /* diagnostic only, from the report */
+} GmpUnit;
+
+typedef struct GmpStage
+{
+    uint16_t index;
+    uint8_t flags;
+    const char* log;
+    const GmpUnit* script;
+    uint16_t condition_count;
+    const uint8_t* conditions;   /* raw CTDA, 28 bytes each */
+} GmpStage;
+
+typedef struct GmpObjective
+{
+    uint32_t index;
+    const char* text;
+    uint16_t target_count;
+    const uint32_t* targets;
+    uint16_t condition_count;
+    const uint8_t* conditions;
+} GmpObjective;
+
+typedef struct GmpQuest
+{
+    uint32_t form;
+    const char* name;
+    uint8_t flags;
+    uint16_t priority;
+    const GmpUnit* script;
+    uint16_t stage_count;
+    const GmpStage* stages;
+    uint16_t objective_count;
+    const GmpObjective* objectives;
+} GmpQuest;
+
+/* --- mutable state ------------------------------------------------------ */
+
+typedef struct GmpQuestState
+{
+    uint8_t running;
+    uint8_t completed;
+    uint8_t failed;
+    uint8_t var_count;
+    uint16_t stage;
+    uint64_t stages_done;
+    uint32_t objectives_displayed;
+    uint32_t objectives_completed;
+    uint32_t objectives_failed;
+    ScriptValue vars[GMP_MAX_VARIABLES];
+} GmpQuestState;
+
+typedef struct GmpWorld
+{
+    void* user;
+
+    bool (*ref_get_dead)(void* user, uint32_t form);
+    bool (*ref_set_enabled)(void* user, uint32_t form, bool enabled);
+    bool (*ref_kill)(void* user, uint32_t form);
+    bool (*ref_move_to)(void* user, uint32_t form, uint32_t target);
+    bool (*ref_set_restrained)(void* user, uint32_t form, bool value);
+    bool (*ref_in_combat)(void* user, uint32_t form);
+    bool (*ref_start_combat)(void* user, uint32_t form, uint32_t target);
+    bool (*ref_in_cell)(void* user, uint32_t form, uint32_t cell);
+    bool (*ref_get_locked)(void* user, uint32_t form);
+    bool (*ref_unlock)(void* user, uint32_t form);
+    bool (*ref_set_open_state)(void* user, uint32_t form, int32_t state);
+    bool (*ref_set_scale)(void* user, uint32_t form, float scale);
+    bool (*ref_get_scale)(void* user, uint32_t form, float* out);
+    bool (*ref_base_form)(void* user, uint32_t form, uint32_t* out);
+    uint32_t (*ref_action_ref)(void* user);
+    bool (*ref_distance)(void* user, uint32_t from, uint32_t to, float* out);
+    bool (*ref_get_actor_value)(void* user, uint32_t form, int32_t value,
+                                float* out);
+    bool (*ref_set_actor_value)(void* user, uint32_t form, int32_t value,
+                                float amount);
+
+    bool (*item_count)(void* user, uint32_t owner, uint32_t item,
+                       int32_t* out);
+    bool (*item_add)(void* user, uint32_t owner, uint32_t item, int32_t count);
+    bool (*item_remove)(void* user, uint32_t owner, uint32_t item,
+                        int32_t count);
+    bool (*item_equip)(void* user, uint32_t owner, uint32_t item);
+
+    /* Trace hook for presentation-only commands and state changes. */
+    void (*notify)(void* user, const char* event, uint32_t a, uint32_t b,
+                   int32_t c);
+} GmpWorld;
+
+/* --- lifecycle ---------------------------------------------------------- */
+
+/* Loads and validates a gameplay pack.  Returns false and leaves a message in
+ * gameplay_error() if the file is missing, truncated or from another IR
+ * version.  Replaces any previously loaded pack. */
+bool gameplay_load(const char* path);
+void gameplay_unload(void);
+bool gameplay_loaded(void);
+const char* gameplay_error(void);
+
+/* Clears runtime state (stage, objectives, variables) but keeps the pack.
+ * Used when starting a new game or loading a different save. */
+void gameplay_reset_state(void);
+void gameplay_set_world(const GmpWorld* world);
+const GmpWorld* gameplay_world(void);
+
+/* --- queries ------------------------------------------------------------ */
+
+int gameplay_quest_count(void);
+const GmpQuest* gameplay_quest_at(int index);
+const GmpQuestState* gameplay_quest_state_at(int index);
+int gameplay_find_quest(uint32_t form);
+const GmpQuest* gameplay_find(uint32_t form);
+int gameplay_objective_ordinal(const GmpQuest* quest, uint32_t objective_index);
+
+/* --- mutation ----------------------------------------------------------- */
+
+bool gameplay_start_quest(uint32_t form);
+bool gameplay_stop_quest(uint32_t form);
+bool gameplay_complete_quest(uint32_t form);
+bool gameplay_fail_quest(uint32_t form);
+/* Sets a stage, marks earlier stages done, and runs the stage's script.  A
+ * stage script that calls SetStage recurses; the depth is bounded. */
+bool gameplay_set_stage(uint32_t form, uint16_t stage);
+bool gameplay_set_objective_displayed(uint32_t form, uint32_t objective,
+                                      bool displayed);
+bool gameplay_set_objective_completed(uint32_t form, uint32_t objective,
+                                      bool completed);
+bool gameplay_set_objective_failed(uint32_t form, uint32_t objective,
+                                   bool failed);
+
+/* --- per-frame ---------------------------------------------------------- */
+
+/* Advances the clock and runs each running quest's GameMode script at
+ * GMP_QUEST_SCRIPT_INTERVAL.  `dt` is seconds. */
+void gameplay_tick(float dt);
+
+/* --- state used by saves and the UI ------------------------------------- */
+
+int32_t gameplay_get_stage(uint32_t form);
+bool gameplay_stage_done(uint32_t form, uint16_t stage);
+bool gameplay_quest_running(uint32_t form);
+bool gameplay_quest_completed(uint32_t form);
+bool gameplay_objective_displayed(uint32_t form, uint32_t objective);
+bool gameplay_objective_completed(uint32_t form, uint32_t objective);
+int32_t gameplay_reputation(uint32_t faction);
+int32_t gameplay_xp(void);
+float gameplay_game_hour(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

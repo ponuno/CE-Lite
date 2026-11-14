@@ -530,19 +530,32 @@ class _Parser:
             if n is not None:
                 return _expr("call", name=member, recv=recv,
                              args=self.parse_arity_args(n))
-            args = self.parse_call_args()
-            if args:
-                return _expr("call", name=member, recv=recv, args=args)
+            if self._next_starts_term():
+                args = self.parse_call_args()
+                if args:
+                    return _expr("call", name=member, recv=recv, args=args)
             return _expr("member", base=name, name=member)
         if not self.in_argument:
             n = commands.arity(name)
             if n is not None:
                 return _expr("call", name=name, recv=None,
                              args=self.parse_arity_args(n))
-            args = self.parse_call_args()
-            if args:
-                return _expr("call", name=name, recv=None, args=args)
+            if self._next_starts_term():
+                args = self.parse_call_args()
+                if args:
+                    return _expr("call", name=name, recv=None, args=args)
         return _expr("ident", name=name)
+
+    def _next_starts_term(self) -> bool:
+        """True when the next token can begin a function argument.
+
+        ``-`` does not count: ``a - b`` in an expression is subtraction, not a
+        call to ``a`` with a negative argument.  A known command handles its
+        negative arguments through its declared arity instead.
+        """
+        if self.tok.kind in ("ident", "number", "string"):
+            return True
+        return self.tok.kind == "op" and self.tok.value == "("
 
     def parse_arity_args(self, maximum: int) -> list[dict[str, Any]]:
         """Parse up to ``maximum`` argument terms for a known command.

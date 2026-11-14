@@ -80,7 +80,7 @@ class StatementTest(unittest.TestCase):
         self.assertEqual(s.diagnostics, [])
 
     def test_negative_literal_argument(self):
-        s = frag("SetPos X -100\n")
+        s = frag("AddItem Stimpak -5\n")
         call = s.blocks[0].body[0]["value"]
         self.assertEqual(len(call["args"]), 2)
         self.assertEqual(call["args"][1]["t"], "unary")

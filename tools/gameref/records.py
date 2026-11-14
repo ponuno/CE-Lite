@@ -477,7 +477,9 @@ class GameplayIndex:
                       b"WEAP", b"ARMO", b"AMMO", b"ALCH", b"INGR", b"KEYM",
                       b"BOOK", b"NOTE", b"CONT", b"ACTI", b"TERM", b"PERK",
                       b"LVLI", b"LVLN", b"LVLC", b"PACK", b"RACE", b"CLAS",
-                      b"NAVM", b"REFR", b"ACHR", b"ACRE", b"PROB"}
+                      b"NAVM", b"REFR", b"ACHR", b"ACRE", b"PROB", b"MESG",
+                      b"REPU", b"SOUN", b"IMAD", b"EFSH", b"SPEL", b"ENCH",
+                      b"IDLM", b"LSCR", b"FLST", b"AVIF"}
         for rec in iter_records(path, signatures,
                                 on_error=self._on_error):
             self._index_form(rec)

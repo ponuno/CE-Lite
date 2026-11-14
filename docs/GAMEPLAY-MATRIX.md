@@ -26,7 +26,7 @@ Legend for the first five columns:
 | Hostile melee combat | yes (aggression flags) | `npc.c` | area + world | health/dead | `test_npc`, `test_combat` | partial — no packages or factions |
 | Quests | **hand** (`quest.c` ships three Goodsprings tests) | `quest.c` | area + world | `save_quests.c` (stage = completed objectives) | `test_quest` (85) | **none** — the real QUST records are decoded by `tools/gameref/records.py` but not loaded by the runtime |
 | Dialogue | **hand** (`dialogue.c` builds a tree from NPC flags) | `dialogue.c`, `top_ui_dialogue.c` | area + world | no | `test_dialogue` | **none** — real DIAL/INFO text, conditions and links are decoded by `tools/gameref/records.py` but not shown |
-| Script engine | — | **none in the runtime.** `tools/gameref/script_source.py` parses the original source; `bytecode.py` decodes the compiled units; `audit.py` checks them against each other | no | no | 41 parser + 15 bytecode tests; corpus audit 10,232/10,844 units verified | **not started in C** |
+| Script engine | yes (`script_source.py`/`records.py` decode source and bytecode; `pack.py` compiles) | `script_vm.c` (IR), `gameplay.c` (quests, host commands, clock), `script_host.c` (registry) | **library only** — not called from `game.c` yet | no (state is in RAM only) | `test_script_vm` (51), `test_gameplay` (42), corpus audit 10,147/10,844 units verified | **not started in gameplay** |
 | Factions, reputation | no | none | no | no | — | none |
 | AI packages, schedules | no (PACK decoded only by records tooling) | `npc.c` has a fixed wander/attack loop | area + world | position/health | `test_npc` | none |
 | Navigation, pathfinding | no | straight-line steering in `npc.c` | area + world | — | `test_npc` | none |
@@ -39,19 +39,34 @@ Legend for the first five columns:
 
 ## What this delivery changed
 
-Nothing in the runtime. This delivery is the G0/G2 data foundation:
+This delivery is G0 + G2: the data foundation and a tested script runtime
+library. It does **not** wire the gameplay into the game loop yet, so no row
+above becomes "parity" because of it.
 
-* `tools/gameref/esm.py` — group-aware ESM reader with compression and `XXXX`.
-* `tools/gameref/records.py` — decoders for `SCPT`, `QUST`, `DIAL`, `INFO`,
-  `CTDA`, including stage fragments, objective conditions, response links and
-  the two INFO script slots.
-* `tools/gameref/script_source.py` — parser for the shipped script source,
-  fragments included.
-* `tools/gameref/bytecode.py` — structural decoder + control-flow counts, used
-  to verify the parser against the compiler.
-* `tools/gameref/commands.py` — arity for commands the parser must split, and
-  the host-command list the C registry must implement.
-* `tools/gameref/audit.py` — the G0 report and `SCRIPT-COVERAGE.json`.
+Python (`tools/gameref/`):
+
+* `esm.py` — group-aware ESM reader with compression and `XXXX`.
+* `records.py` — decoders for `SCPT`, `QUST`, `DIAL`, `INFO`, `CTDA`,
+  including stage fragments, objective conditions, response links and the two
+  INFO script slots.
+* `script_source.py` — parser for the shipped script source, fragments included.
+* `bytecode.py` — structural decoder + control-flow counts, used to verify the
+  parser against the compiler.
+* `commands.py` — parses the C command table (no second copy) for arity and
+  registry fingerprint.
+* `pack.py` — compiles source-derived units to the G6M1 pack.
+* `audit.py` — the G0 report, `SCRIPT-COVERAGE.json` and the Goodsprings
+  closure.
+
+C (`platform/fnvload/`):
+
+* `script_ir.h` — the IR contract and its version.
+* `script_host.h/.c` — the command registry and its fingerprint.
+* `script_vm.c` — the bounded interpreter.
+* `gameplay.h/.c` — pack loader, canonical quest state, condition-free host
+  commands, clock and quest tick.
+* `tests/test_script_vm.c`, `tests/test_gameplay.c` — host tests; the gameplay
+  test also runs the real Goodsprings pack when `G6M_REAL_PACK` points at one.
 
 The runtime wiring is the next stage and is tracked in
 `docs/GOODSPRINGS-SLICE.md` and `RESUME.md`.
@@ -61,8 +76,17 @@ The runtime wiring is the next stage and is tracked in
 ```powershell
 py -3 -m unittest discover -s tools/gameref -p "test_*.py"
 py -3 tools/gameref/audit.py --out build/g0
+py -3 tools/gameref/pack.py --out build/g0/gameplay.g6m
 ```
 
-The audit needs `FalloutNV.esm`; `FNV_ESM` overrides the default path. Its
-output contains derived facts only and is written under `build/`, never
+The audit and pack need `FalloutNV.esm`; `FNV_ESM` overrides the default path.
+Their output contains derived facts only and is written under `build/`, never
 committed.
+
+The C tests take the pack as an environment variable so CI does not need the
+game files:
+
+```bash
+G6M_REAL_PACK=$PWD/build/g0/gameplay.g6m \
+    platform/fnvload/tests/test_gameplay
+```

@@ -4,6 +4,7 @@
 |---|---|---|
 | `F3M.md` | F3M1 scene / F3M2 cell container | writer 5; reader 1–5 |
 | `G5M.md` | G5M1 game-data sidecar | 2 |
+| `G6M.md` | G6M1 gameplay pack (quests, scripts, IR) | writer 1; reader 1 |
 | `W5M.md` | W5M1 world index | 1 |
 | `T3X.md` | tex3ds texture container usage | external |
 | `RECIPE.md` | unified portable recipe envelope | 1 |
