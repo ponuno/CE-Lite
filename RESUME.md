@@ -34,7 +34,8 @@ C (`platform/fnvload/`, host tests):
   `G6M_REAL_PACK` it runs the real Goodsprings scripts, 61 checks).
 
 Docs: `UPSTREAM-GAMEPLAY.md`, `GAMEPLAY-MATRIX.md`, `GOODSPRINGS-SLICE.md`,
-`formats/G6M.md`, `decisions/0001-gameplay-pack.md`, `SCRIPT-COVERAGE.json`.
+`PARITY-REPORT.md`, `PERFORMANCE.md`, `formats/G6M.md`,
+`decisions/0001-gameplay-pack.md`, `SCRIPT-COVERAGE.json`.
 
 **Not done:** no runtime wiring, no dialogue pack section, no save of the new
 state, no gameplay parity claim.
