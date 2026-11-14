@@ -50,6 +50,8 @@ Facts established this way (all re-runnable with the tools in this repository):
 | An `if` payload is `u16 line, u16 expression_length, expression`, and expressions are postfix tokens separated by `0x20`, with refs (`0x72`), vars (`0x73`), calls (`0x58` + a full command instruction) and ASCII literals/operators. | `if doOnce == 0` → `20 73 02 00 20 30 20 3d 3d`; `if Player.GetItemCount X >= 5` → ref + call + `5` + `>=`. |
 | Command arguments are declared per command: `SetAV` writes a raw actor-value index, `AddItem` typed values (`0x72` ref, `0x6e` int, `0x73` var, `0x7a` double), strings appear as raw text. | `SetAV Variable07 1` → `02 00 44 00 6e 01…`; `AddItem` → `02 00 72 … 6e …`. |
 | An `INFO` record's replies are `TRDT` + `NAM1` repeated; the reply links are `TCLT`; the speaker is `ANAM`; there are two script slots separated by an empty `NEXT`. | 2,827 INFO records have only the first slot, 4,544 only the second, 990 both (counts from the shipped file). |
+| `TCFU` is a link to the **next reply**, not to a topic. | Sunny's 0x10B3DA (greeting) → `TCFU` 0x15D97F → 0x15F507 → `TCLT` "Couldn't hurt."; without it the campfire chain looks unreachable. |
+| The dialogue conditions that matter are `72` GetIsID, `47` GetItemCount, `46` GetDead, `71` InFaction, `427` GetIsVoiceType, `67` InCell, `58` GetStage, `59` GetStageDone, `79` GetObjectiveCompleted, `420` GetObjectiveFailed, `421` GetObjectiveDisplayed, `575` GetReputation. | Each was checked against a reply whose text makes the meaning unambiguous; see `docs/GAMEPLAY-MATRIX.md`. |
 | A quest stage is `INDX` + `QSDT` + optional fragment (`SCHR/SCDA/SCTX/SCRO`) + `CTDA`; an objective is `QOBJ` + `NNAM` + `QSTA` + `CTDA`. | `VCG03` decodes to 2 stages and 4 objectives with the texts the game shows. |
 
 The one thing that is **not** established from data is a complete
@@ -86,6 +88,10 @@ Limits, stated rather than hidden:
 * Execution is only claimed for the commands in `tools/gameref/commands.py`
   `HOST_COMMANDS`, and only after the C registry implements them. The audit
   reports every other command as "used but not registered".
+* Dialogue is the shipped `DIAL`/`INFO` data: prompts, responses, links and
+  conditions. Replies with a condition function the runtime cannot evaluate are
+  hidden, not guessed (89% of the selected conditions are evaluable as of this
+  writing).
 
 ## 4. Obligations
 

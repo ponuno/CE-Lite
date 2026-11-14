@@ -36,6 +36,7 @@ typedef struct GmpForm
     char signature[4];
     const char* edid;
     const char* name;
+    uint32_t voice;
 } GmpForm;
 
 typedef struct GmpReputation
@@ -72,6 +73,12 @@ static GmpStage s_stage_pool[GMP_MAX_STAGES];
 static GmpObjective s_objective_pool[GMP_MAX_OBJECTIVES];
 static GmpQuest s_quests[GMP_MAX_QUESTS];
 static GmpQuestState s_states[GMP_MAX_QUESTS];
+static GmpTopic s_topics[GMP_MAX_TOPICS];
+static GmpInfo s_infos[GMP_MAX_INFOS];
+static const char* s_response_pool[GMP_MAX_RESPONSES];
+static uint32_t s_link_pool[GMP_MAX_LINKS];
+static uint32_t s_next_pool[GMP_MAX_NEXT];
+static uint32_t s_info_said[(GMP_MAX_INFOS + 31) / 32];
 
 static int s_string_count;
 static int s_form_count;
@@ -79,6 +86,29 @@ static int s_unit_count;
 static int s_quest_count;
 static int s_stage_used;
 static int s_objective_used;
+static int s_topic_count;
+static int s_info_count;
+static int s_response_used;
+static int s_link_used;
+static int s_next_used;
+
+typedef struct GmpDialogueInternal
+{
+    bool active;
+    bool ended;
+    bool end_script_ran;
+    bool awaiting_choice;
+    uint32_t speaker_ref;
+    uint32_t speaker_base;
+    uint32_t player_ref;
+    const GmpInfo* info;
+    int response;
+    int choice_count;
+    const GmpTopic* choice_topic[GMP_DIALOGUE_CHOICES];
+    const GmpInfo* choice_info[GMP_DIALOGUE_CHOICES];
+} GmpDialogueInternal;
+
+static GmpDialogueInternal s_dialogue;
 
 static const GmpWorld* s_world;
 static int s_depth;
@@ -154,6 +184,11 @@ static GmpUnit* find_unit(uint32_t uid)
 static bool read_pack(Reader* r)
 {
     s_target_used = 0;
+    s_topic_count = 0;
+    s_info_count = 0;
+    s_response_used = 0;
+    s_link_used = 0;
+    s_next_used = 0;
     char magic[4];
     for (int i = 0; i < 4; ++i)
     {
@@ -178,7 +213,7 @@ static bool read_pack(Reader* r)
     if (form_count > GMP_MAX_FORMS) return fail("too many forms");
     if (unit_count > GMP_MAX_UNITS) return fail("too many script units");
     if (quest_count > GMP_MAX_QUESTS) return fail("too many quests");
-    if (topic_count != 0) return fail("dialogue section not supported yet");
+    if (topic_count > GMP_MAX_TOPICS) return fail("too many topics");
 
     for (uint32_t i = 0; i < string_count; ++i)
     {
@@ -193,18 +228,19 @@ static bool read_pack(Reader* r)
 
     for (uint32_t i = 0; i < form_count; ++i)
     {
-        uint32_t form, edid, name;
+        uint32_t form, edid, name, voice;
         if (!rd_u32(r, &form) || r->left < 4) return fail("truncated form");
         memcpy(s_forms[i].signature, r->p, 4);
         r->p += 4;
         r->left -= 4;
-        if (!rd_u32(r, &edid) || !rd_u32(r, &name))
+        if (!rd_u32(r, &edid) || !rd_u32(r, &name) || !rd_u32(r, &voice))
             return fail("truncated form");
         if (edid >= string_count || name >= string_count)
             return fail("form string index out of range");
         s_forms[i].form = form;
         s_forms[i].edid = s_strings[edid];
         s_forms[i].name = s_strings[name];
+        s_forms[i].voice = voice;
     }
     s_form_count = (int)form_count;
 
@@ -303,6 +339,91 @@ static bool read_pack(Reader* r)
         }
     }
     s_quest_count = (int)quest_count;
+
+    /* Dialogue: topics, each with its replies. */
+    if (topic_count > GMP_MAX_TOPICS) return fail("too many topics");
+    for (uint32_t ti = 0; ti < topic_count; ++ti)
+    {
+        GmpTopic* topic = &s_topics[ti];
+        uint32_t prompt;
+        uint16_t info_count;
+        if (!rd_u32(r, &topic->form) || !rd_u32(r, &prompt)
+            || r->left < 4)
+            return fail("truncated topic");
+        memcpy(&topic->priority, r->p, 4);
+        r->p += 4;
+        r->left -= 4;
+        uint8_t type, tflags;
+        if (!rd_u8(r, &type) || !rd_u8(r, &tflags)
+            || !rd_u16(r, &info_count))
+            return fail("truncated topic");
+        if (prompt >= string_count) return fail("topic prompt out of range");
+        topic->prompt = s_strings[prompt];
+        topic->type = type;
+        topic->flags = tflags;
+        topic->info_count = info_count;
+        if (s_info_count + info_count > GMP_MAX_INFOS)
+            return fail("too many dialogue replies");
+        topic->infos = &s_infos[s_info_count];
+        for (uint16_t ii = 0; ii < info_count; ++ii)
+        {
+            GmpInfo* info = &s_infos[s_info_count++];
+            uint32_t quest_form, begin_uid, end_uid;
+            uint16_t resp_count, cond_count, link_count, next_count;
+            uint8_t once, iflags;
+            if (!rd_u32(r, &info->form) || !rd_u32(r, &info->topic)
+                || !rd_u32(r, &info->speaker) || !rd_u32(r, &quest_form)
+                || !rd_u8(r, &once) || !rd_u8(r, &iflags)
+                || !rd_u16(r, &resp_count))
+                return fail("truncated reply");
+            (void)iflags;
+            info->once = once;
+            info->quest = quest_form;
+            info->response_count = resp_count;
+            if (s_response_used + resp_count > GMP_MAX_RESPONSES)
+                return fail("too many dialogue responses");
+            info->responses = &s_response_pool[s_response_used];
+            for (uint16_t ri = 0; ri < resp_count; ++ri)
+            {
+                uint32_t text;
+                if (!rd_u32(r, &text) || text >= string_count)
+                    return fail("reply text out of range");
+                s_response_pool[s_response_used++] = s_strings[text];
+            }
+            if (!rd_u16(r, &cond_count)) return fail("truncated reply");
+            info->condition_count = cond_count;
+            if (r->left < (size_t)cond_count * 28u)
+                return fail("truncated reply conditions");
+            info->conditions = r->p;
+            if (!rd_skip(r, (size_t)cond_count * 28u))
+                return fail("truncated reply conditions");
+            if (!rd_u16(r, &link_count)) return fail("truncated reply");
+            if (s_link_used + link_count > GMP_MAX_LINKS)
+                return fail("too many dialogue links");
+            info->link_count = link_count;
+            info->links = &s_link_pool[s_link_used];
+            for (uint16_t li = 0; li < link_count; ++li)
+            {
+                if (!rd_u32(r, &s_link_pool[s_link_used++]))
+                    return fail("truncated dialogue link");
+            }
+            if (!rd_u16(r, &next_count)) return fail("truncated reply");
+            if (s_next_used + next_count > GMP_MAX_NEXT)
+                return fail("too many dialogue continuations");
+            info->next_count = next_count;
+            info->next = &s_next_pool[s_next_used];
+            for (uint16_t ni = 0; ni < next_count; ++ni)
+            {
+                if (!rd_u32(r, &s_next_pool[s_next_used++]))
+                    return fail("truncated dialogue continuation");
+            }
+            if (!rd_u32(r, &begin_uid) || !rd_u32(r, &end_uid))
+                return fail("truncated reply script ids");
+            info->begin_script = find_unit(begin_uid);
+            info->end_script = find_unit(end_uid);
+        }
+    }
+    s_topic_count = (int)topic_count;
     return true;
 }
 
@@ -330,6 +451,8 @@ static void reset_state(void)
     memset(s_reputation, 0, sizeof(s_reputation));
     memset(s_pairs, 0, sizeof(s_pairs));
     memset(s_quest_timer, 0, sizeof(s_quest_timer));
+    memset(s_info_said, 0, sizeof(s_info_said));
+    memset(&s_dialogue, 0, sizeof(s_dialogue));
 }
 
 bool gameplay_load(const char* path)
@@ -707,7 +830,12 @@ static bool cmd_ref_bool(uint32_t recv, uint32_t self, const ScriptValue* args,
     {
     case 0:  /* GetDead */
         if (!s_world->ref_get_dead) return false;
-        *result = script_value_int(s_world->ref_get_dead(s_world->user, target) ? 1 : 0);
+        {
+            bool dead = false;
+            if (!s_world->ref_get_dead(s_world->user, target, &dead))
+                return false;
+            *result = script_value_int(dead ? 1 : 0);
+        }
         return true;
     case 1:  /* Enable */
         if (!s_world->ref_set_enabled) return false;
@@ -1150,6 +1278,502 @@ static bool host_command(void* user, uint16_t command, uint32_t recv,
     }
 }
 
+/* --- conditions --------------------------------------------------------- */
+
+typedef enum GmpVerdict
+{
+    GMP_COND_FALSE = 0,
+    GMP_COND_TRUE = 1,
+    GMP_COND_UNKNOWN = 2
+} GmpVerdict;
+
+typedef struct GmpEval
+{
+    uint32_t self_ref;
+    uint32_t self_base;
+    uint32_t target_ref;
+    uint32_t player_ref;
+} GmpEval;
+
+static bool cond_decode(const uint8_t* raw, uint8_t* flags, float* value,
+                        uint16_t* function, uint32_t* p1, uint32_t* p2,
+                        int32_t* run_on, uint32_t* run_ref)
+{
+    *flags = raw[0];
+    memcpy(value, raw + 4, 4);
+    memcpy(function, raw + 8, 2);
+    memcpy(p1, raw + 12, 4);
+    memcpy(p2, raw + 16, 4);
+    memcpy(run_on, raw + 20, 4);
+    memcpy(run_ref, raw + 24, 4);
+    return true;
+}
+
+static bool subject_base(uint32_t form, uint32_t* out)
+{
+    if (!s_world || !s_world->ref_base_form) return false;
+    return s_world->ref_base_form(s_world->user, form, out) && *out != 0;
+}
+
+static GmpVerdict eval_condition_raw(const uint8_t* raw, const GmpEval* ctx)
+{
+    uint8_t flags;
+    float value;
+    uint16_t function;
+    uint32_t p1, p2, run_ref;
+    int32_t run_on;
+    cond_decode(raw, &flags, &value, &function, &p1, &p2, &run_on, &run_ref);
+
+    if (flags & 0x04u)   /* USE_GLOBAL: the right-hand side is a GLOB FormID */
+        return GMP_COND_UNKNOWN;
+    uint8_t op = (uint8_t)((flags >> 5) & 0x07);
+    if (op > 5) return GMP_COND_UNKNOWN;
+
+    uint32_t subject = 0;
+    switch (run_on)
+    {
+    case 0: subject = ctx->self_ref; break;
+    case 1: subject = ctx->target_ref; break;
+    case 2: subject = run_ref; break;
+    default: subject = 0; break;
+    }
+
+    double left = 0.0;
+    bool have = false;
+    switch (function)
+    {
+    case 72:   /* GetIsID: subject's base form */
+    {
+        uint32_t base = 0;
+        if (subject && subject_base(subject, &base))
+        {
+            left = base == p1 ? 1.0 : 0.0;
+            have = true;
+        }
+        break;
+    }
+    case 46:   /* GetDead */
+        if (subject && s_world && s_world->ref_get_dead)
+        {
+            bool dead = false;
+            if (s_world->ref_get_dead(s_world->user, subject, &dead))
+            {
+                left = dead ? 1.0 : 0.0;
+                have = true;
+            }
+        }
+        break;
+    case 47:   /* GetItemCount */
+        if (subject && s_world && s_world->item_count)
+        {
+            int32_t count = 0;
+            if (s_world->item_count(s_world->user, subject, p1, &count))
+            {
+                left = (double)count;
+                have = true;
+            }
+        }
+        break;
+    case 71:   /* InFaction */
+        if (subject && s_world && s_world->ref_in_faction)
+        {
+            left = s_world->ref_in_faction(s_world->user, subject, p1)
+                       ? 1.0 : 0.0;
+            have = true;
+        }
+        break;
+    case 427:  /* GetIsVoiceType */
+    {
+        uint32_t base = subject;
+        uint32_t ref_base = 0;
+        if (subject_base(subject, &ref_base)) base = ref_base;
+        uint32_t voice = 0;
+        for (int i = 0; i < s_form_count; ++i)
+            if (s_forms[i].form == base) { voice = s_forms[i].voice; break; }
+        if (voice == 0 && s_world && s_world->ref_voice_type)
+            s_world->ref_voice_type(s_world->user, subject, &voice);
+        if (voice != 0)
+        {
+            left = voice == p1 ? 1.0 : 0.0;
+            have = true;
+        }
+        break;
+    }
+    case 67:   /* GetInCell */
+        if (subject && s_world && s_world->ref_in_cell)
+        {
+            left = s_world->ref_in_cell(s_world->user, subject, p1)
+                       ? 1.0 : 0.0;
+            have = true;
+        }
+        break;
+    case 58:   /* GetStage(quest) */
+        if (gameplay_find_quest(p1))
+        {
+            left = (double)gameplay_get_stage(p1);
+            have = true;
+        }
+        break;
+    case 59:   /* GetStageDone(quest, stage) */
+        if (gameplay_find_quest(p1))
+        {
+            left = gameplay_stage_done(p1, (uint16_t)p2) ? 1.0 : 0.0;
+            have = true;
+        }
+        break;
+    case 79:   /* GetObjectiveCompleted(quest, objective) */
+        if (gameplay_find_quest(p1))
+        {
+            const GmpQuest* q = gameplay_find(p1);
+            if (gameplay_objective_ordinal(q, p2) >= 0)
+            {
+                left = gameplay_objective_completed(p1, p2) ? 1.0 : 0.0;
+                have = true;
+            }
+        }
+        break;
+    case 420:  /* GetObjectiveFailed(quest, objective) */
+        if (gameplay_find_quest(p1))
+        {
+            const GmpQuest* q = gameplay_find(p1);
+            if (gameplay_objective_ordinal(q, p2) >= 0)
+            {
+                left = gameplay_objective_failed(p1, p2) ? 1.0 : 0.0;
+                have = true;
+            }
+        }
+        break;
+    case 421:  /* GetObjectiveDisplayed(quest, objective) */
+        if (gameplay_find_quest(p1))
+        {
+            const GmpQuest* q = gameplay_find(p1);
+            if (gameplay_objective_ordinal(q, p2) >= 0)
+            {
+                left = gameplay_objective_displayed(p1, p2) ? 1.0 : 0.0;
+                have = true;
+            }
+        }
+        break;
+    case 575:  /* GetReputation(REPU record) */
+        left = (double)gameplay_reputation(p1);
+        have = true;
+        break;
+    default:
+        /* 74 (global value) needs a globals table the pack does not carry;
+         * the rest are not identified from data.  Unknown must not pass. */
+        return GMP_COND_UNKNOWN;
+    }
+    if (!have) return GMP_COND_UNKNOWN;
+
+    double right = (double)value;
+    bool result;
+    switch (op)
+    {
+    case 0: result = left == right; break;
+    case 1: result = left != right; break;
+    case 2: result = left > right; break;
+    case 3: result = left >= right; break;
+    case 4: result = left < right; break;
+    default: result = left <= right; break;
+    }
+    return result ? GMP_COND_TRUE : GMP_COND_FALSE;
+}
+
+static GmpVerdict eval_conditions(const uint8_t* conds, uint16_t count,
+                                  const GmpEval* ctx)
+{
+    GmpVerdict group[16];
+    int group_len = 0;
+    bool in_group = false;
+    bool saw_unknown = false;
+    for (uint16_t i = 0; i < count; ++i)
+    {
+        const uint8_t* raw = conds + (size_t)i * 28u;
+        GmpVerdict verdict = eval_condition_raw(raw, ctx);
+        bool is_or = (raw[0] & 0x01u) != 0;
+        if (!in_group)
+        {
+            if (is_or)
+            {
+                in_group = true;
+                group_len = 0;
+                group[group_len++] = verdict;
+            }
+            else
+            {
+                if (verdict == GMP_COND_FALSE) return GMP_COND_FALSE;
+                if (verdict == GMP_COND_UNKNOWN) saw_unknown = true;
+            }
+        }
+        else
+        {
+            if (group_len < (int)(sizeof(group) / sizeof(group[0])))
+                group[group_len++] = verdict;
+            if (!is_or)
+            {
+                bool any_true = false;
+                bool any_unknown = false;
+                for (int g = 0; g < group_len; ++g)
+                {
+                    if (group[g] == GMP_COND_TRUE) any_true = true;
+                    if (group[g] == GMP_COND_UNKNOWN) any_unknown = true;
+                }
+                if (!any_true)
+                {
+                    if (any_unknown) saw_unknown = true;
+                    else return GMP_COND_FALSE;
+                }
+                in_group = false;
+                group_len = 0;
+            }
+        }
+    }
+    if (in_group)
+    {
+        bool any_true = false;
+        bool any_unknown = false;
+        for (int g = 0; g < group_len; ++g)
+        {
+            if (group[g] == GMP_COND_TRUE) any_true = true;
+            if (group[g] == GMP_COND_UNKNOWN) any_unknown = true;
+        }
+        if (!any_true)
+        {
+            if (any_unknown) saw_unknown = true;
+            else return GMP_COND_FALSE;
+        }
+    }
+    return saw_unknown ? GMP_COND_UNKNOWN : GMP_COND_TRUE;
+}
+
+/* --- dialogue ----------------------------------------------------------- */
+
+static int info_ordinal(const GmpInfo* info)
+{
+    if (!info) return -1;
+    return (int)(info - s_infos);
+}
+
+static bool info_was_said(const GmpInfo* info)
+{
+    int index = info_ordinal(info);
+    if (index < 0) return false;
+    return (s_info_said[index >> 5] & (1u << (index & 31))) != 0;
+}
+
+static void mark_info_said(const GmpInfo* info)
+{
+    int index = info_ordinal(info);
+    if (index < 0) return;
+    s_info_said[index >> 5] |= 1u << (index & 31);
+}
+
+static const GmpTopic* find_topic(uint32_t form)
+{
+    for (int i = 0; i < s_topic_count; ++i)
+        if (s_topics[i].form == form) return &s_topics[i];
+    return NULL;
+}
+
+static const GmpInfo* find_info(uint32_t form)
+{
+    for (int i = 0; i < s_info_count; ++i)
+        if (s_infos[i].form == form) return &s_infos[i];
+    return NULL;
+}
+
+static void eval_context(const GmpDialogueInternal* d, GmpEval* ctx)
+{
+    ctx->self_ref = d->speaker_ref;
+    ctx->self_base = d->speaker_base;
+    ctx->target_ref = d->player_ref;
+    ctx->player_ref = d->player_ref;
+}
+
+static bool info_available(const GmpInfo* info, const GmpEval* ctx)
+{
+    if (!info || info->response_count == 0) return false;
+    if (info->once && info_was_said(info)) return false;
+    if (info->speaker && ctx->self_base && info->speaker != ctx->self_base)
+        return false;
+    return eval_conditions(info->conditions, info->condition_count, ctx)
+           == GMP_COND_TRUE;
+}
+
+static const GmpInfo* topic_first_available(const GmpTopic* topic,
+                                            const GmpEval* ctx)
+{
+    if (!topic) return NULL;
+    for (int i = 0; i < topic->info_count; ++i)
+        if (info_available(&topic->infos[i], ctx)) return &topic->infos[i];
+    return NULL;
+}
+
+static void run_info_script(const GmpInfo* info, const GmpUnit* unit)
+{
+    if (!unit) return;
+    GmpQuest* quest = quest_for(info->quest);
+    GmpQuestState* state = state_for(info->quest);
+    RunCtx ctx = { quest, state, s_dialogue.speaker_ref, s_depth };
+    run_unit(unit, &ctx, NULL);
+}
+
+static void play_info(const GmpInfo* info)
+{
+    s_dialogue.info = info;
+    s_dialogue.response = 0;
+    s_dialogue.end_script_ran = false;
+    s_dialogue.awaiting_choice = false;
+    s_dialogue.choice_count = 0;
+    if (info->once) mark_info_said(info);
+    run_info_script(info, info->begin_script);
+}
+
+bool gameplay_dialogue_begin(uint32_t speaker_ref, uint32_t speaker_base,
+                             uint32_t player_ref)
+{
+    memset(&s_dialogue, 0, sizeof(s_dialogue));
+    if (!s_loaded || s_topic_count == 0) return false;
+    s_dialogue.speaker_ref = speaker_ref;
+    s_dialogue.speaker_base = speaker_base;
+    s_dialogue.player_ref = player_ref ? player_ref : 0x00000014u;
+    GmpEval ctx;
+    eval_context(&s_dialogue, &ctx);
+    const GmpTopic* greeting = find_topic(0x000000C8u);
+    const GmpInfo* info = topic_first_available(greeting, &ctx);
+    if (!info)
+    {
+        s_dialogue.ended = true;
+        return false;
+    }
+    play_info(info);
+    s_dialogue.active = true;
+    return true;
+}
+
+bool gameplay_dialogue_active(void) { return s_dialogue.active; }
+bool gameplay_dialogue_ended(void) { return s_dialogue.ended; }
+
+bool gameplay_dialogue_begin_at(uint32_t info_form, uint32_t speaker_ref,
+                                uint32_t speaker_base, uint32_t player_ref)
+{
+    memset(&s_dialogue, 0, sizeof(s_dialogue));
+    if (!s_loaded) return false;
+    const GmpInfo* info = find_info(info_form);
+    if (!info || info->response_count == 0) return false;
+    s_dialogue.speaker_ref = speaker_ref;
+    s_dialogue.speaker_base = speaker_base;
+    s_dialogue.player_ref = player_ref ? player_ref : 0x00000014u;
+    play_info(info);
+    s_dialogue.active = true;
+    return true;
+}const char* gameplay_dialogue_line(void)
+{
+    const GmpInfo* info = s_dialogue.info;
+    if (!s_dialogue.active || !info) return "";
+    if (s_dialogue.response < 0 || s_dialogue.response >= info->response_count)
+        return "";
+    return info->responses[s_dialogue.response];
+}
+
+static void build_choices_from(const GmpInfo* info)
+{
+    GmpEval ctx;
+    eval_context(&s_dialogue, &ctx);
+    s_dialogue.choice_count = 0;
+    if (!info) return;
+    for (int i = 0; i < info->link_count &&
+                    s_dialogue.choice_count < GMP_DIALOGUE_CHOICES; ++i)
+    {
+        const GmpTopic* topic = find_topic(info->links[i]);
+        const GmpInfo* reply = topic_first_available(topic, &ctx);
+        if (!reply) continue;
+        bool duplicate = false;
+        for (int c = 0; c < s_dialogue.choice_count; ++c)
+            if (s_dialogue.choice_info[c] == reply) duplicate = true;
+        if (duplicate) continue;
+        s_dialogue.choice_topic[s_dialogue.choice_count] = topic;
+        s_dialogue.choice_info[s_dialogue.choice_count] = reply;
+        ++s_dialogue.choice_count;
+    }
+    s_dialogue.awaiting_choice = s_dialogue.choice_count > 0;
+}
+
+bool gameplay_dialogue_advance(void)
+{
+    if (!s_dialogue.active) return false;
+    const GmpInfo* info = s_dialogue.info;
+    if (!info) return false;
+    if (s_dialogue.awaiting_choice)
+        return s_dialogue.choice_count > 0;   /* the player must pick */
+    if (s_dialogue.response + 1 < info->response_count)
+    {
+        ++s_dialogue.response;
+        return true;
+    }
+    if (!s_dialogue.end_script_ran)
+    {
+        s_dialogue.end_script_ran = true;
+        run_info_script(info, info->end_script);
+    }
+    for (int i = 0; i < info->next_count; ++i)
+    {
+        const GmpInfo* next = find_info(info->next[i]);
+        GmpEval ctx;
+        eval_context(&s_dialogue, &ctx);
+        if (info_available(next, &ctx))
+        {
+            play_info(next);
+            return true;
+        }
+    }
+    build_choices_from(info);
+    if (s_dialogue.choice_count == 0)
+    {
+        s_dialogue.active = false;
+        s_dialogue.ended = true;
+        return false;
+    }
+    return true;
+}
+
+int gameplay_dialogue_choice_count(void)
+{
+    return s_dialogue.active && s_dialogue.awaiting_choice
+               ? s_dialogue.choice_count : 0;
+}
+
+const char* gameplay_dialogue_choice(int index)
+{
+    if (!s_dialogue.active || !s_dialogue.awaiting_choice || index < 0 ||
+        index >= s_dialogue.choice_count)
+        return "";
+    const GmpTopic* topic = s_dialogue.choice_topic[index];
+    if (topic && topic->prompt && topic->prompt[0])
+        return topic->prompt;
+    const GmpInfo* info = s_dialogue.choice_info[index];
+    return info && info->response_count ? info->responses[0] : "";
+}
+
+bool gameplay_dialogue_choose(int index)
+{
+    if (!s_dialogue.active || !s_dialogue.awaiting_choice)
+        return false;
+    if (index < 0 || index >= s_dialogue.choice_count) return false;
+    const GmpInfo* info = s_dialogue.choice_info[index];
+    if (!info) return false;
+    play_info(info);
+    return true;
+}
+
+void gameplay_dialogue_end(void)
+{
+    s_dialogue.active = false;
+    s_dialogue.ended = true;
+    s_dialogue.info = NULL;
+    s_dialogue.choice_count = 0;
+}
+
 /* --- public quest mutation --------------------------------------------- */
 
 static GmpQuestState* require_state(uint32_t form, GmpQuest** out_quest)
@@ -1317,6 +1941,16 @@ bool gameplay_objective_completed(uint32_t form, uint32_t objective)
     int ordinal = gameplay_objective_ordinal(quest, objective);
     if (ordinal < 0 || ordinal >= 32) return false;
     return (state->objectives_completed & (1u << ordinal)) != 0;
+}
+
+bool gameplay_objective_failed(uint32_t form, uint32_t objective)
+{
+    GmpQuest* quest = quest_for(form);
+    GmpQuestState* state = state_for(form);
+    if (!quest || !state) return false;
+    int ordinal = gameplay_objective_ordinal(quest, objective);
+    if (ordinal < 0 || ordinal >= 32) return false;
+    return (state->objectives_failed & (1u << ordinal)) != 0;
 }
 
 int32_t gameplay_reputation(uint32_t faction)

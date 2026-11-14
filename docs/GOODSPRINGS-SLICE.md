@@ -53,7 +53,8 @@ and a reward, without requiring the Powder Ganger AI packages.
   169 are source-only and 1 has bytecode but no source.
 - All 61 Goodsprings units that have code are verified; 4 are source-only and
   none are mismatched.
-- The 8-quest pack: 138 units, 106 runnable, 322 strings, 110 forms.
+- The 8-quest pack: 435 units, 289 runnable, 401 topics, 781 replies, 1,895
+  strings, 180 forms (203 KiB).
 - Refused units and reasons are in `build/g0/gameplay.g6m.json`. The main
   reasons are commands this build does not implement (`EnablePlayerControls`,
   `SetTagSkills`, ...), unresolved identifiers from records not in the pack
@@ -74,21 +75,46 @@ pack it also runs the original Goodsprings scripts through a fake world:
 - `VCG03` stage 10 reads `Player.GetItemCount NVHealingPowder`, stores it in
   `VCG03.nHealingPowdersAtStart` and enables the six herb/critter references.
 - `VCG02` stage 10 runs `ForceActiveQuest`, `SetAlly` and its variable write.
+- The Sunny transition: reply 0x15D97F → `TCFU` 0x15F507 → choice
+  "Couldn't hurt." → INFO 0x15D97E. Its end script completes VCG02, awards 50
+  XP, displays VCG03 objective 10 and sets stage 10 (the stage script then
+  writes the powder count and enables the quest references).
 
 These are the game's real stage scripts, not hand-written equivalents.
+
+### 3.3 Dialogue
+
+`platform/fnvload/tests/test_dialogue` with `G6M_REAL_PACK` opens a live
+conversation through the lower-screen path:
+
+```
+Cheyenne, stay. Don't worry, she won't bite unless I tell her to.
+  1. Doc Mitchell said you could teach me to survive in the desert.
+  2. I need to get to Primm. Can you suggest a route?
+  3. I'm a little short on caps. I don't suppose there's any work available?
+  4. What do you do around here?
+```
+
+Selecting the first line plays the original response ("Yeah, I guess there's a
+thing or two I could show you...") and starts `VCG02` through the INFO result
+script. The texts, choices and links are the shipped records; conditions are
+evaluated by the runtime.
+
+Condition coverage for the imported conversation: 1,329 of 1,492 conditions
+(89%) are evaluable, covering 639 of 781 replies; a reply with an unevaluable
+condition is hidden rather than guessed.
 
 ## 4. What is not done
 
 | Step of the route | Blocker |
 |---|---|
-| Showing the original reply and executing `INFO` result scripts | dialogue is decoded in Python but G6M v1 has no dialogue section; the runtime's hand-written dialogue trees are still in use |
-| Starting `VCG03` from dialogue | needs the dialogue section and the reply conditions (`GetIsID`, quest stage) |
-| Counting the two herbs | `GetItemCount` works through `GmpWorld`; the game loop does not supply it yet |
 | Crafting Healing Powder | no crafting system (G6) |
-| Trudy's completion line | dialogue section + a cell transition |
-| Save/load of stage/objective state | not written into CES1 yet |
-| Pip-Boy objectives from real quests | the DATA tab still reads the hand-written `quest.c` table |
-| NPC enable/disable, death and item effects | `GmpWorld` is not wired to `game.c`/`npc.c` |
+| Finishing `VCG02`'s gecko/bottle steps | the triggers are not routed into the quest state yet; dialogue and stage scripts work |
+| Trudy's completion line | reply is packed; reaching it needs the `VCG03` crafting step |
+| Save/load of stage/objective/said-once state | not written into CES1 yet; a reload restarts the imported dialogue |
+| Pip-Boy objectives from real quests | the DATA tab still reads the hand-written `quest.c` table; imported objectives only raise a top-screen notification |
+| Voice, lip and authored animation | not implemented and not claimed |
+| NPC death/item events into quests | `GetDead`/`GetItemCount` work through `GmpWorld`, but kills and pickups do not yet call quest hooks (quest GameMode scripts do poll) |
 
 ## 5. Development fixture
 
@@ -104,16 +130,16 @@ used during acceptance, and it must not be exposed as a player-facing command.
 
 ## 6. Next checkpoints
 
-1. G6M v2 dialogue section + a runtime topic/reply selector with the `CTDA`
-   evaluator. Prove it by replaying the Sunny conversation and reaching stage
-   10 without a fixture.
-2. Wire `GmpWorld` to the game: item counts, NPC dead/enable, reference
-   positions. Then the `VMS16b` quest script can notice the four defenders dying
-   and set stage 100 from real play.
-3. Persist stage/objective/var state in CES1 and show real objectives in the
-   Pip-Boy.
-4. Only then measure frames with the VM active; the plan's budgets are per
-   subsystem, not aggregate FPS.
+1. Persist stage/objective/variable/said-once state in CES1 with a new versioned
+   section, and show the imported objectives in the Pip-Boy DATA tab.
+2. Route kills, item pickups and door transitions into the quest hooks so
+   `VCG02`'s gecko steps and `VCG03`'s herb hand-in work without dialogue
+   polling.
+3. Add the crafting interaction for the campfire (G6) to finish `VCG03`.
+4. Exercise the slice in the emulator, capture the trace, and compare it with an
+   original screenshot/log before claiming parity.
+5. Measure the VM/quest/dialogue tick cost separately from render/physics, per
+   `docs/PERFORMANCE.md`.
 
 ## 7. Reproduce
 

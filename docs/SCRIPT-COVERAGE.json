@@ -19,8 +19,9 @@
     "verified": 7767
   },
   "goodsprings": {
-    "source-only": 4,
-    "verified": 61
+    "source-error": 2,
+    "source-only": 8,
+    "verified": 120
   },
   "command_count": 264,
   "runtime_supported": 79,
@@ -272,5 +273,35 @@
     "getdistance": 130,
     "setopenstate": 130,
     "addnote": 130
+  },
+  "dialogue": {
+    "topics": 401,
+    "infos": 781,
+    "speaker_bases": 19,
+    "conditions": 1492,
+    "evaluable": 1329,
+    "infos_all_conditions_evaluable": 639,
+    "functions": {
+      "72": 749,
+      "79": 210,
+      "427": 168,
+      "67": 42,
+      "59": 40,
+      "430": 33,
+      "421": 32,
+      "14": 31,
+      "420": 23,
+      "71": 22,
+      "70": 20,
+      "546": 19,
+      "84": 18,
+      "575": 15,
+      "74": 11,
+      "47": 10,
+      "58": 9,
+      "46": 9,
+      "449": 8,
+      "131": 8
+    }
   }
 }

@@ -45,10 +45,12 @@ These came from `G6M_REAL_PACK=build/g0/gameplay.g6m test_gameplay`:
 | VMS16b | 100 | all objectives completed; quest stopped | `CompleteAllObjectives`, `StopQuest` |
 | VCG03 | 10 | `nHealingPowdersAtStart` written; six references enabled | item count + six `Enable`s |
 | VCG02 | 10 | `ForceActiveQuest`; `SetAlly` calls; variable write | same source |
+| Sunny dialogue | reply 0x15D97F → 0x15F507 → "Couldn't hurt." → 0x15D97E | original text and choices; VCG03 stage 10 and objective 10 set; VCG02 completed; +50 XP |
 
 What this does *not* show: that the game and CELite produce the same event order
-in a live session, that dialogue selects the same replies, or that rewards and
-inventory end up identical. Those need the runtime wiring and a capture.
+in a live session, that every reply the original shows is offered (89% of the
+selected conditions are evaluable, so some are hidden), or that rewards and
+inventory end up identical. Those need a capture.
 
 ## 4. Known hypotheses (not parity)
 
@@ -64,12 +66,13 @@ inventory end up identical. Those need the runtime wiring and a capture.
 
 ## 5. Next comparisons
 
-1. Dialogue: same reply set, same conditions, same text for the Sunny campfire
-   chain, against a capture from the original.
+1. Dialogue: compare the full reply set and order with a capture from the
+   original; the text and choices for the Sunny conversation already match the
+   records, but hidden replies (unevaluable conditions) must be counted.
 2. Inventory and reward after `VMS16b` completion: exact item counts and caps.
 3. Stage/event trace from a scripted original session versus CELite's notify
    trace.
-4. Save/load: same stage and objective state after a round trip.
+4. Save/load: same stage, objective and said-once state after a round trip.
 
 Until then, `docs/GAMEPLAY-MATRIX.md` keeps every mechanic at its current
 (non-parity) verdict.

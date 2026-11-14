@@ -49,6 +49,10 @@ GOODSPRINGS_QUESTS = (
     "VMS16",                 # Ghost Town Gunfight
     "VMS16b",                # Run Goodsprings Run
     "VFreeformGoodsprings",  # Goodsprings Dialogue
+    # Dependencies the scripts call SetStage/StopQuest on.  Without them the
+    # converter refuses those units and the audit would understate the closure.
+    "CGTutorial",
+    "VCG00",
 )
 
 # Runtime command support is declared once, in `commands.HOST_COMMANDS`.  The
@@ -276,6 +280,46 @@ def _closure(index: GameplayIndex, roots: list[Quest]) -> dict[str, Any]:
 # Main
 # --------------------------------------------------------------------------
 
+def _dialogue_report(index: GameplayIndex,
+                     roots: list[Quest]) -> dict[str, Any]:
+    """Coverage of the imported conversation, by condition function.
+
+    The runtime's evaluator handles these codes (see gameplay.c).  A reply with
+    any other condition is hidden, not guessed, so this split is the honest
+    measure of how much of the imported dialogue can be shown.
+    """
+    supported = {72, 46, 47, 71, 427, 67, 58, 59, 79, 420, 421, 575}
+    try:
+        import pack
+        topics, infos, bases = pack.select_dialogue(index, roots)
+    except Exception as exc:   # a producer bug must not hide the audit
+        return {"error": repr(exc)}
+    functions: collections.Counter = collections.Counter()
+    total = 0
+    evaluable = 0
+    full = 0
+    for packed in infos.values():
+        ok = True
+        for cond in packed.info.conditions:
+            functions[cond.function] += 1
+            total += 1
+            if cond.function in supported:
+                evaluable += 1
+            else:
+                ok = False
+        if ok:
+            full += 1
+    return {
+        "topics": len(topics),
+        "infos": len(infos),
+        "speaker_bases": len(bases),
+        "conditions": total,
+        "evaluable": evaluable,
+        "infos_all_conditions_evaluable": full,
+        "functions": {str(k): v for k, v in functions.most_common(20)},
+    }
+
+
 def build_report(index: GameplayIndex) -> dict[str, Any]:
     units = _decode_units(index)
     status = collections.Counter(u.status for u in units)
@@ -311,6 +355,8 @@ def build_report(index: GameplayIndex) -> dict[str, Any]:
     closure["missing"] = [q for q in GOODSPRINGS_QUESTS
                           if index.quest_by_edid(q) is None]
 
+    dialogue = _dialogue_report(index, roots)
+
     report = {
         "esm": os.path.basename(index.path),
         "counts": {
@@ -333,6 +379,7 @@ def build_report(index: GameplayIndex) -> dict[str, Any]:
         },
         "condition_functions": {str(k): v for k, v in
                                 all_cond_functions.most_common()},
+        "dialogue": dialogue,
         "failing_units": [
             {"unit": u.label, "status": u.status, "reasons": u.reasons}
             for u in units if u.status in ("source-error", "mismatch",
@@ -355,6 +402,7 @@ def write_coverage(report: dict[str, Any], out_dir: str) -> str:
             "goodsprings": report["goodsprings_unit_status"],
             "commands": report["commands"],
             "unsupported": report["commands_used_but_not_registered"],
+            "dialogue": report.get("dialogue", {}),
         }, f, indent=2)
         f.write("\n")
     return path

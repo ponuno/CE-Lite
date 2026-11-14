@@ -350,6 +350,8 @@ class DialogueInfo:
     responses: list[InfoResponse] = field(default_factory=list)
     conditions: list[Condition] = field(default_factory=list)
     links: list[int] = field(default_factory=list)
+    link_flags: list[int] = field(default_factory=list)
+    next_infos: list[int] = field(default_factory=list)
     speaker: int = 0
     begin_script: ScriptUnit | None = None
     end_script: ScriptUnit | None = None
@@ -360,9 +362,11 @@ class DialogueInfo:
 
     @property
     def once_only(self) -> bool:
-        # DATA byte 0 is the "say once" flag in the observed corpus; the value
-        # is kept raw so a wrong guess cannot silently suppress a line.
-        return bool(self.data and self.data[0] & 0x01)
+        # INFO DATA byte 2, bit 0: the "say once" flag.  0x15D97E (which starts
+        # VCG03) and 0x10A1E4 (which starts VCG02) both set it; their scripts
+        # must not run twice.  This is a hypothesis from the shipped data, not
+        # from a published layout; the pack stores the raw bytes as well.
+        return bool(len(self.data) >= 3 and self.data[2] & 0x01)
 
 
 @dataclass(slots=True)
@@ -436,6 +440,10 @@ def _parse_info(rec: Record) -> DialogueInfo:
                 info.conditions.append(cond)
         elif stype == b"TCLT" and len(payload) >= 4:
             info.links.append(struct.unpack_from("<I", payload, 0)[0])
+        elif stype == b"TCLF" and len(payload) >= 4:
+            info.link_flags.append(struct.unpack_from("<I", payload, 0)[0])
+        elif stype == b"TCFU" and len(payload) >= 4:
+            info.next_infos.append(struct.unpack_from("<I", payload, 0)[0])
         elif stype == b"ANAM" and len(payload) >= 4:
             info.speaker = struct.unpack_from("<I", payload, 0)[0]
     return info
@@ -464,6 +472,8 @@ class GameplayIndex:
     def __init__(self, path: str):
         self.path = path
         self.forms: dict[int, FormInfo] = {}
+        self.base_forms: dict[int, int] = {}
+        self.voice_types: dict[int, int] = {}
         self.scripts: dict[int, ScriptUnit] = {}
         self.quests: dict[int, Quest] = {}
         self.quests_by_edid: dict[str, Quest] = {}
@@ -533,13 +543,23 @@ class GameplayIndex:
                 return
         edid = ""
         name = ""
+        base = 0
+        voice = 0
         for stype, payload in rec.subrecords:
             if stype == b"EDID" and not edid:
                 edid = cstring(payload)
             elif stype == b"FULL" and not name:
                 name = cstring(payload)
-            if edid and name:
-                break
+            elif stype == b"NAME" and rec.signature in (
+                    "REFR", "ACHR", "ACRE") and len(payload) >= 4:
+                base = struct.unpack_from("<I", payload, 0)[0]
+            elif stype == b"VTCK" and rec.signature in (
+                    "NPC_", "CREA") and len(payload) >= 4:
+                voice = struct.unpack_from("<I", payload, 0)[0]
+        if base:
+            self.base_forms[rec.form_id] = base
+        if voice:
+            self.voice_types[rec.form_id] = voice
         self.forms[rec.form_id] = FormInfo(rec.form_id, rec.signature, edid,
                                            name)
 

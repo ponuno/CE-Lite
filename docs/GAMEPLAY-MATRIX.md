@@ -20,13 +20,13 @@ Legend for the first five columns:
 | Pickups, containers | yes (REFR + CNTO/LVLI) | `loot.c`, `physics_interaction.c`, `item.c` | area + world | `SAVE_REF_PICKED` | `test_loot`, `test_npc` | **partial** — loot tables fall back to our RNG where CNTO is absent |
 | Effects (muzzle, tracer, blood) | no | `effects.c` | area + world | no (cosmetic) | `test_effects` | no — presentation only |
 | Actor values / health | hand (50 HP actors) | `npc.c`, `game_state.c`, `character.c` | area + world | NPC health | `test_npc` | **no** — no SPECIAL/skills yet |
-| Conditions (`CTDA`) | **report only** (`tools/gameref/conditions.py` evaluates a snapshot; `ctda_probe.py` counts the corpus) | none in the runtime | no | no | `tools/gameref/test_conditions.py` (49) | **no** — dialogue/quest conditions are not evaluated in game |
+| Conditions (`CTDA`) | yes: raw records in the pack | `gameplay.c` evaluator (12 functions, three-valued) | dialogue + stage scripts | no | `test_gameplay`, real-pack chain | **partial** — dialogue conditions work; AI/marker conditions are not wired |
 | Death, respawn | n/a | `game_state.c`, `npc.c` | area + world | `dead` cleared on load | `test_npc`, `test_save` | no — our 180-frame respawn is diagnostic |
 | NPC bodies, pose, hitboxes | yes (C3M from NPC_/CREA) | `character.c`, `character_set.c`, `hitbox.c` | area + world | no (bodies are assets) | `test_character`, `test_character_set`, `test_hitbox` | partial — procedural pose, not authored KF |
 | Hostile melee combat | yes (aggression flags) | `npc.c` | area + world | health/dead | `test_npc`, `test_combat` | partial — no packages or factions |
-| Quests | **hand** (`quest.c` ships three Goodsprings tests) | `quest.c` | area + world | `save_quests.c` (stage = completed objectives) | `test_quest` (85) | **none** — the real QUST records are decoded by `tools/gameref/records.py` but not loaded by the runtime |
-| Dialogue | **hand** (`dialogue.c` builds a tree from NPC flags) | `dialogue.c`, `top_ui_dialogue.c` | area + world | no | `test_dialogue` | **none** — real DIAL/INFO text, conditions and links are decoded by `tools/gameref/records.py` but not shown |
-| Script engine | yes (`script_source.py`/`records.py` decode source and bytecode; `pack.py` compiles) | `script_vm.c` (IR), `gameplay.c` (quests, host commands, clock), `script_host.c` (registry) | **library only** — not called from `game.c` yet | no (state is in RAM only) | `test_script_vm` (51), `test_gameplay` (42), corpus audit 10,147/10,844 units verified | **not started in gameplay** |
+| Quests | **yes** (QUST from the ESM) | `gameplay.c` (state, stage scripts), `quest.c` (diagnostic) | area + world | **no** (RAM only) | `test_gameplay` (66 synthetic, 101 real) | **partial** — stages, objectives and result scripts from the data; objectives not yet in the Pip-Boy |
+| Dialogue | **yes** (DIAL/INFO) | `dialogue.c` (UI) + `gameplay.c` (selection, conditions, result scripts) | area + world | **no** (said-once set is RAM only) | `test_dialogue` (53; 59 with the real pack) | **partial** — original text, choices, links, conditions and result scripts; no voice/lip, no save of said-once |
+| Script engine | yes (`script_source.py`/`records.py` decode source and bytecode; `pack.py` compiles) | `script_vm.c` (IR), `gameplay.c` (quests, host commands, clock), `script_host.c` (registry) | **yes** — `game.c` loads the pack, ticks quests and routes dialogue | no | `test_script_vm` (51), `test_gameplay` (66/101), corpus audit 10,147/10,844 units verified | **partial** — original units run, but only the implemented command subset |
 | Factions, reputation | no | none | no | no | — | none |
 | AI packages, schedules | no (PACK decoded only by records tooling) | `npc.c` has a fixed wander/attack loop | area + world | position/health | `test_npc` | none |
 | Navigation, pathfinding | no | straight-line steering in `npc.c` | area + world | — | `test_npc` | none |
@@ -39,37 +39,44 @@ Legend for the first five columns:
 
 ## What this delivery changed
 
-This delivery is G0 + G2: the data foundation and a tested script runtime
-library. It does **not** wire the gameplay into the game loop yet, so no row
-above becomes "parity" because of it.
+This delivery is G0 + G2 + the dialogue half of G3. The gameplay pack is now
+loaded by `game.c`, quest scripts tick, and the lower-screen conversation is
+driven by the shipped topics and replies. It still does **not** persist the new
+state in CES1 or show real objectives in the Pip-Boy, so no row above is full
+parity.
 
 Python (`tools/gameref/`):
 
 * `esm.py` — group-aware ESM reader with compression and `XXXX`.
 * `records.py` — decoders for `SCPT`, `QUST`, `DIAL`, `INFO`, `CTDA`,
-  including stage fragments, objective conditions, response links and the two
+  including stage fragments, objective conditions, reply links (`TCLT`),
+  continuations (`TCFU`), speakers (`ANAM`), voice types (`VTCK`) and the two
   INFO script slots.
 * `script_source.py` — parser for the shipped script source, fragments included.
 * `bytecode.py` — structural decoder + control-flow counts, used to verify the
   parser against the compiler.
 * `commands.py` — parses the C command table (no second copy) for arity and
   registry fingerprint.
-* `pack.py` — compiles source-derived units to the G6M1 pack.
-* `audit.py` — the G0 report, `SCRIPT-COVERAGE.json` and the Goodsprings
-  closure.
+* `pack.py` — compiles source-derived units and selects the dialogue closure
+  (GREETING replies for the quests' actors, then `TCLT`/`TCFU` links).
+* `audit.py` — the G0 report, `SCRIPT-COVERAGE.json`, the Goodsprings closure
+  and dialogue condition coverage.
 
 C (`platform/fnvload/`):
 
 * `script_ir.h` — the IR contract and its version.
 * `script_host.h/.c` — the command registry and its fingerprint.
 * `script_vm.c` — the bounded interpreter.
-* `gameplay.h/.c` — pack loader, canonical quest state, condition-free host
-  commands, clock and quest tick.
-* `tests/test_script_vm.c`, `tests/test_gameplay.c` — host tests; the gameplay
-  test also runs the real Goodsprings pack when `G6M_REAL_PACK` points at one.
-
-The runtime wiring is the next stage and is tracked in
-`docs/GOODSPRINGS-SLICE.md` and `RESUME.md`.
+* `gameplay.h/.c` — pack loader (v2), canonical quest and dialogue state,
+  condition evaluator, host commands, clock, quest tick.
+* `dialogue.c` — live conversation mode over `gameplay`; the hand-written tree
+  is used only when no pack is loaded.
+* `game.c` — loads `sdmc:/3ds/fnvviewer/gameplay.g6m`, supplies `GmpWorld` over
+  the actor pool and inventory, ticks quests, and passes the actor's reference
+  and base form to dialogue.
+* `tests/test_script_vm.c`, `tests/test_gameplay.c`, `tests/test_dialogue.c` —
+  host tests; the gameplay and dialogue tests also run against the real pack
+  when `G6M_REAL_PACK` points at one.
 
 ## How to reproduce the numbers
 
@@ -89,4 +96,6 @@ game files:
 ```bash
 G6M_REAL_PACK=$PWD/build/g0/gameplay.g6m \
     platform/fnvload/tests/test_gameplay
+G6M_REAL_PACK=$PWD/build/g0/gameplay.g6m \
+    platform/fnvload/tests/test_dialogue
 ```

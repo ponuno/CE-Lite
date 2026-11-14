@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define GMP_VERSION 1u
+#define GMP_VERSION 2u
 #define GMP_MAX_QUESTS 32
 #define GMP_MAX_STAGES 512
 #define GMP_MAX_OBJECTIVES 256
@@ -40,6 +40,12 @@ extern "C" {
 #define GMP_MAX_VARIABLES 64
 #define GMP_MAX_FACTION_PAIRS 32
 #define GMP_MAX_REPUTATION 32
+#define GMP_MAX_TOPICS 512
+#define GMP_MAX_INFOS 4096
+#define GMP_MAX_RESPONSES 4096
+#define GMP_MAX_LINKS 8192
+#define GMP_MAX_NEXT 8192
+#define GMP_DIALOGUE_CHOICES 8
 #define GMP_QUEST_SCRIPT_INTERVAL 0.25f
 
 #define GMP_QUEST_STARTED 0x01u
@@ -91,6 +97,38 @@ typedef struct GmpQuest
     const GmpObjective* objectives;
 } GmpQuest;
 
+/* --- dialogue (pack section 8) ----------------------------------------- */
+
+typedef struct GmpInfo
+{
+    uint32_t form;
+    uint32_t topic;
+    uint32_t speaker;        /* base form, 0 = any / from conditions */
+    uint32_t quest;          /* owning quest, for the fragment variable table */
+    uint8_t once;            /* say once */
+    uint16_t response_count;
+    const char* const* responses;
+    uint16_t condition_count;
+    const uint8_t* conditions;   /* raw CTDA */
+    uint16_t link_count;         /* TCLT: player topic choices */
+    const uint32_t* links;
+    uint16_t next_count;         /* TCFU: the next line of the same speech */
+    const uint32_t* next;
+    const GmpUnit* begin_script;
+    const GmpUnit* end_script;
+} GmpInfo;
+
+typedef struct GmpTopic
+{
+    uint32_t form;
+    const char* prompt;
+    float priority;
+    uint8_t type;
+    uint8_t flags;
+    uint16_t info_count;
+    const GmpInfo* infos;
+} GmpTopic;
+
 /* --- mutable state ------------------------------------------------------ */
 
 typedef struct GmpQuestState
@@ -111,7 +149,7 @@ typedef struct GmpWorld
 {
     void* user;
 
-    bool (*ref_get_dead)(void* user, uint32_t form);
+    bool (*ref_get_dead)(void* user, uint32_t form, bool* out);
     bool (*ref_set_enabled)(void* user, uint32_t form, bool enabled);
     bool (*ref_kill)(void* user, uint32_t form);
     bool (*ref_move_to)(void* user, uint32_t form, uint32_t target);
@@ -119,6 +157,8 @@ typedef struct GmpWorld
     bool (*ref_in_combat)(void* user, uint32_t form);
     bool (*ref_start_combat)(void* user, uint32_t form, uint32_t target);
     bool (*ref_in_cell)(void* user, uint32_t form, uint32_t cell);
+    bool (*ref_in_faction)(void* user, uint32_t form, uint32_t faction);
+    bool (*ref_voice_type)(void* user, uint32_t form, uint32_t* out);
     bool (*ref_get_locked)(void* user, uint32_t form);
     bool (*ref_unlock)(void* user, uint32_t form);
     bool (*ref_set_open_state)(void* user, uint32_t form, int32_t state);
@@ -199,6 +239,33 @@ bool gameplay_quest_running(uint32_t form);
 bool gameplay_quest_completed(uint32_t form);
 bool gameplay_objective_displayed(uint32_t form, uint32_t objective);
 bool gameplay_objective_completed(uint32_t form, uint32_t objective);
+bool gameplay_objective_failed(uint32_t form, uint32_t objective);
+
+/* --- dialogue ----------------------------------------------------------- */
+
+/* Starts a conversation with `speaker_ref` (a placed reference) whose base is
+ * `speaker_base`.  Selection starts at GREETING and follows the shipped
+ * conditions.  Returns false when the pack has no reply for this speaker. */
+bool gameplay_dialogue_begin(uint32_t speaker_ref, uint32_t speaker_base,
+                             uint32_t player_ref);
+/* Diagnostic: start at a specific reply instead of the GREETING search.  Used
+ * by the host tests and by the in-game debug trace to replay a known line; it
+ * is not a player-facing entry point. */
+bool gameplay_dialogue_begin_at(uint32_t info_form, uint32_t speaker_ref,
+                                uint32_t speaker_base, uint32_t player_ref);
+bool gameplay_dialogue_active(void);
+bool gameplay_dialogue_ended(void);
+/* Current NPC line, or "" when a choice is expected. */
+const char* gameplay_dialogue_line(void);
+/* Advances to the next line of the same reply.  When the reply is over it
+ * runs the end script, follows the next-info chain, and otherwise builds the
+ * player's choices.  Returns false when the conversation ended. */
+bool gameplay_dialogue_advance(void);
+int gameplay_dialogue_choice_count(void);
+const char* gameplay_dialogue_choice(int index);
+/* Selects a choice; the topic's first passing reply starts playing. */
+bool gameplay_dialogue_choose(int index);
+void gameplay_dialogue_end(void);
 int32_t gameplay_reputation(uint32_t faction);
 int32_t gameplay_xp(void);
 float gameplay_game_hour(void);

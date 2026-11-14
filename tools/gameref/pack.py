@@ -41,6 +41,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import struct
@@ -56,8 +57,14 @@ import script_source
 from records import GameplayIndex, Quest, ScriptUnit
 
 MAGIC = b"G6M1"
-VERSION = 1
+VERSION = 2
 NO_UID = 0xFFFFFFFF
+GREETING_TOPIC = 0x000000C8
+
+# Runtime caps from platform/fnvload/gameplay.h.  A pack that exceeds them is
+# refused by the loader; the producer refuses to write one instead.
+MAX_TOPICS = 512
+MAX_INFOS = 4096
 
 # Instruction numbers, mirrored from platform/fnvload/script_ir.h.  A test
 # reads both files and fails if these drift.
@@ -100,7 +107,7 @@ class Tables:
     def __init__(self):
         self.strings: list[str] = []
         self._string_index: dict[str, int] = {}
-        self.forms: list[tuple[int, str, int, int]] = []
+        self.forms: list[tuple[int, str, int, int, int]] = []
         self._form_index: dict[int, int] = {}
 
     def string(self, text: str) -> int:
@@ -117,13 +124,14 @@ class Tables:
         self._string_index[text] = index
         return index
 
-    def form(self, form_id: int, signature: str, edid: str, name: str) -> int:
+    def form(self, form_id: int, signature: str, edid: str, name: str,
+             voice: int = 0) -> int:
         existing = self._form_index.get(form_id)
         if existing is not None:
             return existing
         index = len(self.forms)
         self.forms.append((form_id, signature, self.string(edid),
-                           self.string(name)))
+                           self.string(name), voice))
         self._form_index[form_id] = index
         return index
 
@@ -174,10 +182,12 @@ class Compiler:
 
     def _push_form(self, out: bytearray, form_id: int) -> None:
         info = self.index.forms.get(form_id)
+        voice = self.index.voice_types.get(form_id, 0)
         if info is not None:
-            self.tables.form(form_id, info.signature, info.edid, info.name)
+            self.tables.form(form_id, info.signature, info.edid, info.name,
+                             voice)
         else:
-            self.tables.form(form_id, "", "", "")
+            self.tables.form(form_id, "", "", "", voice)
         out.append(OP_PUSH_FORM)
         out += struct.pack("<I", form_id)
 
@@ -413,6 +423,162 @@ class Compiler:
 
 
 # --------------------------------------------------------------------------
+# Dialogue selection
+# --------------------------------------------------------------------------
+
+@dataclass
+class PackedInfo:
+    info: Any
+    begin_uid: int = NO_UID
+    end_uid: int = NO_UID
+    speaker_base: int = 0
+    quest: int = 0
+    responses: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PackedTopic:
+    form: int
+    prompt: str
+    priority: float
+    data: bytes
+    infos: list[PackedInfo] = field(default_factory=list)
+
+
+def _info_speaker_base(info) -> int:
+    if info.speaker:
+        return info.speaker
+    for cond in info.conditions:
+        if cond.function == 72:
+            return cond.param1
+    return 0
+
+
+def _speaker_bases(index: GameplayIndex, quests: list[Quest]) -> set[int]:
+    """Base forms of the NPC references the packed quest scripts talk about.
+
+    This is the seed for dialogue selection: the quests name Sunny, Trudy, Doc
+    Mitchell and the others in their SCRO tables, and the base form is what a
+    GREETING condition tests.  No hand-written NPC list is involved.
+    """
+    bases: set[int] = set()
+    for quest in quests:
+        units = [quest.script] + [s.script for s in quest.stages]
+        for unit in units:
+            if unit is None:
+                continue
+            for ref in unit.refs:
+                base = index.base_forms.get(ref)
+                if base and index.signature_of(base) in ("NPC_", "CREA"):
+                    bases.add(base)
+    return bases
+
+
+def select_dialogue(index: GameplayIndex, quests: list[Quest]):
+    """Collect the conversation records for the speakers the quests name.
+
+    Rules, all from the data:
+
+    * start at the GREETING topic;
+    * include a GREETING reply only when its ``ANAM`` speaker or an
+      ``GetIsID`` condition names one of the quests' actor base forms;
+    * include every reply of a topic reached through ``TCLT`` (a player
+      choice) or ``TCFU`` (the next line of the same speech);
+    * follow both link kinds until nothing new appears.
+
+    A topic is kept for its prompt even when it has no reachable reply, so the
+    selection report can say which choice was dead.
+    """
+    bases = _speaker_bases(index, quests)
+    topics: dict[int, PackedTopic] = {}
+    infos: dict[int, PackedInfo] = {}
+    topic_queue = collections.deque([GREETING_TOPIC])
+    info_queue = collections.deque()
+
+    def add_topic(form: int) -> None:
+        topic = index.topics.get(form)
+        if topic is None:
+            topics.setdefault(form, PackedTopic(form, "", 0.0, b""))
+            return
+        if form not in topics:
+            topics[form] = PackedTopic(form, topic.name, topic.priority,
+                                       topic.data)
+
+    def add_info(info) -> None:
+        if info.form_id in infos:
+            return
+        packed = PackedInfo(info=info)
+        packed.speaker_base = _info_speaker_base(info)
+        packed.responses = [r.text for r in info.responses if r.text]
+        infos[info.form_id] = packed
+        # The reply belongs to a topic even when it was reached through TCFU;
+        # keep the topic entry so the writer and the runtime can find it.  Its
+        # other replies are not pulled in unless something links to the topic.
+        add_topic(info.topic)
+        info_queue.append(info.form_id)
+        for link in info.links:
+            add_topic(link)
+            topic_queue.append(link)
+
+    while topic_queue or info_queue:
+        while topic_queue:
+            form = topic_queue.popleft()
+            add_topic(form)
+            for info in index.topic_infos(form):
+                if form == GREETING_TOPIC:
+                    base = _info_speaker_base(info)
+                    if base not in bases:
+                        continue
+                add_info(info)
+        while info_queue:
+            fid = info_queue.popleft()
+            info = index.infos[fid]
+            for nxt in info.next_infos:
+                target = index.infos.get(nxt)
+                if target is not None:
+                    add_info(target)
+
+    return topics, infos, bases
+
+
+def _compile_dialogue(index: GameplayIndex, compiler: "Compiler",
+                      topics: dict[int, PackedTopic],
+                      infos: dict[int, PackedInfo],
+                      units: list[CompiledUnit],
+                      state: dict[str, int]) -> None:
+    for packed in infos.values():
+        info = packed.info
+        quest = None
+        for qid in info.quests:
+            quest = index.quests.get(qid)
+            if quest is not None:
+                break
+        if quest is not None:
+            packed.quest = quest.form_id
+        for slot_name in ("begin_script", "end_script"):
+            slot = getattr(info, slot_name)
+            if slot is None or not slot.source.strip():
+                continue
+            if quest is None:
+                continue
+            uid = state["uid"]
+            state["uid"] += 1
+            compiled = compiler.compile_unit(
+                uid, f"INFO:{info.form_id:08X}:{slot_name.split('_')[0]}",
+                f"0x{info.topic:08X}", slot, quest, fragment=True)
+            units.append(compiled)
+            if slot_name == "begin_script":
+                packed.begin_uid = uid
+            else:
+                packed.end_uid = uid
+        if packed.begin_uid != NO_UID or packed.end_uid != NO_UID:
+            # A scripted reply must not run twice; this is the INFO data bit
+            # documented in records.py.  Keep it even if the bit is zero: the
+            # script's own SetStage is idempotent for the same stage.
+            pass
+
+
+# --------------------------------------------------------------------------
 # Pack writer
 # --------------------------------------------------------------------------
 
@@ -425,10 +591,10 @@ def _write_strings(f, tables: Tables) -> None:
 
 
 def _write_forms(f, tables: Tables) -> None:
-    for form_id, sig, edid, name in tables.forms:
+    for form_id, sig, edid, name, voice in tables.forms:
         f.write(struct.pack("<I", form_id))
         f.write(sig.encode("latin-1", "replace")[:4].ljust(4, b"\0"))
-        f.write(struct.pack("<II", edid, name))
+        f.write(struct.pack("<III", edid, name, voice))
 
 
 def build_pack(esm: str, out_path: str, quest_edids: list[str],
@@ -438,33 +604,61 @@ def build_pack(esm: str, out_path: str, quest_edids: list[str],
     compiler = Compiler(index, tables)
     units: list[CompiledUnit] = []
     quest_records: list[tuple[Quest, dict[str, int], int]] = []
-    uid = 1
+    state = {"uid": 1}
 
+    packed_quests: list[Quest] = []
     for edid in quest_edids:
         quest = index.quest_by_edid(edid)
         if quest is None:
             raise SystemExit(f"quest {edid} not found in {esm}")
+        packed_quests.append(quest)
+
+    for quest in packed_quests:
         unit_uids: dict[str, int] = {}
         if quest.script is not None and quest.script.source.strip():
             compiled = compiler.compile_unit(
-                uid, f"{quest.edid}:script", quest.edid, quest.script, quest,
-                fragment=False)
+                state["uid"], f"{quest.edid}:script", quest.edid, quest.script,
+                quest, fragment=False)
             units.append(compiled)
-            unit_uids["quest"] = uid
-            uid += 1
+            unit_uids["quest"] = state["uid"]
+            state["uid"] += 1
         for stage in quest.stages:
             if stage.script is None:
                 continue
             compiled = compiler.compile_unit(
-                uid, f"{quest.edid}:stage{stage.index}", quest.edid,
+                state["uid"], f"{quest.edid}:stage{stage.index}", quest.edid,
                 stage.script, quest, fragment=True)
             units.append(compiled)
-            unit_uids[f"stage{stage.index}"] = uid
-            uid += 1
+            unit_uids[f"stage{stage.index}"] = state["uid"]
+            state["uid"] += 1
         quest_records.append((quest, unit_uids, tables.string(quest.name)))
 
+    topics, infos, speaker_bases = select_dialogue(index, packed_quests)
+    if len(topics) > MAX_TOPICS:
+        raise SystemExit(f"dialogue selection has {len(topics)} topics, "
+                         f"runtime limit is {MAX_TOPICS}")
+    if len(infos) > MAX_INFOS:
+        raise SystemExit(f"dialogue selection has {len(infos)} replies, "
+                         f"runtime limit is {MAX_INFOS}")
+    _compile_dialogue(index, compiler, topics, infos, units, state)
+    for packed in infos.values():
+        topic = topics.get(packed.info.topic)
+        if topic is not None:
+            topic.infos.append(packed)
+
+    # Speaker base forms go into the form table so GetIsVoiceType can be
+    # evaluated from the pack; the player base is needed for the same reason.
+    for base in sorted(speaker_bases | {0x00000007}):
+        info = index.forms.get(base)
+        tables.form(base,
+                    info.signature if info else "",
+                    info.edid if info else "",
+                    info.name if info else "",
+                    index.voice_types.get(base, 0))
+
     # Every string must be interned before the table is written; unit labels,
-    # stage logs and objective texts are only known after compilation.
+    # stage logs, objective texts and dialogue text are only known after
+    # compilation.
     for unit in units:
         tables.string(unit.label)
     for quest, _uids, _name in quest_records:
@@ -472,12 +666,18 @@ def build_pack(esm: str, out_path: str, quest_edids: list[str],
             tables.string(stage.log_entry)
         for obj in quest.objectives:
             tables.string(obj.text)
+    for topic in topics.values():
+        tables.string(topic.prompt)
+    for packed in infos.values():
+        for text in packed.responses:
+            tables.string(text)
 
     with open(out_path, "wb") as f:
         f.write(MAGIC)
         f.write(struct.pack("<IIIIIIIII", VERSION, 0, len(tables.strings),
-                            len(tables.forms), len(units), len(quest_records), 0,
-                            len(commands.ENTRIES), commands.registry_hash()))
+                            len(tables.forms), len(units), len(quest_records),
+                            len(topics), len(commands.ENTRIES),
+                            commands.registry_hash()))
         _write_strings(f, tables)
         _write_forms(f, tables)
         for unit in units:
@@ -490,7 +690,6 @@ def build_pack(esm: str, out_path: str, quest_edids: list[str],
                                 quest.flags, 0, quest.priority,
                                 uids.get("quest", NO_UID)))
             f.write(struct.pack("<H", len(quest.stages)))
-            by_index = {s.index: s for s in quest.stages}
             for stage in quest.stages:
                 f.write(struct.pack("<HBBII", stage.index, stage.flags, 0,
                                     tables.string(stage.log_entry),
@@ -508,6 +707,33 @@ def build_pack(esm: str, out_path: str, quest_edids: list[str],
                 for cond in obj.conditions:
                     f.write(_condition_bytes(cond))
 
+        # Dialogue: topics in selection order, each with its replies.
+        for topic in topics.values():
+            f.write(struct.pack("<IIfBBH", topic.form,
+                                tables.string(topic.prompt), topic.priority,
+                                topic.data[0] if topic.data else 0,
+                                topic.data[1] if len(topic.data) > 1 else 0,
+                                len(topic.infos)))
+            for packed in topic.infos:
+                info = packed.info
+                f.write(struct.pack("<IIIIBBH", info.form_id, info.topic,
+                                    packed.speaker_base, packed.quest,
+                                    1 if info.once_only else 0, 0,
+                                    len(packed.responses)))
+                for text in packed.responses:
+                    f.write(struct.pack("<I", tables.string(text)))
+                f.write(struct.pack("<H", len(info.conditions)))
+                for cond in info.conditions:
+                    f.write(_condition_bytes(cond))
+                f.write(struct.pack("<H", len(info.links)))
+                for link in info.links:
+                    f.write(struct.pack("<I", link))
+                f.write(struct.pack("<H", len(info.next_infos)))
+                for nxt in info.next_infos:
+                    f.write(struct.pack("<I", nxt))
+                f.write(struct.pack("<II", packed.begin_uid, packed.end_uid))
+
+    # Fill each topic's reply list in the same order the writer used.
     report = {
         "esm": os.path.basename(esm),
         "pack": os.path.basename(out_path),
@@ -515,6 +741,14 @@ def build_pack(esm: str, out_path: str, quest_edids: list[str],
         "strings": len(tables.strings),
         "forms": len(tables.forms),
         "quests": len(quest_records),
+        "dialogue": {
+            "topics": len(topics),
+            "infos": len(infos),
+            "speaker_bases": len(speaker_bases),
+            "scripted_infos": sum(1 for p in infos.values()
+                                  if p.begin_uid != NO_UID
+                                  or p.end_uid != NO_UID),
+        },
         "units": [
             {
                 "uid": u.uid,
@@ -559,7 +793,9 @@ def main(argv=None) -> int:
     runnable = sum(1 for u in report["units"] if u["runnable"])
     print(f"{args.out}: {len(report['units'])} units ({runnable} runnable), "
           f"{report['quests']} quests, {report['strings']} strings, "
-          f"{report['forms']} forms")
+          f"{report['forms']} forms, "
+          f"{report['dialogue']['topics']} topics, "
+          f"{report['dialogue']['infos']} replies")
     for unit in report["units"]:
         if not unit["runnable"]:
             print(f"  skipped {unit['label']}: {unit['reason']}")

@@ -1,16 +1,17 @@
 # G6M1 gameplay pack
 
-Status: canonical contract for version 1.
+Status: canonical contract for version 2.
 
 - Producer: `tools/gameref/pack.py`.
 - Runtime reader: `platform/fnvload/gameplay.c`.
 - Purpose: the rules the renderer does not store — quests, their stages and
-  objectives, the stage/quest scripts compiled to the runtime IR, and the forms
-  and strings those scripts name.
+  objectives, the dialogue topics the Goodsprings cast speaks, the stage/quest
+  and dialogue-result scripts compiled to the runtime IR, and the forms and
+  strings those scripts name.
 - Endianness: little-endian.
 - Alignment: none; fields are written and read sequentially with no padding.
-- Variability: length-prefixed strings and code, variable-length stage and
-  objective lists.
+- Variability: length-prefixed strings and code, variable-length stage,
+  objective, topic and reply lists.
 - Compatibility: the header carries the IR version and a fingerprint of the
   script command table. A reader refuses a pack built against a different table
   or IR. Regenerate the pack after changing `script_host.h` or `script_ir.h`.
@@ -28,7 +29,7 @@ Status: canonical contract for version 1.
 | `u32` | form_count | <= 2048 |
 | `u32` | unit_count | <= 512 |
 | `u32` | quest_count | <= 32 |
-| `u32` | topic_count | 0 in version 1; dialogue is a later section |
+| `u32` | topic_count | <= 512; dialogue topics in §8 |
 | `u32` | command_count | must equal the runtime's table size |
 | `u32` | command_hash | FNV-1a over names and arities, see §2 |
 
@@ -73,10 +74,12 @@ into the loaded buffer, so the file must stay resident while it is loaded.
 | `char[4]` | signature | e.g. `QUST`, `MISC`, `REFR`; zero-padded |
 | `u32` | edid_string | string index |
 | `u32` | name_string | display name, or an empty string |
+| `u32` | voice_type | `VTCK` of an actor base, or 0 |
 
-The table is diagnostic: scripts carry raw FormIDs. It exists so a trace can
-print `VMS16b` instead of `0x0015EC5B`, and so the loader can report what a
-missing reference was.
+The table is diagnostic except for `voice_type`: scripts carry raw FormIDs, but
+`GetIsVoiceType` (condition function 427) needs the voice type of the speaker's
+base form, and the pack carries it here. Every conversation speaker's base form
+is included, plus the player base.
 
 ## 5. Script units
 
@@ -185,7 +188,51 @@ The runtime bounds stages at 512 across the whole pack and 64 per quest for the
 Objectives are addressed by their game index, not by position; the runtime maps
 the index to a bit for the displayed/completed/failed masks.
 
-## 8. Error handling
+## 8. Dialogue
+
+`topic_count` topic records, written in selection order. A topic is a line the
+player can choose (its `prompt`) or an internal transition topic; a reply
+(`INFO`) is one thing the speaker says, with its conditions and links.
+
+### 8.1 Topic
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | form_id | DIAL FormID |
+| `u32` | prompt_string | `FULL`, or the EDID when the record has no prompt |
+| `f32` | priority | DIAL `PNAM` |
+| `u8` | type | DIAL `DATA` byte 0 |
+| `u8` | flags | DIAL `DATA` byte 1 |
+| `u16` | info_count | replies in this topic |
+| ... | replies | §8.2 |
+
+### 8.2 Reply
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | form_id | INFO FormID |
+| `u32` | topic | parent DIAL FormID |
+| `u32` | speaker | base form the reply belongs to; 0 = any |
+| `u32` | quest | owning quest, for the fragment variable table |
+| `u8` | once | "say once" (INFO `DATA` byte 2, bit 0) |
+| `u8` | flags | reserved, 0 |
+| `u16` | response_count | lines in this reply |
+| `u32[response_count]` | responses | string indices, in order |
+| `u16` | condition_count | |
+| `u8[28*count]` | conditions | raw `CTDA` |
+| `u16` | link_count | player topic choices (`TCLT`) |
+| `u32[link_count]` | links | topic FormIDs |
+| `u16` | next_count | continuation lines (`TCFU`) |
+| `u32[next_count]` | next | reply FormIDs |
+| `u32` | begin_uid | result script run when the reply starts, or `0xFFFFFFFF` |
+| `u32` | end_uid | result script run when its last line is dismissed |
+
+The runtime plays the responses in order. When the last one is dismissed it
+runs `end_uid`, then follows the first `next` reply whose conditions hold;
+otherwise it offers the `links` whose topic has a passing reply. A reply whose
+conditions cannot be evaluated (unknown function) is not offered.
+
+## 9. Error handling
 
 `gameplay_load()` returns false and leaves a message in `gameplay_error()` when:
 
@@ -201,8 +248,9 @@ freed and `gameplay_loaded()` stays false. A command that the world cannot
 satisfy at run time stops the script with `SCRIPT_RUN_UNSUPPORTED`; it does not
 return zero or false.
 
-## 9. Version history
+## 10. Version history
 
 | Version | Change |
 |---|---|
-| 1 | Initial: quests, stages, objectives, scripts, forms, strings. `topic_count` reserved for dialogue. |
+| 1 | Quests, stages, objectives, scripts, forms, strings. `topic_count` reserved. |
+| 2 | Dialogue: topics, replies, responses, conditions, `TCLT`/`TCFU` links, result scripts; form record gained `voice_type`. |

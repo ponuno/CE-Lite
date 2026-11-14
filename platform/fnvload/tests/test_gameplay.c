@@ -120,11 +120,47 @@ typedef struct ObjectiveSpec
     const char* text;
 } ObjectiveSpec;
 
+typedef struct InfoSpec
+{
+    uint32_t form;
+    uint32_t topic;
+    uint32_t speaker;
+    uint32_t quest;
+    uint8_t once;
+    const char* responses[4];
+    int response_count;
+    const uint8_t* conditions;
+    int condition_count;
+    uint32_t links[4];
+    int link_count;
+    uint32_t next[4];
+    int next_count;
+    uint32_t begin_uid;
+    uint32_t end_uid;
+} InfoSpec;
+
+typedef struct TopicSpec
+{
+    uint32_t form;
+    const char* prompt;
+    float priority;
+    uint8_t type;
+    uint8_t flags;
+    const InfoSpec* infos;
+    int info_count;
+} TopicSpec;
+
+typedef struct DialoguePack
+{
+    const TopicSpec* topics;
+    int topic_count;
+} DialoguePack;
+
 static bool write_pack(const char* path, const UnitSpec* units, int unit_count,
                        uint32_t quest_form, const char* quest_name,
                        uint32_t quest_script_uid, const StageSpec* stages,
                        int stage_count, const ObjectiveSpec* objectives,
-                       int objective_count)
+                       int objective_count, const DialoguePack* dialogue)
 {
     Pack p = { { 0 }, 0, NULL };
     /* Intern every string first: the table is written before the records. */
@@ -133,17 +169,30 @@ static bool write_pack(const char* path, const UnitSpec* units, int unit_count,
     for (int i = 0; i < stage_count; ++i) pack_string(&p, stages[i].log);
     for (int i = 0; i < objective_count; ++i)
         pack_string(&p, objectives[i].text);
+    if (dialogue)
+    {
+        for (int t = 0; t < dialogue->topic_count; ++t)
+        {
+            pack_string(&p, dialogue->topics[t].prompt);
+            for (int i = 0; i < dialogue->topics[t].info_count; ++i)
+            {
+                const InfoSpec* info = &dialogue->topics[t].infos[i];
+                for (int r = 0; r < info->response_count; ++r)
+                    pack_string(&p, info->responses[r]);
+            }
+        }
+    }
 
     FILE* f = fopen(path, "wb");
     if (!f) return false;
     w_u8(f, 'G'); w_u8(f, '6'); w_u8(f, 'M'); w_u8(f, '1');
-    w_u32(f, 1);                 /* version */
+    w_u32(f, 2);                 /* version */
     w_u32(f, 0);                 /* flags */
     w_u32(f, (uint32_t)p.string_count);
     w_u32(f, 0);                 /* forms */
     w_u32(f, (uint32_t)unit_count);
     w_u32(f, 1);                 /* quests */
-    w_u32(f, 0);                 /* topics */
+    w_u32(f, dialogue ? (uint32_t)dialogue->topic_count : 0);
     w_u32(f, script_command_count());
     w_u32(f, script_command_hash());
     for (int i = 0; i < p.string_count; ++i)
@@ -186,6 +235,45 @@ static bool write_pack(const char* path, const UnitSpec* units, int unit_count,
         w_u16(f, 0);             /* targets */
         w_u16(f, 0);             /* conditions */
     }
+    if (dialogue)
+    {
+        for (int t = 0; t < dialogue->topic_count; ++t)
+        {
+            const TopicSpec* topic = &dialogue->topics[t];
+            w_u32(f, topic->form);
+            w_u32(f, (uint32_t)pack_string(&p, topic->prompt));
+            uint32_t bits;
+            memcpy(&bits, &topic->priority, 4);
+            w_u32(f, bits);
+            w_u8(f, topic->type);
+            w_u8(f, topic->flags);
+            w_u16(f, (uint16_t)topic->info_count);
+            for (int i = 0; i < topic->info_count; ++i)
+            {
+                const InfoSpec* info = &topic->infos[i];
+                w_u32(f, info->form);
+                w_u32(f, info->topic);
+                w_u32(f, info->speaker);
+                w_u32(f, info->quest);
+                w_u8(f, info->once);
+                w_u8(f, 0);
+                w_u16(f, (uint16_t)info->response_count);
+                for (int r = 0; r < info->response_count; ++r)
+                    w_u32(f, (uint32_t)pack_string(&p, info->responses[r]));
+                w_u16(f, (uint16_t)info->condition_count);
+                for (int c = 0; c < info->condition_count; ++c)
+                    fwrite(info->conditions + c * 28, 1, 28, f);
+                w_u16(f, (uint16_t)info->link_count);
+                for (int l = 0; l < info->link_count; ++l)
+                    w_u32(f, info->links[l]);
+                w_u16(f, (uint16_t)info->next_count);
+                for (int n = 0; n < info->next_count; ++n)
+                    w_u32(f, info->next[n]);
+                w_u32(f, info->begin_uid);
+                w_u32(f, info->end_uid);
+            }
+        }
+    }
     fclose(f);
     return true;
 }
@@ -206,6 +294,9 @@ typedef struct TestWorld
     uint32_t last_b;
     int enabled_count;
     int dead;
+    uint32_t base_ref[4];
+    uint32_t base_form[4];
+    int base_count;
 } TestWorld;
 
 static int find_item(TestWorld* w, uint32_t form)
@@ -256,10 +347,23 @@ static bool w_item_equip(void* user, uint32_t owner, uint32_t item)
     return true;
 }
 
-static bool w_get_dead(void* user, uint32_t form)
+static bool w_get_dead(void* user, uint32_t form, bool* out)
 {
     (void)form;
-    return ((TestWorld*)user)->dead != 0;
+    *out = ((TestWorld*)user)->dead != 0;
+    return true;
+}
+
+static bool w_base_form(void* user, uint32_t form, uint32_t* out)
+{
+    TestWorld* w = (TestWorld*)user;
+    for (int i = 0; i < w->base_count; ++i)
+        if (w->base_ref[i] == form)
+        {
+            *out = w->base_form[i];
+            return true;
+        }
+    return false;
 }
 
 static bool w_set_enabled(void* user, uint32_t form, bool enabled)
@@ -286,7 +390,7 @@ static void w_notify(void* user, const char* event, uint32_t a, uint32_t b,
 /* --- tests -------------------------------------------------------------- */
 
 static void build_units(Builder* quest_script, Builder* stage10,
-                        Builder* stage20, Builder* stage50)
+                        Builder* stage20, Builder* stage50, Builder* info_end)
 {
     /* Quest script: if TESTQ.var0 == 5 -> SetStage TESTQ 40. */
     b_op(quest_script, SCRIPT_OP_LOAD_MEMBER);
@@ -346,18 +450,40 @@ static void build_units(Builder* quest_script, Builder* stage10,
     b_call(stage50, SCRIPT_CMD_GET_HEALTH_PERCENTAGE, 0, 0);
     b_op(stage50, SCRIPT_OP_POP);
     b_op(stage50, SCRIPT_OP_HALT);
+
+    /* Dialogue result: SetStage TESTQ 60. */
+    b_push_form(info_end, 0x1000);
+    b_push_int(info_end, 60);
+    b_call(info_end, SCRIPT_CMD_SET_STAGE, 2, 0);
+    b_op(info_end, SCRIPT_OP_POP);
+    b_op(info_end, SCRIPT_OP_HALT);
+}
+
+static void make_cond(uint8_t raw[28], uint8_t flags, float value,
+                      uint16_t function, uint32_t p1, uint32_t p2,
+                      int32_t run_on, uint32_t run_ref)
+{
+    memset(raw, 0, 28);
+    raw[0] = flags;
+    memcpy(raw + 4, &value, 4);
+    memcpy(raw + 8, &function, 2);
+    memcpy(raw + 12, &p1, 4);
+    memcpy(raw + 16, &p2, 4);
+    memcpy(raw + 20, &run_on, 4);
+    memcpy(raw + 24, &run_ref, 4);
 }
 
 static void run_tests(const char* path)
 {
     Builder qs = { { 0 }, 0 }, s10 = { { 0 }, 0 }, s20 = { { 0 }, 0 },
-            s50 = { { 0 }, 0 };
-    build_units(&qs, &s10, &s20, &s50);
+            s50 = { { 0 }, 0 }, iend = { { 0 }, 0 };
+    build_units(&qs, &s10, &s20, &s50, &iend);
     UnitSpec units[] = {
         { 100, 1, 1, qs.code, qs.len, "TESTQ:script" },
         { 1, 1, 1, s10.code, s10.len, "TESTQ:stage10" },
         { 2, 1, 1, s20.code, s20.len, "TESTQ:stage20" },
         { 3, 1, 1, s50.code, s50.len, "TESTQ:stage50" },
+        { 4, 1, 1, iend.code, iend.len, "INFO:test:end" },
     };
     StageSpec stages[] = {
         { 10, 0, "start", 1 },
@@ -365,13 +491,41 @@ static void run_tests(const char* path)
         { 30, 0, "middle", 0xFFFFFFFFu },
         { 40, 0, "tick", 0xFFFFFFFFu },
         { 50, 0, "unsupported", 3 },
+        { 60, 0, "dialogue", 0xFFFFFFFFu },
     };
     ObjectiveSpec objectives[] = {
         { 10, "Find the thing." },
         { 20, "Bring it back." },
     };
-    CHECK(write_pack(path, units, 4, 0x1000, "Test Quest", 100, stages, 5,
-                     objectives, 2));
+
+    uint8_t cond_speaker[28];
+    uint8_t cond_wrong[28];
+    uint8_t cond_item[28];
+    make_cond(cond_speaker, 0x00, 1.0f, 72, 0x900, 0, 0, 0);
+    make_cond(cond_wrong, 0x00, 1.0f, 72, 0x901, 0, 0, 0);
+    make_cond(cond_item, 0x40, 0.0f, 47, 0x200, 0, 1, 0);   /* count > 0 */
+    InfoSpec greeting_infos[] = {
+        { 0x3001, 0xC8, 0, 0x1000, 0, { "Hello there." }, 1,
+          cond_speaker, 1, { 0x2000 }, 1, { 0 }, 0,
+          0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x3003, 0xC8, 0, 0x1000, 0, { "Wrong speaker." }, 1,
+          cond_wrong, 1, { 0 }, 0, { 0 }, 0,
+          0xFFFFFFFFu, 0xFFFFFFFFu },
+    };
+    InfoSpec more_infos[] = {
+        { 0x3002, 0x2000, 0, 0x1000, 1,
+          { "Here is more.", "Second line." }, 2,
+          cond_item, 1, { 0 }, 0, { 0 }, 0,
+          0xFFFFFFFFu, 4 },
+    };
+    TopicSpec topics[] = {
+        { 0xC8, "GREETING", 50.0f, 0, 0, greeting_infos, 2 },
+        { 0x2000, "Tell me more.", 50.0f, 0, 0, more_infos, 1 },
+    };
+    DialoguePack dialogue = { topics, 2 };
+
+    CHECK(write_pack(path, units, 5, 0x1000, "Test Quest", 100, stages, 6,
+                     objectives, 2, &dialogue));
 
     TestWorld world;
     memset(&world, 0, sizeof(world));
@@ -384,16 +538,22 @@ static void run_tests(const char* path)
     ops.item_equip = w_item_equip;
     ops.ref_get_dead = w_get_dead;
     ops.ref_set_enabled = w_set_enabled;
+    ops.ref_base_form = w_base_form;
     ops.notify = w_notify;
+    world.base_ref[0] = 0x500;
+    world.base_form[0] = 0x900;
+    world.base_count = 1;
 
     CHECK(gameplay_load(path));
+    if (!gameplay_loaded())
+        printf("gameplay_load: %s\n", gameplay_error());
     CHECK(gameplay_loaded());
     CHECK(gameplay_error()[0] == '\0');
     CHECK(gameplay_quest_count() == 1);
     const GmpQuest* quest = gameplay_find(0x1000);
     CHECK(quest != NULL);
     CHECK(quest && strcmp(quest->name, "Test Quest") == 0);
-    CHECK(quest && quest->stage_count == 5);
+    CHECK(quest && quest->stage_count == 6);
     CHECK(quest && quest->objective_count == 2);
     CHECK(gameplay_find(0x9999) == NULL);
     gameplay_set_world(&ops);
@@ -439,6 +599,41 @@ static void run_tests(const char* path)
     CHECK(gameplay_quest_completed(0x1000));
     CHECK(!gameplay_quest_running(0x1000));
 
+    /* Dialogue: the greeting is selected by its GetIsID condition, the choice
+     * comes from the TCLT link, and the reply's end script runs when the last
+     * line is dismissed. */
+    CHECK(w_item_add(&world, 0x14, 0x200, 1));
+    CHECK(gameplay_dialogue_begin(0x500, 0x900, 0x14));
+    CHECK(gameplay_dialogue_active());
+    CHECK(strcmp(gameplay_dialogue_line(), "Hello there.") == 0);
+    CHECK(gameplay_dialogue_advance());          /* ends the line, builds choices */
+    CHECK(gameplay_dialogue_choice_count() == 1);
+    CHECK(strcmp(gameplay_dialogue_choice(0), "Tell me more.") == 0);
+    CHECK(gameplay_dialogue_choose(0));
+    CHECK(strcmp(gameplay_dialogue_line(), "Here is more.") == 0);
+    CHECK(gameplay_dialogue_advance());
+    CHECK(strcmp(gameplay_dialogue_line(), "Second line.") == 0);
+    CHECK(!gameplay_dialogue_advance());         /* runs the end script */
+    CHECK(gameplay_get_stage(0x1000) == 60);
+    CHECK(gameplay_dialogue_ended());
+    CHECK(!gameplay_dialogue_active());
+
+    /* The reply is say-once: a second conversation offers no choice. */
+    CHECK(gameplay_dialogue_begin(0x500, 0x900, 0x14));
+    CHECK(strcmp(gameplay_dialogue_line(), "Hello there.") == 0);
+    CHECK(!gameplay_dialogue_advance());
+    CHECK(gameplay_dialogue_choice_count() == 0);
+    CHECK(gameplay_dialogue_ended());
+
+    /* A speaker whose base does not match any condition gets no conversation. */
+    CHECK(!gameplay_dialogue_begin(0x501, 0x901, 0x14));
+
+    /* Diagnostic entry point starts at a known reply even if it was said. */
+    CHECK(gameplay_dialogue_begin_at(0x3002, 0x500, 0x900, 0x14));
+    CHECK(strcmp(gameplay_dialogue_line(), "Here is more.") == 0);
+    gameplay_dialogue_end();
+    CHECK(!gameplay_dialogue_active());
+
     gameplay_unload();
     CHECK(!gameplay_loaded());
 }
@@ -464,6 +659,14 @@ static void test_corrupt_pack(const char* path)
     CHECK(!gameplay_loaded());
 }
 
+static void world_add_base(TestWorld* w, uint32_t ref, uint32_t base)
+{
+    if (w->base_count >= 4) return;
+    w->base_ref[w->base_count] = ref;
+    w->base_form[w->base_count] = base;
+    ++w->base_count;
+}
+
 static void run_real_pack(const char* path)
 {
     if (!gameplay_load(path))
@@ -482,6 +685,7 @@ static void run_real_pack(const char* path)
     ops.item_equip = w_item_equip;
     ops.ref_get_dead = w_get_dead;
     ops.ref_set_enabled = w_set_enabled;
+    ops.ref_base_form = w_base_form;
     ops.notify = w_notify;
     gameplay_set_world(&ops);
 
@@ -542,6 +746,45 @@ static void run_real_pack(const char* path)
     else
     {
         printf("VCG02 missing from the real pack\n");
+        ++g_failures;
+    }
+
+    /* The imported Sunny campfire chain, starting at the quest-transition line:
+     * 0x15D97F -> TCFU 0x15F507 -> TCLT "Couldn't hurt." -> INFO 0x15D97E,
+     * whose end script completes VCG02 and starts VCG03. */
+    const uint32_t sunny_ref = 0x00104E85;
+    const uint32_t sunny_base = 0x00104E84;
+    world_add_base(&world, sunny_ref, sunny_base);
+    world_add_base(&world, sunny_base, sunny_base);
+    if (gameplay_dialogue_begin_at(0x15D97F, sunny_ref, sunny_base, 0x14))
+    {
+        CHECK(strstr(gameplay_dialogue_line(), "One more thing") != NULL);
+        CHECK(gameplay_dialogue_advance());
+        CHECK(strstr(gameplay_dialogue_line(), "Thought I might teach") != NULL);
+        CHECK(gameplay_dialogue_advance());
+        CHECK(gameplay_dialogue_choice_count() == 2);
+        int choice = -1;
+        for (int i = 0; i < gameplay_dialogue_choice_count(); ++i)
+            if (strstr(gameplay_dialogue_choice(i), "Couldn't hurt"))
+                choice = i;
+        CHECK(choice >= 0);
+        if (choice >= 0)
+        {
+            CHECK(gameplay_dialogue_choose(choice));
+            CHECK(strstr(gameplay_dialogue_line(), "All right, then") != NULL);
+            CHECK(gameplay_dialogue_advance());
+            CHECK(gameplay_dialogue_advance());
+            CHECK(!gameplay_dialogue_advance());   /* runs the end script */
+            CHECK(strcmp(gameplay_dialogue_line(), "") == 0);
+        }
+        CHECK(gameplay_get_stage(0x0015D912) == 10);
+        CHECK(gameplay_objective_displayed(0x0015D912, 10));
+        CHECK(gameplay_quest_completed(0x0010A214));
+        CHECK(gameplay_xp() >= 50);
+    }
+    else
+    {
+        printf("Sunny transition reply missing from the real pack\n");
         ++g_failures;
     }
 

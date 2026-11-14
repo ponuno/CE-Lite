@@ -61,9 +61,18 @@ Good:
 
 Bad, and accepted for now:
 
-- Dialogue is decoded in Python but the pack has no dialogue section yet
-  (`topic_count = 0`). The runtime dialogue UI still uses its hand-written
-  trees. That is a visible gap, not parity.
+- The condition evaluator supports the functions the Goodsprings dialogue
+  actually uses (GetIsID, GetItemCount, GetDead, InFaction, GetIsVoiceType,
+  InCell, GetStage, GetStageDone, the three objective queries and reputation);
+  89% of the imported conditions are evaluable. A reply with an unevaluable
+  condition is hidden (fail-closed), not guessed.
+- The "said once" flag is read from INFO `DATA` byte 2 bit 0. It is a
+  hypothesis from the data; the runtime honours it, but the set is not yet
+  persisted in the save file.
+- The greeting reply is chosen as the first passing reply in record order. The
+  original selector's exact ordering/topic-priority rules are not reproduced;
+  the observed conversations still resolve because their conditions are
+  mutually exclusive.
 - Variables owned by a *reference's* base script (`SomeRef.someVar`) are not
   imported; units that use them are refused. The Goodsprings slice's stage
   scripts only use quest variables, so this does not block it.
@@ -92,9 +101,11 @@ Bad, and accepted for now:
 
 ## Follow-ups
 
-- Dialogue section (topics, replies, links, conditions) and the conversation
-  UI driven by it.
-- A condition evaluator shared by dialogue, quest markers and AI packages.
-- Wire `GmpWorld` to the existing NPC/physics/inventory state in `game.c`, then
-  exercise the slice in the emulator.
-- Save/load of quest state in CES1 (the pack is read-only; state is small).
+- Persist the dialogue "said once" set and quest state in CES1.
+- Show real objectives in the Pip-Boy DATA tab (currently the imported
+  objectives only produce a top-screen notification).
+- A condition evaluator shared by dialogue, quest markers and AI packages
+  (dialogue has one now; markers/AI are not built).
+- Wire the remaining `GmpWorld` facts (factions, voice types from the actor
+  record, cell/owner state) so more replies pass their conditions.
+- Exercise the slice in the emulator and record a parity capture.

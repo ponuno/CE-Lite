@@ -20,6 +20,8 @@ class FakeIndex:
     def __init__(self, forms, quests):
         self.forms = forms
         self.quests = quests
+        self.voice_types = {}
+        self.base_forms = {}
 
 
 def make_index():
