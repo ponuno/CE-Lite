@@ -2,6 +2,342 @@
 
 Это краткая точка входа для нового чата. Полная история — `docs/continue.md`.
 
+## 2026-11-15: D5–D7 — HQ собеседник, замеры/кэш, голос
+
+Поверх D1–D4 (см. ниже) сделаны D5–D7 в текстовом режиме; железо/Azahar всё
+ещё pending, и это не заявляется как приёмка.
+
+- **D5.** `tools/assets/character_hq.py` собрал из ESM/BSA два набора с
+  512-текстурами: 8 тел по `fnvviewer/characters.idx` (78 126 треугольников,
+  4,12 МБ) и 18 humanoid’ов по активному `world-gamefix2/characters.idx`
+  (197 074 треугольника, 10,3 МБ). `characters_hq.idx` (`CHQ1`,
+  `docs/formats/CHQ.md`) связывает base FormID, ключ, appearance/outfit
+  hashes. `character_detail.c` грузит тело порциями (`hqbudget.txt`, 16 КиБ по
+  умолчанию), валидирует и атомарно adopt’ит как `hq:<key>` в общий кэш; тело
+  pinned на разговор, при выходе освобождается. Ошибка/повреждение/OOM/отмена
+  → обычное тело, разговор продолжается. Камера перепривязывает head anchor,
+  когда HQ готов. Runtime-смена одежды NPC ещё не существует; API
+  `character_detail_invalidate` и hashes готовы, но не вызываются.
+- **D6.** `dialogue_metrics.c` пишет `dialogue_perf` (first-line, time-to-HQ,
+  avg/p95/p99/worst, HQ bytes/tris/steps) и `event_log_memory("dialogue_end")`.
+  Аппаратных чисел нет. Кэш фона **отклонён**: Citro3D даёт raw depth
+  renderbuffer, не depth texture; color-only кэш не доказывает occlusion.
+  Причины — `docs/DIALOGUE-CACHE.md`.
+- **D7.** `tools/gameref/voice_index.py` индексирует OGG из
+  `Fallout - Voices1.bsa` по INFO FormID + response и VTYP-типу: 736 строк.
+  `dialogue_voice.c` играет через существующий `audio_voice()` OpenDSP; новая
+  строка останавливает предыдущую, список ответов молчит, missing/decoder
+  error — только тишина, текст не страдает. Lip-sync не сделан: `.lip` —
+  FaceGen morph-треки, в C3M нет morph targets/челюсти; фейковое открывание
+  рта не рисуется. World-режим пока без аудиоподсистемы, голос включён в area.
+
+Тесты: 26 наборов, **6 589 проверок, 0 ошибок**; новые
+`test_character_detail` (72), `test_dialogue_metrics` (24),
+`test_dialogue_voice` (32), `test_dialogue` вырос до 106 (voice hooks),
+`test_character` до 111 (chunked loader). ASan (MSVC) по-прежнему чист для
+dialogue/gameplay; UBSan недоступен.
+
+Кандидат для Azahar разложен отдельно: `sdmc/3ds/fnvload-d5d7.3dsx`,
+`sdmc/3ds/fnvviewer/characters_hq/` (8 C3M), `sdmc/3ds/fnvviewer/voice.idx` +
+`voice/` (736 OGG, 20,6 МБ) и
+`sdmc/3ds/fnvviewer/world-gamefix2/characters_hq/` (18 C3M, 10,3 МБ). Стабильный
+`fnvload.3dsx`, world-ассеты и saves не перезаписывались. Эмулятор ещё не
+запускался.
+
+## 2026-11-15: диалоги — полный список ответов, сохранение, пауза, камера
+
+Сделан D1–D4 из `docs/PLAN-dialogue-completion.md` (текстовый режим; D5–D7 —
+отдельные поставки). Канонические документы обновлены: `docs/DIALOGUE.md`,
+`docs/SAVE.md` §10, `docs/GAMEPLAY-MATRIX.md`; приёмка —
+`docs/DIALOGUE-ACCEPTANCE.md`.
+
+- **Ответы больше не теряются.** `DIALOGUE_MAX_CHOICES` = 32,
+  `GMP_DIALOGUE_CHOICES` = 32. В реальном пакете у одного INFO до **17**
+  `TCLT`-ссылок; старые 4/8 молча отбрасывали ветки. Список ответов
+  прокручивается, показывает `selected/total` и `^`/`v`; выделение хранится в
+  координатах полного списка.
+- **Длинный текст читается.** Импортированная строка и промпты указывают в
+  пакет, а не копируются в 224 байта. Речь NPC переносится и листается
+  `L/R` (страница `n/m`), ответы переносятся построчно. Чтение и подтверждение
+  разведены: A выбирает ровно выделенный ответ.
+- **Ошибки честные.** Неудачный begin/end-скрипт или исчезнувший выбор
+  показываются в футере (`SCRIPT ... FAILED`, `REPLY IS NO LONGER AVAILABLE`),
+  а не выглядят успехом.
+- **Сохранение.** Новый CES1 v2 `GAMEPLAY` section (payload ≤ 32 КиБ, владелец —
+  `gameplay.c`): quests (stage/flags/objectives/vars), said-once **FormID**,
+  reputation, XP, игровые часы. Проверка версии/IR/отпечатка пака идёт **до**
+  commit; загрузка не запускает скрипты. Сохранение внутри разговора явно
+  запрещено; результат сохраняется после выхода. v1-saves читаются как
+  legacy без прогресса диалогов.
+- **Пауза.** `gameplay_tick()` вызывается только при `!paused` в `game.c` и
+  `world_run.c`; result scripts по-прежнему выполняются синхронно по
+  подтверждённой реплике. Смерть/исчезновение спикера закрывает разговор и
+  снимает только `PIPBOY_PAUSE_DIALOGUE`.
+- **Камера.** `dialogue_camera.c`: цель — голова из высоты актёра (fallback для
+  существ/сидящих), переход 0.35 с, затем неподвижный кадр; проверка орбиты,
+  линии до головы, near-plane и земли один раз при входе; при препятствии —
+  обычная камера, разговор продолжается. Работает в area и world.
+- **Тесты.** 23 host-набора, **6 424 проверки, 0 ошибок**. Новые:
+  `test_dialogue_camera` (40), synthetic G6M fixture в `test_dialogue`
+  (691 символ, 3 строки, 17 ссылок), round-trip GAMEPLAY в `test_gameplay`,
+  CES1 v2 section/hook rejection в `test_save`. Real-pack Sunny → Doc Mitchell
+  → VCG02 обязателен, без условного skip.
+
+**Не сделано и не заявлено:** Azahar/New 3DS прогон (эмулятор не запускался),
+HQ speaker D5, кэш фона D6, voice/lip D7, mid-dialogue save. Замеров
+производительности для камеры нет; прошлый baseline — раздел 2026-11-13.
+
+Пакет: `build/g0/gameplay.g6m`, SHA-256
+`A15169C9980524B7ACF2EBCE2DED929B71F8CAC2C1FB56424C50D4C9653239D6`.
+Сборка: `2026-11-15T12:57:40Z-c33187b9555f`, `fnvload.3dsx` SHA-256
+`2FD48200CFD551FAF4620CA89C53707E0F50A35BD0FDADA64AC0AC6D8726ED10`,
+ELF `1DE532B39AD0321198ED3CDB156E6CB469CEA478742AF29A9E4F4917EBBB5BCB`.
+
+## 2026-11-14: проверка трансформаций и parity-пересборка
+
+Проверено на данных, а не на одной формуле: старый `ref_matrix` использовал
+`Rz*Ry*Rx`; данные (SCOL part records vs combined NIF nodes) дают
+`Rx(-x)*Ry(-y)*Rz(-z)`.  Кроме того, reference **заменяет** root модели;
+319 refs в регионе имеют non-identity root.  Это исправлено в
+`tools/assets/ref_transform.py` + `NifFile.scene(strip_root=True)`, с
+лабораторией `tools/assets/transform_lab.py` и parity-harness
+`tools/assets/parity.py`.  Добавлены XPRM (primitive не рисует base model;
+CollisionMarker — collision), ARMO MOD2/WEAP MOD4, deleted и XESP-precedence.
+Новый набор/отчёты: `build/world-parity-2026-11-14/`.  Полный набор собран:
+90 cells, 12 interiors, 3 297 802 tris full / 801 643 LOD / 314 408 far;
+`validate_world` 2854 checks, 0 failed; parity 0 transform failures.  Осталось
+только SD deployment (карта не была смонтирована) и Azahar/New 3DS smoke.
+Старые наборы не перезаписывались.
+
+## PH-0: почему предметы не реагировали (2026-11-13)
+
+Диагноз вынесен в `docs/PH-0-physics-diagnosis.md`. Кратко:
+
+- В area-режиме (`game.c`) `PhysicsBody` создаётся, но **видимой модели,
+  привязанной к телу, нет**: меш банки остаётся в статическом F3M-батче, а
+  статическая collision-форма дублирует её на том же месте. Выстрел выбирает
+  `world`, а не `body`; даже попадание в body двигает невидимый proxy.
+- В world-режиме (`world_run.c`) `PhysicsWorld` вообще не создаётся:
+  `world_resolve_shot()` только логирует попадание и выдаёт предмет.
+- `physics_world_refresh_metrics()` не вызывался, поэтому лог печатал
+  `bodies 0` при 51 созданном теле. Исправлено.
+- `resolve_shot()` передаёт точку попадания в impulse (было `NULL`, без torque).
+  Добавлен opt-in `physdebug.txt` с полной цепочкой shot → body → velocity.
+- Классификация конвертера делает растения `ACTI` dynamic-телами с mass 250;
+  это нужно убрать до расширения списка предметов.
+
+Сделано в этом слайсе: `--dynamic-visuals` пишет `props/<base>.f3m` в
+body-local space и убирает static duplicate; `prop_render.c` рисует prop по
+transform тела; `world_run.c` получил `PhysicsWorld`, шаг, импульс по
+попаданию и удаление тела при pickup. Runtime-проверка: `physics bodies 17`,
+`shot_hit target=body id=0x0010A202 physics=1`, позиция бутылки изменилась с
+`8452.6` до `8413.0`. Видео/кадр ещё не снят; shape-accurate raycast,
+angular inertia, ragdoll и save/streaming parity — следующие шаги.
+
+## Текущее состояние (2026-11-13, recovery: сохранения, кэш тел, замеры)
+
+**Главное:** точка продолжения восстановлена. Текущий код собирается,
+20 host-наборов (**5629 проверок, 0 failed**) и 299 Python-тестов проходят.
+Проверенный build — `2026-11-13T18:13:31Z-9a896d1c8eaa`; он прогнан в Azahar
+(area mode, Goodsprings, 1800 кадров) в режимах still / forward / combat.
+Важно: Makefile запускается из `platform/fnvload`, поэтому его правило
+`platform/src/%.c` берёт **gitignored копию**
+`platform/fnvload/platform/src/`, а не tracked `platform/src/`. Правку
+`platform/src/*.c` нужно сначала скопировать в эту копию, иначе она не
+попадёт в бинарник.
+
+**Найдено и исправлено:**
+
+1. **`test_save` падал только на POSIX.** Тест создавал *пустой* каталог на
+   пути `.bak` и ждал отказа `rename()`. На POSIX `remove()` удаляет пустой
+   каталог, поэтому rename проходил и тест падал; на Windows `remove()`
+   каталоги не трогает, поэтому там он проходил. Это дефект теста, не
+   production corruption. Теперь путь блокируется **непустым** каталогом, а
+   `save_game_set_io_fault()` позволяет детерминированно отказывать на каждом
+   шаге atomic replace (write / verify / remove-bak / rename-bak / publish /
+   rollback). После любого отказа старый слот читается, `.tmp` не остаётся,
+   следующая запись проходит. Windows и Linux: **259 проверок**.
+   Отдельно найден runtime-баг: `sdmc:/3ds/fnv/saves` никогда не создавался,
+   поэтому на консоли **любой** save падал с `i/o error` (host-тест проходил,
+   потому что сам создаёт каталог). `os_log_open()` теперь создаёт каталог
+   сейвов; проверено скриптовым save → load → autosave:
+   `save: slot 0 wrote 4116 bytes`, `loaded 4116 bytes, 5 inventory, 0 refs,
+   51 dynamic`, `save: slot -1 wrote 4116 bytes`.
+2. **Кэш тел мог вытеснить слот, на который уже ссылается кадр.** Если в
+   кадре больше 16 разных outfit, `character_set_acquire()` переиспользовал
+   слот, а `PreparedChar` продолжал указывать на него: `submit_characters()`
+   рисовал меши нового тела вершинами старого актёра. Добавлены
+   `character_set_begin_frame()` (pin на проход) и защитная проверка ключа в
+   `submit_characters()`. `test_character_set`: **135 проверок**.
+3. **Лут не сохранялся.** После save/load или перезагрузки ячейки обысканный
+   труп/контейнер снова наполнялся. Факт обыска теперь пишется в world refs
+   (`SAVE_REF_PICKED`), `game.c` проверяет его до выдачи лута.
+4. **Квесты.** «KILL 3 CREATURES» больше не завершается на людях
+   (`QUEST_TRIGGER_KILL_CREATURE` + `NPC_FLAG_HUMANOID`); «PICK UP 5 ITEMS»
+   считает стаки, а не открытия контейнера; `quest_apply_save()` возвращает
+   движок в состояние из сейва и обновляет DATA-вкладку. Частичный прогресс
+   objective не сохраняется: CES1 хранит только `stage` (число закрытых
+   objectives). `test_quest`: **85 проверок**.
+5. **Выстрелы через стены.** `resolve_shot()` и `world_resolve_shot()` теперь
+   учитывают `collision_raycast()` (G5M oriented box + triangle mesh +
+   heightfield террейна) и выбирают ближайшее из actor/body/world. Попадание
+   в мир даёт tracer и spark, без hitmarker и урона. Проверено в Azahar
+   combat-прогоном: стены и рельеф блокируют, открытая линия — нет.
+
+**Замеры (Azahar, 100% CPU clock, 1800 кадров, `perf_summary`):**
+
+| Build | Режим | avg fps | avg ms | worst ms | cpu_prepare ms | draws | tris |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `2026-11-12T22:55` (SD) | still | 3.9 | 253.37 | 281.32 | 221.52 | 207 | 160481 |
+| `2026-11-13T00:58` (repo, до recovery) | still | 65.2 | 15.35 | 50.75 | 2.83 | 207 | 160481 |
+| `2026-11-13T17:53` (final) | still | 65.0 | 15.38 | 50.75 | 2.84 | 207 | 160481 |
+| `2026-11-13T17:42` (new) | forward | 105.8 | 9.45 | 121.90 | 0.73 | 71 | 85967 |
+| `2026-11-13T17:42` (new) | combat | 135.7 | 7.37 | 52.87 | 0.62 | 144 | 119887 |
+
+Forward/combat сняты на `17:42`; recovery build `17:53` отличается только
+boot-`mkdir` каталога сейвов и комментарием (build-id), на рендер не влияет.
+Still recovery build воспроизводит `17:42` в пределах шума.
+
+Raycast build `18:13`: still **65.2 fps / 15.35 мс** (без изменений),
+combat **124.1 fps / 8.06 мс**, 30 попаданий `target=world` (29 terrain +
+1 shape) и 3 `target=npc`. Combat ниже прошлого 135.7 fps из-за другого
+маршрута и попаданий в стены/рельеф, а не из-за idle-регрессии.
+
+Важно: build `00:58`, который уже лежал в repo до этой сессии, даёт те же
+цифры, что и новый. То есть 3.9 fps — это старый SD-бинарник `22:55`;
+поздние незакоммиченные изменения (кэш поз + разделение prepare/submit) уже
+убрали 221 мс из `cpu_prepare` до recovery. Исправления этой сессии —
+корректность, не дальнейший прирост FPS.
+
+Still-кадр нового build: `cpu_draw 6.72`, `cpu_submit 6.20`, `cpu_world 3.24`,
+`cpu_actors 1.91`, `physics 5.06`, `gpu_proc 6.21`, `chars 6`,
+`char_verts 5440`, `char_skinned 1025`; память за 1800 кадров не меняется.
+Forward загружает ассеты одной новой ячейки на кадре ~1559 (linear −244 КиБ,
+VRAM −34 КиБ), дальше плато.
+
+**Это эмулятор, не железо.** 30 fps на New 3DS не подтверждены; цифры
+показывают, что `cpu_prepare` (221 → 2.8 мс) перестал быть bottleneck.
+
+**Известные ограничения:** `collision_raycast()` блокирует выстрелы
+статическими G5M-формами (oriented box / triangle mesh) и террейном
+(heightfield, шаг 32 + bisection); частичный прогресс objective не сохраняется;
+`world_run.c` не имеет loot/quests/save/audio/C3M/effects/streaming;
+`maxframes.txt` читает только world-режим (area всегда 1800 кадров при
+наличии `autoplay.txt`). Подробности и хэши — `build/audit/2026-11-13-baseline/REPORT.md`.
+
+---
+
+## Текущее состояние (2026-11-13, C3M: актёры — скиннинг-меши)
+
+**Главное:** NPC и мобы больше не плоские билборды. Тело актёра — скиннинг-меш
+`C3M1` (`docs/formats/C3M.md`), поза генерируется процедурно, скиннинг на CPU.
+
+**Как это устроено:**
+
+- `tools/assets/character.py` находит тело актёра: у человека это надетый
+  `ARMO` из инвентаря, у существа — `NIFZ` относительно каталога `MODL`.
+  Иерархия костей берётся из скелета актёра (`NPC_.MODL` / `CREA.MODL`),
+  потому что скелет в NIF одежды плоский — все кости висят на `Scene Root`.
+- `tools/assets/c3m.py` пишет `C3M1`: скелет, bind-pose вершины с четырьмя
+  влияниями на вершину, текстура одежды. Анимации в файле нет.
+- `characters.idx` (`CHR1`) — карта «базовый FormID → ключ ассета». Ассеты
+  ключуются по модели тела, поэтому двадцать поселенцев в `OutfitRepublican01`
+  делят один файл.
+- `character.c` строит топологический `order[]` (массив костей в файле **не**
+  топологический: `Bip01 L Hand` идёт раньше `Bip01 L Forearm`), считает
+  bind-матрицы и позу. Руки опускаются из T-позы на угол, **измеренный при
+  загрузке** из вектора плечо→локоть.
+- `character_set.c` — LRU-кэш загруженных тел на 8 штук.
+- `CharacterOutVertex` побайтово совпадает с `F3mPacked5Vertex`, поэтому
+  персонаж рисуется той же программой, что и статическая геометрия.
+
+**Флаги конвертера:** `--no-characters`, `--character-max-texture` (128),
+`--character-triangles` (900). Работают и в `convert_area.py`, и в
+`convert_world.py`.
+
+**Тесты:** `test_character` (78 проверок) и `test_character_set` (81) на хосте,
+`tools/assets/test_character_batch.py` (25) на Python. Всего 17 наборов,
+2 167 проверок.
+
+**Что осталось:** авторские `.kf`-анимации (сейчас поза процедурная),
+анимированные текстуры, ragdoll.
+
+---
+
+## Текущее состояние (2026-11-12, G5M v5: предметы, контейнеры, имена NPC)
+
+**Главное:** Goodsprings теперь настоящий — все 58 актёров региона с реальными
+игровыми именами, 130 контейнеров с авторским лутом из `CNTO`/`LVLI`, каталог
+предметов `items.idx`, спавн у двери дома Дока Митчелла.
+
+**Формат G5M v5** (`docs/formats/G5M.md`): после блока NPC ячейка пишет
+`item_count` + записи предметов (48 байт), `container_count` + записи
+контейнеров (12 байт заголовок + 8 байт на стопку) и по инвентарю на каждого
+NPC. Читатель принимает 2–5; v4 и старше грузятся с нулём предметов и
+контейнеров, и `loot.c` откатывается на свои таблицы.
+
+**Каталог `items.idx`** (`docs/formats/I5M.md`, `I5M1`): одна строка на базовый
+объект — имя из `FULL`, цена, вес, категория. Пишется раз на мир, читается
+`item_catalog.c` и накладывается на ручную таблицу `item.c`; ручная запись
+побеждает, потому что несёт боевые характеристики.
+
+**Имена NPC.** `npc_objects.npc_name_for()` берёт `FULL`, затем идёт по цепочке
+`TPLT` до первого шаблона с `FULL`, и только потом чистит editor ID. Поэтому в
+диалоге «Doc Mitchell», «Goodsprings Settler», «Powder Ganger», «Coyote», а не
+`DocMitchell`, `GSSettlerAM`, `LvlGoodspringsPowderGanger`, `VSpawnTier1CoyoteMed`.
+`esm.py` для этого индексирует `LVLN` и читает `TPLT`.
+
+**Спавн.** `--spawn-door GSDocMitchellHouse` — новый ключ резолвит позицию
+`XTEL` первой двери интерьера, то есть ровно ту точку, куда игра телепортирует
+игрока при выходе: `-73162.9, 1312.4, 8686.4`, yaw 1.271. Раньше спавн стоял
+на позиции самой двери (`-73349.5, 1296.9, 8741.5`), а это точка *внутри*
+дверной коробки, да ещё на 53 юнита выше земли — рантайм прижимал ступни к
+террейну и закапывал капсулу в крыльцо. Игрок спавнился внутри модели дома и
+не мог выйти.
+
+Две правки:
+
+1. `--spawn-door <CELL_EDID>` в `convert_world.py` и `convert_area.py`
+   (`door_spawn()`): берёт `XTEL`-позицию, а не позицию REFR.
+2. `world_run.c`: прижимать ступни к террейну только если спавн *ниже* него.
+   Спавн выше земли — это крыльцо или ступенька, и прижимать его нельзя.
+
+Проверено в Azahar, area mode, `autoplay.txt` (идти вперёд): игрок стартует на
+крыльце, `grounded 1`, и через 300 кадров уже в `-72236.4, 4193.8` — то есть
+вышел из дома и идёт через город.
+
+**Счётчик FPS** — новый модуль `top_ui_fps.c/.h`, маленькая цифра в левом
+верхнем углу верхнего экрана (`6, 4`, scale 1, только тень, без панели).
+Значение — EMA от реального `dt`, который уже приходит в
+`top_ui_update(dt, frame)`, так что ни `game.c`, ни `world_run.c` править не
+пришлось. Вес 0,1: на 30 fps устаканивается примерно за треть секунды.
+Игнорируются `dt <= 0` (пауза) и `dt > 0,5 с` (загрузочный провал), иначе
+счётчик врал бы после каждого перехода между ячейками. Индикатор приседания в
+`top_ui_status.c` сдвинут на `TOP_UI_FPS_X + TOP_UI_FPS_W`, чтобы не рисоваться
+под цифрой.
+
+**Замеры (Azahar, вид с крыльца Дока на город):**
+
+| Режим | fps | frame_ms | gpu_ms | draws | tris |
+|---|---|---|---|---|---|
+| world-manual | 20,5 | 48,89 | 45,14 | 156 | 153 165 |
+| world-manual + `lodfar.txt=20000` | 22,7 | 44,05 | — | 148 | 137 337 |
+| game-forward (area, autoplay) | 19,1 | 52,33 | 49,24 | 77 | 168 519 |
+
+Узкое место — GPU, а не CPU: в world-режиме `cpu_update_ms` 0,03 мс и
+`cpu_draw_ms` 3,30 мс. Прошлый базлайн (23,7 fps / 42,11 мс) смотрел на пустую
+пустыню с края региона, поэтому цифры не сравнимы напрямую.
+
+`lodpx.txt` (порог sub-pixel cull) на этой камере не даёт ничего: 2 px и 6 px
+дают побайтово одинаковый кадр, потому что меши в кадре крупнее порога.
+`lodfar.txt=20000` даёт +11 % и −16 тыс. треугольников — это единственный
+бесплатный рычаг, найденный в этой сессии.
+
+**locopt** (`tools/locopt`, чужой инструмент, только читать): прогнан на
+Goodsprings. Отчёт и кандидаты — `build/loc/goodsprings/`. Найденные баги
+инструмента перечислены в `docs/PLAN-optimization.md`; сам инструмент не
+правился.
+
 ## Текущее состояние (2026-11-10, M5i: оптимизация + полный мир)
 
 **Главное:** включены ВСЕ объекты Goodsprings (1,71 млн треугольников на
@@ -38,10 +374,24 @@
   копируются из полной ячейки. Runtime грузит full только для центральной
   ячейки, ring — `.lod.f3m`, при переходе границы роль перезагружается.
   `--no-cell-lod` отключает.
-- **Decimation (`--decimate`) — НЕ используется.** Обычный QEM без учёта
-  UV-швов рвёт атласы («месиво»). Оставлен как экспериментальный.
-  Правильный путь — attribute-aware QEM (UV seams / material boundaries /
-  hard edges) или авторский LOD; см. `docs/PLAN-optimization.md`.
+- **Горизонт (`cells/<gx>_<gy>.far.f3m`).** Третий уровень: Chebyshev-радиус 2
+  вокруг игрока, всё, что не покрыто near-ring. Только декор (здания и
+  деревья), без terrain/water — землю рисует LOD-ковёр. `--far-decimate`
+  (0.12) и `--far-drop-size` (320) режут геометрию; деревья (`*.spt`,
+  `/trees/`) из drop-size исключены, иначе юкки и кактусы пропадают.
+  Runtime: `WORLD_TIER_FAR`, грузится только при `linearSpaceFree() >
+  WORLD_FAR_RESERVE` (2 МиБ), без `.game`/коллизий/дверей. 30 файлов на
+  Goodsprings — 4.7 МиБ, 111k треугольников против 1.05M у `.lod.f3m`.
+  `--no-cell-far` отключает.
+- **Decimation (`--decimate`) теперь идёт через attribute-aware QEM `niflod`.**
+  `convert_cell.decimate_batches()` вызывает `niflod.nif_adapter`, то есть тот
+  же оптимизатор, что и asset tool: UV-швы, hard edges, material boundaries и
+  bbox входят в ошибку, а не берутся от ближайшей исходной вершины.  Старый
+  `fast_simplification`-путь удалён; при недоступном numpy/niflod запрошенная
+  decimation падает с ошибкой, а не подменяется другим алгоритмом.  В
+  `cell.json` пишется блок `decimation` с backend и triangle before/after.
+  Визуальная/аппаратная приёмка конкретного `--decimate` всё ещё требует
+  рендеров и `perf_report`.
 - **Мипы.** По умолчанию world-текстуры семплят только уровень 0
   (`mips.txt` включает мипы). Зависание в transparent-проходе на полном мире
   было выборкой мипов cut-out текстур, а не числом треугольников.
@@ -1013,3 +1363,29 @@ instead of procedural placeholders:
   is unrelated and comes from the in-flight NPC work.
 
 See `docs/UI-ASSETS.md` for the pipeline and record layout.
+
+## 2026-11-14: hardware crash / interior persistence / stream lifetime
+
+Full audit: `build/audit/2026-11-14-hardware-fixes/`.
+
+- Hardware dump `crash_dump_00000040` (build `2026-11-13T23:40:25Z-faef...`)
+  was matched byte-for-byte to the paired ELF: `_free_r+0xC4` at vaddr
+  `0x9EB2A8`, i.e. a wild pointer in `free()`, not a libc bug. Cause not
+  proven; several ownership/validation defects were found and fixed.
+- Azahar reproduces a second signature (camera right): `Undefined Instruction`
+  in a created thread, `R0=&s_prefetch`, return address outside `.text`.
+- Fixed: interior never loaded in the current tree (`f3m_load_cell_into` vs
+  `f3m_load_cell_into` name mismatch -> named trap); interior went blank after
+  ~1 s (`world_draw_interior` never reset the shared draw list); giant LOD
+  vegetation was silently dropped (`>32767` vertices).
+- Fixed: synchronous LOD/prop loads shared the incremental mesh state machine
+  and its slice counter with the streamer; added `f3m_cell_load_busy()`.
+- Fixed: failed texture imports left a half-initialised `C3D_Tex` that was
+  later evicted and deleted, which made `linearSpaceFree()` jump to ~134 MiB.
+- Added: mesh header/slice validation (`f3m_validate.*`), strict prefetch
+  identity (path+offset+size), linear allocation ledger, character texture
+  refcount release, capsule movement gate at the dataset edge / unloaded cell,
+  unclamped `worst_ms`, rate-limited log flushing (200 ms).
+- Converter: `XESP` is now parsed and `ref_state.py` resolves the supported
+  initial enable state once per cell; unresolved chains are kept and reported.
+  **World data was not regenerated yet.**

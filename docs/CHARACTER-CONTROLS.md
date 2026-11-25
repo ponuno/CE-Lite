@@ -96,17 +96,25 @@ dynamic/NPC sections for there to be anything to pick up or shoot.
 
 ## 3. Item catalog
 
-The converter does not write an item name into G5M v3/v4 dynamic records, so
-the runtime catalog is the source of names and gameplay values:
+G5M v5 carries an item *reference* (base FormID plus count), not a name, so the
+runtime catalog is the source of names and gameplay values:
 
+- `items.idx` (`I5M1`, see `docs/formats/I5M.md`) is written once per world and
+  holds the real `FULL` name, value, weight and category of every base object
+  the converted cells reference. `item_catalog_apply()` registers it at load;
 - built-in entries cover the common FNV weapons, ammo, chems and armour, keyed
-  by their real base FormIDs;
+  by their real base FormIDs. A hand-written entry wins over the catalog row,
+  because it carries combat stats the catalog does not;
 - a scene load registers any remaining pickable body with a conservative
   fallback (`SALVAGED JUNK`, `SALVAGED CHEM`, ...), so a modded cell still has
   readable pickups;
 - a duplicate base FormID replaces the existing entry, so scene reloads do not
   grow the table;
 - `ITEM_MAX` is 256 and no allocation happens during gameplay.
+
+Container contents are authored, not rolled: `loot.c` asks the game layer for
+the G5M v5 container record first and returns it verbatim, including an empty
+one. Only a container with no record at all falls back to the random table.
 
 Adding a new known item means adding one row to `item_registry_init()`; no
 save or format change is needed.
@@ -175,12 +183,18 @@ clip is the only combat value that is intentionally not persisted.
 
 ## 8. Known limitations
 
-- No weapon or character animation, first-person weapon model, muzzle flash or
-  audio.  The HUD and hit marker are the feedback.
+- No weapon or character animation, first-person weapon model or audio.  The
+  HUD, the hit marker, the muzzle flash, the tracer and the blood/spark burst
+  are the feedback.
 - No V.A.T.S., critical hits, limb damage, armour resistance, skill scaling or
   perks.  Damage is the item's base value times the condition curve.
 - The item catalog is built in; it does not yet read `WEAP`/`AMMO` DATA from
   the ESM.  A G5M version that carries the fields from `WeaponProperties`
   would remove the hand-authored stats.
-- Actors do not shoot back; they still only wander, approach and take damage.
+- Actors do not shoot back.  A hostile actor closes to `NPC_ATTACK_RANGE` and
+  lands a melee strike on the `NPC_ATTACK_INTERVAL` cadence; there is no ranged
+  attack, no accuracy roll and no faction reaction.
+- The player can die.  Input freezes, a red vignette covers the screen and the
+  player respawns at the scene spawn after `DEATH_RESPAWN_FRAMES` (180) or
+  immediately on `A`.  There is no death screen, no reload and no penalty.
 - The New 3DS is the primary control target.  Old 3DS loses ZL/ZR actions.

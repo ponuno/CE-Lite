@@ -227,6 +227,28 @@ int physics_world_add(PhysicsWorld* world, const PhysicsBodyDesc* desc)
         float radius = physics_shape_bound_radius(&rt->shape);
         float inertia = body->mass * radius * radius * 0.4f;
         rt->inv_inertia = inertia > 1e-4f ? 1.0f / inertia : 0.0f;
+        if (rt->shape.type == PHYSICS_SHAPE_BOX ||
+            rt->shape.type == PHYSICS_SHAPE_CONVEX)
+        {
+            /* Solid box principal inertia: I = m/3 * (a^2 + b^2) for the
+             * other two half extents.  The long axis of a bottle therefore
+             * has a much smaller inertia than its transverse axes. */
+            float hx = rt->shape.half_extents[0];
+            float hy = rt->shape.half_extents[1];
+            float hz = rt->shape.half_extents[2];
+            float ix = body->mass / 3.0f * (hy * hy + hz * hz);
+            float iy = body->mass / 3.0f * (hx * hx + hz * hz);
+            float iz = body->mass / 3.0f * (hx * hx + hy * hy);
+            rt->inv_inertia_local[0] = ix > 1e-4f ? 1.0f / ix : 0.0f;
+            rt->inv_inertia_local[1] = iy > 1e-4f ? 1.0f / iy : 0.0f;
+            rt->inv_inertia_local[2] = iz > 1e-4f ? 1.0f / iz : 0.0f;
+        }
+        else
+        {
+            rt->inv_inertia_local[0] = rt->inv_inertia;
+            rt->inv_inertia_local[1] = rt->inv_inertia;
+            rt->inv_inertia_local[2] = rt->inv_inertia;
+        }
     }
     else
     {
@@ -326,6 +348,14 @@ void physics_world_wake(PhysicsWorld* world, int index)
                             world->pool.bodies[index].position, 0.0f,
                             world->frame);
     }
+    else if (rt->state == PHYSICS_STATE_ACTIVE ||
+             rt->state == PHYSICS_STATE_THROWN)
+    {
+        /* Defensive: an ACTIVE body whose awake flag was cleared would
+         * otherwise accept an impulse and never integrate it. */
+        world->pool.bodies[index].awake = true;
+        rt->sleep_frames = 0;
+    }
 }
 
 void physics_world_apply_impulse(PhysicsWorld* world, int index,
@@ -343,12 +373,20 @@ void physics_world_apply_impulse(PhysicsWorld* world, int index,
     if (point)
     {
         float r[3];
-        sub3(point, body->position, r);
         float torque[3];
+        float local[3];
+        float world[3];
+        sub3(point, body->position, r);
         cross3(r, impulse, torque);
-        body->angular_velocity[0] += torque[0] * rt->inv_inertia;
-        body->angular_velocity[1] += torque[1] * rt->inv_inertia;
-        body->angular_velocity[2] += torque[2] * rt->inv_inertia;
+        /* Torque is world-space; the principal inertia is body-local. */
+        physics_quat_rotate_inv(body->rotation, torque, local);
+        local[0] *= rt->inv_inertia_local[0];
+        local[1] *= rt->inv_inertia_local[1];
+        local[2] *= rt->inv_inertia_local[2];
+        physics_quat_rotate(body->rotation, local, world);
+        body->angular_velocity[0] += world[0];
+        body->angular_velocity[1] += world[1];
+        body->angular_velocity[2] += world[2];
     }
 }
 
@@ -363,21 +401,43 @@ static int lowest_points(const PhysicsBody* body, const PhysicsShape* shape,
         case PHYSICS_SHAPE_BOX:
         case PHYSICS_SHAPE_CONVEX:
         {
+            /* All eight corners, then keep the four with the lowest world Z.
+             * Sampling only the local -Z face is wrong for an upside-down or
+             * tumbling box: its lowest corners are then on the local +Z face,
+             * the terrain contact misses them, and the body sinks. */
+            float corners[8][3];
             int n = 0;
             for (int sx = -1; sx <= 1; sx += 2)
                 for (int sy = -1; sy <= 1; sy += 2)
+                    for (int sz = -1; sz <= 1; sz += 2)
+                    {
+                        float local[3] = { shape->half_extents[0] * sx,
+                                           shape->half_extents[1] * sy,
+                                           shape->half_extents[2] * sz };
+                        float world[3];
+                        physics_quat_rotate(body->rotation, local, world);
+                        corners[n][0] = body->position[0] + world[0];
+                        corners[n][1] = body->position[1] + world[1];
+                        corners[n][2] = body->position[2] + world[2];
+                        ++n;
+                    }
+            for (int k = 0; k < 4; ++k)
+            {
+                int best = k;
+                for (int j = k + 1; j < 8; ++j)
+                    if (corners[j][2] < corners[best][2]) best = j;
+                if (best != k)
                 {
-                    float local[3] = { shape->half_extents[0] * sx,
-                                       shape->half_extents[1] * sy,
-                                       -shape->half_extents[2] };
-                    float world[3];
-                    physics_quat_rotate(body->rotation, local, world);
-                    out[n][0] = body->position[0] + world[0];
-                    out[n][1] = body->position[1] + world[1];
-                    out[n][2] = body->position[2] + world[2];
-                    ++n;
+                    float tmp[3];
+                    memcpy(tmp, corners[k], sizeof tmp);
+                    memcpy(corners[k], corners[best], sizeof tmp);
+                    memcpy(corners[best], tmp, sizeof tmp);
                 }
-            return n;
+                out[k][0] = corners[k][0];
+                out[k][1] = corners[k][1];
+                out[k][2] = corners[k][2];
+            }
+            return 4;
         }
         case PHYSICS_SHAPE_SPHERE:
             out[0][0] = body->position[0];
@@ -410,8 +470,7 @@ static void terrain_contacts(PhysicsWorld* world, int index)
     float samples[4][3];
     int count = lowest_points(body, &rt->shape, samples);
     float best_depth = 0.0f;
-    float sum_x = 0.0f, sum_y = 0.0f, sum_z = 0.0f;
-    int penetrating = 0;
+    float max_ground = -1e30f;
     for (int i = 0; i < count; ++i)
     {
         float ground;
@@ -419,18 +478,15 @@ static void terrain_contacts(PhysicsWorld* world, int index)
                                          samples[i][1], &ground))
             continue;
         float depth = ground - samples[i][2];
-        if (depth <= 0.0f) continue;
         if (depth > best_depth) best_depth = depth;
-        sum_x += samples[i][0];
-        sum_y += samples[i][1];
-        sum_z += ground;
-        ++penetrating;
+        if (ground > max_ground) max_ground = ground;
     }
-    if (penetrating == 0) return;
-    /* Contact at the centroid of the penetrating corners: a box resting flat
-     * gets a contact under its centre and therefore no spurious torque. */
-    float point[3] = { sum_x / (float)penetrating, sum_y / (float)penetrating,
-                       sum_z / (float)penetrating };
+    if (best_depth <= 0.0f) return;
+    /* Contact under the body's centre, not under the deepest corner.  A box
+     * that is tilted by a few degrees otherwise gets a single corner contact,
+     * which applies torque, rocks, and never sleeps; the centre contact is
+     * the stable approximation this one-contact solver can afford. */
+    float point[3] = { body->position[0], body->position[1], max_ground };
     float normal[3] = { 0.0f, 0.0f, 1.0f };
     physics_solver_add(&world->solver, -1, index, point, normal, best_depth,
                        body->friction, body->restitution);
@@ -923,6 +979,14 @@ static void integrate(PhysicsWorld* world, float dt)
             continue;
 
         body->linear_velocity[2] -= gravity * dt;
+        /* The centre terrain contact has no lever arm, so friction cannot
+         * damp a spin.  A small angular damping stops the "slowly rotating
+         * bottle" and lets the sleep pass retire it. */
+        for (int k = 0; k < 3; ++k)
+        {
+            body->linear_velocity[k] *= 0.999f;
+            body->angular_velocity[k] *= 0.97f;
+        }
         body->position[0] += body->linear_velocity[0] * dt;
         body->position[1] += body->linear_velocity[1] * dt;
         body->position[2] += body->linear_velocity[2] * dt;
@@ -944,6 +1008,22 @@ static void sleep_pass(PhysicsWorld* world)
         if (rt->state == PHYSICS_STATE_HELD ||
             rt->state == PHYSICS_STATE_GRABBED)
             continue;
+        /* Never sleep while the body is still below the heightfield.  The
+         * contact solver corrects the position, but a body that reached the
+         * low-velocity threshold in the same step could otherwise retire
+         * half-buried and never generate another terrain contact. */
+        if (world->query.terrain_height)
+        {
+            float ground;
+            if (world->query.terrain_height(world->query.user,
+                                            body->position[0],
+                                            body->position[1], &ground) &&
+                rt->aabb_min[2] < ground - 1.0f)
+            {
+                rt->sleep_frames = 0;
+                continue;
+            }
+        }
         float lin = length3(body->linear_velocity);
         float ang = length3(body->angular_velocity);
         if (lin < cfg->sleep_linear && ang < cfg->sleep_angular)

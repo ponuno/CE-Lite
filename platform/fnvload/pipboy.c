@@ -58,11 +58,14 @@ static bool s_last_touch_down;
  * field the renderer reads, so an unchanged key means the previous frame is
  * still on screen and the whole pass can be skipped.
  *
- * The in-game minute is part of the key, which makes it the refresh floor:
- * one game minute is one real second at the 60x timescale, so anything the
- * key misses is still corrected within a second. */
+ * The in-game minute is part of the key so the clock text lands on the exact
+ * tick, but it cannot be the refresh floor: the clock stops while the game is
+ * paused, and a key-only skip then freezes the bottom screen.  A one-second
+ * wall-clock floor keeps it live at ~0.8% of the frame budget. */
 static u32 s_draw_key;
 static bool s_draw_key_valid;
+static unsigned long long s_draw_ticks;
+static bool s_draw_ticks_valid;
 
 static u32 key_mix(u32 h, u32 v)
 {
@@ -193,6 +196,8 @@ bool pipboy_init(C3D_RenderTarget* top_target)
     s_snap.special[0] = 5;
 
     s_frame = 0;
+    s_draw_key_valid = false;
+    s_draw_ticks_valid = false;
     s_last_touch_x = s_last_touch_y = 0;
     s_last_touch_down = false;
     memset(&s_metrics, 0, sizeof s_metrics);
@@ -746,6 +751,12 @@ void pipboy_render_frame(u8* framebuffer)
     s_metrics.raster_us = freq ? (u32)((os_ticks() - t0) * 1000000ULL / freq) : 0;
 }
 
+void pipboy_invalidate(void)
+{
+    s_draw_key_valid = false;
+    s_draw_ticks_valid = false;
+}
+
 #ifndef PIPBOY_HOST
 void pipboy_draw(void)
 {
@@ -755,12 +766,26 @@ void pipboy_draw(void)
 
     if (!s_initialized)
         return;
-    /* Flicker animates the noise overlay and notifications animate their
-     * toast, so both need a redraw every frame regardless of the key. */
-    if (!pipboy_settings()->flicker && pipboy_notify_count() == 0)
+    /* Flicker animates the noise overlay and is an explicit user setting, so
+     * it keeps the every-frame redraw.  A notification does not need one: the
+     * toast is a static rect and a string with no fade, and pipboy_draw_key()
+     * already mixes in pipboy_notify_count(), so pushing or expiring one
+     * changes the key and redraws on its own.  Bypassing the throttle here
+     * cost a full 8.2 ms raster per frame for the whole 150-frame toast. */
+    if (pipboy_settings()->flicker)
     {
+        ++s_metrics.redraw_forced;
+        s_draw_key_valid = false;
+        s_draw_ticks_valid = false;
+    }
+    else
+    {
+        unsigned long long now = os_ticks();
+        unsigned long long hz = os_tick_freq();
+        bool due = !s_draw_ticks_valid ||
+                   (hz != 0 && now - s_draw_ticks >= hz);
         key = pipboy_draw_key();
-        if (s_draw_key_valid && key == s_draw_key)
+        if (!due && s_draw_key_valid && key == s_draw_key)
         {
             /* Nothing changed: the previous frame is still on the bottom
              * screen, so skip the raster, the flush and the swap. */
@@ -768,12 +793,14 @@ void pipboy_draw(void)
             s_metrics.raster_us = 0;
             return;
         }
+        if (due)
+            ++s_metrics.redraw_due;
+        else
+            ++s_metrics.redraw_key;
         s_draw_key = key;
         s_draw_key_valid = true;
-    }
-    else
-    {
-        s_draw_key_valid = false;
+        s_draw_ticks = now;
+        s_draw_ticks_valid = true;
     }
     fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     if (!fb)
@@ -784,5 +811,8 @@ void pipboy_draw(void)
     gfxFlushBuffers();
     gfxScreenSwapBuffers(GFX_BOTTOM, false);
     s_metrics.draw_us = freq ? (u32)((os_ticks() - t0) * 1000000ULL / freq) : 0;
+    s_metrics.last_redraw_us = s_metrics.draw_us;
+    s_metrics.last_raster_us = s_metrics.raster_us;
+    ++s_metrics.redraws;
 }
 #endif

@@ -15,6 +15,12 @@ The portable recipe and validation contracts are defined in
 `docs/formats/RECIPE.md` and `docs/formats/TEXTURE-RECIPE.md`; the pipeline
 boundary is in `docs/ASSET-PIPELINE.md`.
 
+The production cell/area/world converter consumes this optimizer through
+`niflod/nif_adapter.py`.  `convert_cell.decimate_batches()` no longer uses a
+separate geometry-only decimator, so a converted F3M and an asset-tool
+candidate go through the same attribute-aware QEM.  The adapter reports the
+backend and triangle before/after in `cell.json`.
+
 ## Requirements
 
 - Python 3.13 with numpy and Pillow. On this machine the repo's default
@@ -293,9 +299,19 @@ an undo snapshot; `rollback` restores it.
 - tangents are regenerated from UV derivatives and orthogonalized.
 
 `metrics.py` reports triangle/vertex/material counts, vertex-buffer size,
-bounding-box error, new UV seams, boundary-edge change (holes), silhouette XOR,
-visible-area difference, normal-buffer angle error, draw-call estimate and the
-full per-mesh breakdown.
+bounding-box error, UV texel-density distortion, new UV seam count,
+boundary-edge change (holes), silhouette XOR, visible-area difference,
+normal-buffer angle error, draw-call estimate and the full per-mesh breakdown.
+
+`uv_error` is a texture-mapping distortion, not a seam count: it compares UV
+area per world-space area before and after.  Uniformly scaling every UV by 100
+therefore produces a large error, while preserving seams alone does not prove
+the mapping is intact.  New seams are reported separately as `new_uv_seams`.
+
+`validate` never substitutes a missing metric with a favourable zero.  Missing
+core metrics produce `status: not_checked`; missing render metrics are listed in
+`not_checked` and cap acceptance at `acceptance_level: "geometry-only"`.
+Silhouette/normal measurements are required for `acceptance_level: "full"`.
 
 `renderer.py` is a small software rasterizer with fixed cameras (`front`,
 `back`, `left`, `right`, `top`, `three_quarter`, `gameplay_close`,

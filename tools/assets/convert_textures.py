@@ -54,6 +54,13 @@ import dds
 
 MIN_SIDE = 8  # kept for the CLI lower bound; tex3ds pads internally
 
+# Gamma applied to a record colour before it is baked into a texture.  The
+# ``HCLR`` hair colours are authored for a shader with specular and a normal
+# map; this pipeline has neither, so the darkest of them (19, 13, 6) would read
+# as black.  Lifting at 0.6 keeps the hue, turns that colour into a dark brown
+# with visible strand highlights, and leaves pale colours nearly untouched.
+TINT_GAMMA = 0.6
+
 
 @dataclass
 class Source:
@@ -324,13 +331,58 @@ def is_normal_map(path: str) -> bool:
     return stem.endswith("_n") or stem.endswith("_nrm")
 
 
+def apply_tint(pixels, tint: tuple[int, int, int]) -> None:
+    """Bake a record colour into ``pixels`` (RGBA bytes, modified in place).
+
+    Hair and skin textures are authored neutral and coloured by the record that
+    references them (``HCLR`` for hair).  Baking the colour in is the only way
+    to show it: the runtime has no per-mesh tint and the texture is shared by
+    every actor.
+
+    A straight multiply is wrong here.  The hair sheets are already dark
+    (``HairMessy01`` averages 57/255), so multiplying by a dark brown record
+    colour crushes them to black and the strands disappear.  Normalising the
+    luminance first maps the sheet's *mean* onto the record colour and keeps
+    the per-strand shading, which is what the game's hair shader does.
+
+    The record colours are also far darker than anything that survives this
+    pipeline: dark brown hair is ``0x00060D13``, i.e. (19, 13, 6), which is
+    indistinguishable from black once the texture is multiplied by it and the
+    result is lit by a single directional light with no specular.  A gamma lift
+    raises the colour to a visible brown while keeping its hue, and leaves the
+    pale blonde (255, 255, 215) alone.
+    """
+    tr, tg, tb = (min(255, round(255.0 * (c / 255.0) ** TINT_GAMMA))
+                  for c in tint)
+    total = 0.0
+    count = 0
+    for i in range(0, len(pixels), 4):
+        if pixels[i + 3] < 128:
+            continue
+        total += (0.299 * pixels[i] + 0.587 * pixels[i + 1]
+                  + 0.114 * pixels[i + 2])
+        count += 1
+    gain = 255.0 / max(total / count, 1.0) if count else 1.0
+    for i in range(0, len(pixels), 4):
+        # No clamp to 1.0: the sheet's bright strands are the only shading left
+        # after the tint, so they must be allowed to exceed the mean.
+        level = (0.299 * pixels[i] + 0.587 * pixels[i + 1]
+                 + 0.114 * pixels[i + 2]) * gain / 255.0
+        pixels[i] = min(255, int(level * tr))
+        pixels[i + 1] = min(255, int(level * tg))
+        pixels[i + 2] = min(255, int(level * tb))
+
+
 def convert_one(src: Source, out_root: str, max_size: int, fmt: str,
                 mipmaps: bool, keep_tga: bool, tex3ds: str,
                 extra_args: list[str], force_opaque: bool = False,
-                dilate: bool = True, fill_padding: bool = False) -> dict:
+                dilate: bool = True, fill_padding: bool = False,
+                tint: tuple[int, int, int] | None = None) -> dict:
     raw = src.read()
     img = dds.decode_bytes(raw, src.path)
     pixels = img.rgba
+    if tint is not None:
+        apply_tint(pixels, tint)
     if dilate:
         # Do this before downscaling: the resize already averages RGBA, so
         # gap colours must be gone by then (otherwise they darken the whole

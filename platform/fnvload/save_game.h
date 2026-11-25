@@ -31,6 +31,22 @@ extern "C" {
 #define SAVE_TMP_EXT ".tmp"
 #define SAVE_BAK_EXT ".bak"
 
+/* Steps of the atomic replace, in execution order.  A fault callback returns
+ * true to make that step fail as if the OS had refused it.  This exists so the
+ * host suite can exercise every failure path deterministically; the runtime
+ * leaves the callback unset. */
+typedef enum SaveIoStep
+{
+    SAVE_IO_WRITE_TMP = 0,   /* create and write slotN.tmp */
+    SAVE_IO_VERIFY_TMP,      /* read back and validate slotN.tmp */
+    SAVE_IO_REMOVE_BAK,      /* drop the previous slotN.bak */
+    SAVE_IO_RENAME_BAK,      /* move slotN.sav to slotN.bak */
+    SAVE_IO_RENAME_PUBLISH,  /* move slotN.tmp to slotN.sav */
+    SAVE_IO_ROLLBACK         /* restore slotN.bak after a failed publish */
+} SaveIoStep;
+
+typedef bool (*SaveIoFaultFn)(SaveIoStep step, int slot, const char* path);
+
 typedef struct SaveGameHooks
 {
     void* user;
@@ -44,6 +60,17 @@ typedef struct SaveGameHooks
     /* Called once per persistent object after the commit.  The physics layer
      * creates or updates the body here. */
     void (*restore_dynamic)(void* user, const PersistentObjectState* object);
+    /* Opaque gameplay payload (quests, said-once replies, variables).  The
+     * gameplay module owns the format; these hooks only move bytes.
+     * collect_gameplay(out == NULL) must report the required size. */
+    bool (*collect_gameplay)(void* user, u8* out, u32 capacity,
+                             u32* out_size);
+    /* Full validation of the payload against the loaded pack.  Runs before the
+     * live GameState commit; a false result aborts the whole load. */
+    bool (*prepare_gameplay)(void* user, const u8* data, u32 size,
+                             char* message, u32 message_size);
+    /* Commit the payload that prepare_gameplay() validated. */
+    void (*apply_gameplay)(void* user, const u8* data, u32 size);
     /* Pipeline-independent notification; the runtime maps it to the Pip-Boy
      * toast and the top-screen HUD. */
     void (*notify)(void* user, const char* text, bool error);
@@ -54,6 +81,8 @@ const char* save_game_root(void);
 void save_game_set_hooks(const SaveGameHooks* hooks);
 const SaveGameHooks* save_game_hooks(void);
 void save_game_set_clock(u64 (*clock)(void));
+/* Install (or clear, with NULL) the atomic-replace fault callback. */
+void save_game_set_io_fault(SaveIoFaultFn fn);
 /* Upper bound for one save file.  Defaults to SAVE_MAX_FILE_SIZE; a value of
  * 0 restores the default.  The static build buffer never grows. */
 void save_game_set_max_file_size(u32 size);

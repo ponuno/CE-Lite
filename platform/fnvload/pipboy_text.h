@@ -27,9 +27,29 @@ int pipboy_text_draw_clip(const char* text, float x, float y, int scale,
 int pipboy_text_drawf(float x, float y, int scale, u32 color,
                       const char* fmt, ...);
 /* Word-wrap into at most max_lines lines of max_w pixels.  Returns the number
- * of lines drawn. */
+ * of lines drawn.  It stops at max_lines; for a document that must stay
+ * readable, use pipboy_text_wrap() instead, which reports every line. */
 int pipboy_text_draw_wrapped(const char* text, float x, float y, float max_w,
                              int max_lines, int scale, u32 color);
+
+/* One wrapped line as a span of the original string.  The original bytes are
+ * never copied, so a caller can page a long line without losing its tail. */
+typedef struct PipboyTextLine
+{
+    int start;
+    int length;
+} PipboyTextLine;
+
+/* Wrap `text` to `max_w` pixels and store up to `capacity` line spans in
+ * `out`.  Returns the total number of lines, which may be larger than
+ * `capacity`; the caller then knows the text did not fit and can say so
+ * instead of drawing a silently clipped page.  Explicit '\n' is a hard break.
+ * A word wider than `max_w` is split between glyphs, never dropped. */
+int pipboy_text_wrap(const char* text, float max_w, int scale,
+                     PipboyTextLine* out, int capacity);
+/* Draw one span produced by pipboy_text_wrap(). */
+int pipboy_text_draw_span(const char* text, int start, int length, float x,
+                          float y, int scale, u32 color);
 
 #ifdef __cplusplus
 }

@@ -87,6 +87,33 @@ preserves the previous tree so `rollback` can restore it.  `runtime/world.idx`
 marks cells `external` until F3M/G5M payloads are produced by
 `tools/converter/ce_convert.py`; pass `--assets <dir>` to copy them.
 
+A pack without a validation record is written with `status: unvalidated`, never
+`validated`.  `verify` checks the pack that is actually on disk (file hashes and
+payload hash) and then re-applies the recipe to a temporary tree to prove
+determinism.  Corrupting `runtime/world.idx`, removing a payload or editing the
+stored recipe makes verification fail.  Verification also returns a
+`measurement` block read back from the built F3M payloads; missing payloads are
+reported as `unmeasured`, not as zero geometry.
+
+## Evidence levels
+
+The tool deliberately distinguishes three things that used to share the word
+"validated":
+
+| Level | Meaning | What can be claimed |
+|---|---|---|
+| `predicted` | deterministic plan and cost model | budget fit, expected cuts, protected refs |
+| `built` | payloads exist and hashes were measured | bytes/triangles read from the built F3M |
+| `hardware` | hardware-offline `perf_report` | frame time, 1% low, memory acceptance |
+
+Candidate JSON carries `evidence.stage = "predicted"` and
+`metrics_measured = false`.  `validate_candidate` reports
+`accepted_for_apply = false` until a built measurement is supplied, and the
+collision-payload check is `not_checked`, not `passed`.  Synthetic profiling
+snapshots carry `identity.synthetic = true`, default to `source = "fixture"`,
+and are never acceptance-eligible.  Missing or zero free-memory measurements
+also block acceptance.
+
 ## Simplification summary
 
 `evaluate` writes `simplification_summary.json` and `.md`:
@@ -150,7 +177,10 @@ tools/locopt/
 ## Scope
 
 The deterministic core models location candidates and writes portable recipes.
-Per-location NIF decimation itself is delegated to `niflod`/`ce-convert`; the
-candidate's geometry/texture numbers are a reproducible budget plan, not a
-claim of measured hardware performance.  Hardware `perf_report` remains the
-final acceptance input.  See `docs/LOCATION-PIPELINE.md` §12.
+Per-location NIF decimation uses the same attribute-aware `niflod` optimizer in
+both the asset tool and the production cell/area/world converter through
+`tools/niflod/nif_adapter.py`; the converter no longer substitutes a
+geometry-only simplifier.  Candidate geometry/texture numbers are still a
+reproducible budget plan, not a claim of measured hardware performance.
+Hardware `perf_report` remains the final acceptance input.  See
+`docs/LOCATION-PIPELINE.md` §12.

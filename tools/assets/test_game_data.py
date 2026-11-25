@@ -229,9 +229,9 @@ class G5mTests(unittest.TestCase):
             game_data.write_g5m(path, [scene])
             with open(path, "rb") as f:
                 blob = bytearray(f.read())
-        # Strip the 4-byte dynamic count and the 4-byte NPC count that sit
+        # Strip the dynamic, NPC, item, container and holder counts that sit
         # before the trailing 6-float lod_aabb, then relabel as version 2.
-        blob = blob[:-32] + blob[-24:]
+        blob = blob[:-44] + blob[-24:]
         blob[4:8] = (2).to_bytes(4, "little")
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "v2.game")
@@ -255,8 +255,9 @@ class G5mTests(unittest.TestCase):
             game_data.write_g5m(path, [scene])
             with open(path, "rb") as f:
                 blob = bytearray(f.read())
-        # Strip the 4-byte NPC count that sits before the trailing lod_aabb.
-        blob = blob[:-28] + blob[-24:]
+        # Strip the NPC, item, container and holder counts that sit before the
+        # trailing lod_aabb.
+        blob = blob[:-40] + blob[-24:]
         blob[4:8] = (3).to_bytes(4, "little")
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "v3.game")

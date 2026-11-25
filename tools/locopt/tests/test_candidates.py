@@ -149,6 +149,48 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(result["after"]["triangles"], 4)
         self.assertEqual(result["reconcile"], {})
 
+    def test_cap_refs_never_removes_non_disposable_statics(self):
+        from locopt.location_graph import build_synthetic_graph
+        graph = build_synthetic_graph({
+            "location": "Street",
+            "kind": "cell",
+            "cells": [{
+                "edid": "Street", "gx": 0, "gy": 0, "refs": [
+                    {"ref": "0x00001001", "base": "0x00002001",
+                     "signature": "STAT", "edid": "WallSection",
+                     "model": "meshes/wall.nif"},
+                    {"ref": "0x00001002", "base": "0x00002002",
+                     "signature": "STAT", "edid": "PowerPylon",
+                     "model": "meshes/pylon.nif"},
+                    {"ref": "0x00001003", "base": "0x00002003",
+                     "signature": "STAT", "edid": "ClutterCrate",
+                     "model": "meshes/crate.nif"},
+                ]}],
+            "models": {
+                "meshes/wall.nif": {"triangles": 500, "vertices": 300},
+                "meshes/pylon.nif": {"triangles": 400, "vertices": 250},
+                "meshes/crate.nif": {"triangles": 100, "vertices": 80},
+            },
+        })
+        budget = {"target_fps": 20, "frame_ms": 50.0, "triangles": 150000,
+                  "draw_calls": 250, "texture_vram": 4194304,
+                  "stream_bytes": 4000000, "actors": 12, "lights": 0}
+        result = candidates_mod.apply_plan(
+            graph, {"id": "c901", "name": "cap", "max_refs": 1},
+            budget=budget)
+        removed = {cut["scope"]["ref"] for cut in result["cuts"]}
+        self.assertEqual(len(removed), 1)
+        self.assertNotIn("0x00001001", removed)
+        self.assertNotIn("0x00001002", removed)
+        self.assertIn("0x00001003", removed)
+
+    def test_candidate_metrics_are_labelled_predicted(self):
+        candidate = self._fixture_candidate()
+        self.assertEqual(candidate["evidence"]["stage"], "predicted")
+        self.assertFalse(candidate["evidence"]["built"])
+        self.assertFalse(candidate["evidence"]["metrics_measured"])
+        self.assertEqual(candidate["visual_error_kind"], "proxy")
+
     def _fixture_candidate(self):
         spec = next(item for item in candidates_mod.CANDIDATE_GRID
                     if item["id"] == "c002")

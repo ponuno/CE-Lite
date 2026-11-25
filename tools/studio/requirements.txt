@@ -1,0 +1,7 @@
+# Studio dependencies.
+# The deterministic core uses the standard library plus the shared niflod
+# requirements; the local UI uses the same FastAPI stack as locopt.
+fastapi>=0.110
+uvicorn>=0.29
+numpy>=1.26
+Pillow>=10.0

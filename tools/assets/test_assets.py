@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(
 import dds
 import f3m
 import nif
+import collision_policy
 from convert_textures import (dilate_rgb, image_has_alpha, resize_rgba,
                                select_format, target_size, write_tga)
 
@@ -490,6 +491,108 @@ class F3mTests(unittest.TestCase):
         self.assertEqual(len(data["meshes"][0].vertices), 3)
         self.assertEqual(data["meshes"][0].tangents, [])
         self.assertFalse(data["meshes"][0].alpha_test)
+
+
+class HavokCollisionLayerTest(unittest.TestCase):
+    """BUGS B-07: the body filter carries the Fallout 3/NV collision layer."""
+
+    def _body(self, data: bytes, size: int | None = None):
+        f = nif.NifFile.__new__(nif.NifFile)
+        f.data = data
+        f.blocks = []
+        return f, nif.Block("bhkRigidBody", 0, len(data) if size is None else size)
+
+    def test_reads_fo3_cinfo_filter_at_36(self):
+        data = bytearray(80)
+        data[4] = 1          # world-object filter (fallback)
+        data[36] = 15        # CInfo filter: FOL_NONCOLLIDABLE
+        body, block = self._body(bytes(data))
+        self.assertEqual(body._collision_layer(block), 15)
+
+    def test_falls_back_to_world_object_filter(self):
+        data = bytearray(32)   # too short for the CInfo filter at +36
+        data[4] = 9            # FOL_TREES
+        body, block = self._body(bytes(data), 32)
+        self.assertEqual(body._collision_layer(block), 9)
+
+    def test_non_collidable_contains_vegetation_layer(self):
+        self.assertIn(15, nif.NON_COLLIDING_LAYERS)
+        self.assertIn(42, nif.NON_COLLIDING_LAYERS)     # FOL_DROPPINGPICK
+        self.assertNotIn(1, nif.NON_COLLIDING_LAYERS)   # FOL_STATIC
+        self.assertNotIn(9, nif.NON_COLLIDING_LAYERS)   # FOL_TREES
+
+
+class CollisionRootStripTest(unittest.TestCase):
+    """A placed reference replaces the model root for meshes and colliders."""
+
+    class FakeBody(nif.NifFile):
+        def __init__(self, root, body):
+            self.data = bytearray(256)
+            self.blocks = [nif.Block("bhkCollisionObject", 0, 8),
+                           nif.Block("bhkRigidBody", 8, 200)]
+            struct.pack_into("<IHI", self.data, 0, 0, 1, 1)  # target/flags/body
+            struct.pack_into("<I", self.data, 8, 0)          # shape ref
+            self._root = root
+            self._body = body
+
+        def root_transform(self):
+            return "root", self._root
+
+        def _collision_layer(self, block):
+            return 1
+
+        def _body_transform(self, block):
+            return self._body
+
+        def _collect_shape(self, index, transform, out, visited, depth=0):
+            out.append(nif.CollisionShape("box", transform, dims=(1, 1, 1),
+                                          layer=1))
+
+    def _translation(self, x, y, z):
+        m = nif.identity()
+        m[0][3], m[1][3], m[2][3] = x, y, z
+        return m
+
+    def test_strip_root_removes_root_translation(self):
+        root = self._translation(10.0, 0.0, 0.0)
+        body = self._translation(10.0, 5.0, 0.0)
+        n = self.FakeBody(root, body)
+        raw = n.collision_shapes(strip_root=False)[0].transform
+        stripped = n.collision_shapes(strip_root=True)[0].transform
+        self.assertAlmostEqual(raw[0][3], 10.0)
+        self.assertAlmostEqual(raw[1][3], 5.0)
+        self.assertAlmostEqual(stripped[0][3], 0.0)
+        self.assertAlmostEqual(stripped[1][3], 5.0)
+
+    def test_identity_root_is_unchanged(self):
+        body = self._translation(3.0, 4.0, 5.0)
+        n = self.FakeBody(nif.identity(), body)
+        stripped = n.collision_shapes(strip_root=True)[0].transform
+        self.assertAlmostEqual(stripped[0][3], 3.0)
+        self.assertAlmostEqual(stripped[1][3], 4.0)
+        self.assertAlmostEqual(stripped[2][3], 5.0)
+
+
+class VegetationCollisionPolicyTest(unittest.TestCase):
+    """BUGS B-07: soft plants stay visual-only even on Static/Clutter layers."""
+
+    def test_plants_are_skipped(self):
+        for path in (
+            r"landscape\plants\NVBuffaloGourd.NIF",
+            r"landscape\trees\NVHoneyMesquite.NIF",
+            r"trees\nevada_agave\NV_nevadaagave04.NIF",
+            r"clutter\CreosoteBush\CreosoteBushLg.NIF",
+            r"clutter\vine\Vine01.NIF",
+        ):
+            self.assertTrue(collision_policy.is_vegetation_model(path), path)
+
+    def test_architecture_is_not_skipped(self):
+        for path in (
+            r"architecture\powerplant\PowerPlant01.NIF",
+            r"dungeons\NV_CraftsmanHomesInterior\NVCraftsmanRmWallExSmB.nif",
+            r"architecture\Goodsprings\SaloonSign.NIF",
+        ):
+            self.assertFalse(collision_policy.is_vegetation_model(path), path)
 
 
 if __name__ == "__main__":

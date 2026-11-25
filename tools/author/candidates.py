@@ -14,7 +14,7 @@ import os
 import time
 
 from .classify import SAFE_OPERATIONS
-from .regions import optimizer_constraints
+from .regions import optimizer_boxes, optimizer_constraints
 
 DEFAULT_LIMITS = {
     "max_candidates": 6,
@@ -61,7 +61,7 @@ def _score(metrics: dict, limits: dict, draw_calls: int) -> float:
     uv = float(metrics.get("uv_error") or 0.0)
     sil_limit = max(float(limits.get("max_silhouette_error") or 0.03), 1e-9)
     norm_limit = max(float(limits.get("max_normal_error") or 0.08), 1e-9)
-    uv_limit = max(float(limits.get("max_uv_error") or 0.001), 1e-9)
+    uv_limit = max(float(limits.get("max_uv_error") or 0.05), 1e-9)
     score = (
         RANK_WEIGHTS["triangle_reduction"] * max(0.0, min(1.0, reduction))
         + RANK_WEIGHTS["silhouette"] * max(
@@ -128,6 +128,7 @@ def generate_model_candidates(source_path: str, out_dir: str, policy: dict,
     max_runtime = float(limits["max_runtime_s"])
     max_bytes = int(limits["max_output_bytes"])
     protect = optimizer_constraints(regions or [])
+    protect_boxes = optimizer_boxes(regions or [])
     if profile.get("protect_regions"):
         protect = list(dict.fromkeys(
             protect + list(profile["protect_regions"])))
@@ -159,7 +160,8 @@ def generate_model_candidates(source_path: str, out_dir: str, policy: dict,
             os.makedirs(cdir, exist_ok=True)
             settings = settings_from_profile(
                 profile, float(ratio), float(scale),
-                protect_regions=protect)
+                protect_regions=protect,
+                protect_boxes=protect_boxes)
             simplified, stats = simplify_model(original, settings)
             metrics = metrics_report(original, simplified,
                                      settings=settings.to_dict())
@@ -223,6 +225,7 @@ def generate_model_candidates(source_path: str, out_dir: str, policy: dict,
                 "weight_scale": float(scale),
                 "settings": settings.to_dict(),
                 "protect_regions": list(protect),
+                "protect_boxes": [list(box) for box in protect_boxes],
                 "metrics": metrics,
                 "validation": validation,
                 "export": {
@@ -255,6 +258,7 @@ def generate_model_candidates(source_path: str, out_dir: str, policy: dict,
         "policy": policy.get("category"),
         "profile": profile.get("name"),
         "protect_regions": protect,
+        "protect_boxes": [list(box) for box in protect_boxes],
         "limits": {
             "max_candidates": max_candidates,
             "max_runtime_s": max_runtime,

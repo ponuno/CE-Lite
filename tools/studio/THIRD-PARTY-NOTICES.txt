@@ -1,0 +1,99 @@
+CELite Studio 0.1.0 — third-party notices
+==========================================
+
+This portable distribution bundles Python packages and their dependencies.
+The list below names the components and their upstream licenses.  It is a
+notice list, not a substitute for the full license texts shipped by the
+respective projects in their source distributions.
+
+Application and scientific stack
+--------------------------------
+Python 3.13                         Python Software Foundation License 2.0
+                                    https://docs.python.org/3/license.html
+NumPy                               BSD 3-Clause
+                                    https://numpy.org/doc/stable/license.html
+Pillow                              HPND (Pillow license)
+                                    https://python-pillow.org/
+FastAPI                             MIT
+                                    https://github.com/fastapi/fastapi
+Starlette                           BSD 3-Clause
+                                    https://github.com/encode/starlette
+Pydantic / pydantic-core            MIT
+                                    https://github.com/pydantic/pydantic
+Uvicorn                             BSD 3-Clause
+                                    https://github.com/encode/uvicorn
+AnyIO                               MIT
+                                    https://github.com/agronholm/anyio
+Sniffio                             MIT / Apache-2.0
+                                    https://github.com/python-trio/sniffio
+h11                                 MIT
+                                    https://github.com/python-hyper/h11
+Click                               BSD 3-Clause
+                                    https://github.com/pallets/click
+
+Desktop window and build tooling
+--------------------------------
+pywebview                           BSD 3-Clause
+                                    https://github.com/r0x0r/pywebview
+pythonnet                           MIT
+                                    https://github.com/pythonnet/pythonnet
+clr-loader                          MIT
+                                    https://github.com/pythonnet/clr-loader
+cffi                                MIT
+                                    https://cffi.readthedocs.io/
+pycparser                           BSD 3-Clause
+                                    https://github.com/eliben/pycparser
+Bottle (pywebview dependency)       MIT
+                                    https://bottlepy.org/
+proxy_tools                         MIT
+                                    https://github.com/sh4nks/proxy_tools
+typing_extensions                   Python Software Foundation License 2.0
+                                    https://github.com/python/typing_extensions
+
+Transitive packages observed in the onedir build
+------------------------------------------------
+charset-normalizer                  MIT
+                                    https://github.com/jawah/charset_normalizer
+MarkupSafe                          BSD 3-Clause
+                                    https://github.com/pallets/markupsafe
+psutil                              BSD 3-Clause
+                                    https://github.com/giampaolo/psutil
+PyYAML                              MIT
+                                    https://pyyaml.org/
+scikit-image                        BSD 3-Clause
+                                    https://scikit-image.org/
+tornado                             Apache License 2.0
+                                    https://www.tornadoweb.org/
+opentelemetry-api                   Apache License 2.0
+                                    https://opentelemetry.io/
+tzdata                              Apache License 2.0
+                                    https://github.com/python/tzdata
+zipp                                MIT
+                                    https://github.com/jaraco/zipp
+
+Build-only tools (not part of the user runtime)
+-----------------------------------------------
+PyInstaller                         GPL-2.0-or-later with the PyInstaller
+                                    bootloader exception
+                                    https://pyinstaller.org/en/stable/license.html
+pyinstaller-hooks-contrib           Apache License 2.0
+                                    https://github.com/pyinstaller/pyinstaller-hooks-contrib
+altgraph                            MIT
+                                    https://github.com/ronaldoussoren/altgraph
+pefile                              MIT
+                                    https://github.com/erocarrera/pefile
+pywin32-ctypes                      BSD 3-Clause
+                                    https://github.com/enthought/pywin32-ctypes
+
+Microsoft components
+--------------------
+Microsoft Edge WebView2 Runtime is an operating-system component supplied by
+Microsoft.  It is NOT included in this archive.  The application checks for it
+at startup and asks the user to install the official Evergreen Runtime from
+https://developer.microsoft.com/microsoft-edge/webview2/ when it is missing.
+The WebView2 loader assemblies bundled by pywebview are distributed under the
+Microsoft WebView2 SDK terms:
+https://learn.microsoft.com/microsoft-edge/webview2/
+
+No game assets, mod files, API keys or user projects are included in this
+archive.

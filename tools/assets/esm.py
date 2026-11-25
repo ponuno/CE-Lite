@@ -52,6 +52,13 @@ GROUP_CELL_VISIBLE = 10
 CELL_GROUP_TYPES = {GROUP_CELL_CHILDREN, GROUP_CELL_PERSISTENT,
                     GROUP_CELL_TEMPORARY, GROUP_CELL_VISIBLE}
 
+# Placed-actor references.  Fallout: New Vegas writes ACHR for actors that the
+# engine created from a template and ACRE for the ones placed directly in the
+# cell; exterior cells use ACRE almost exclusively (Goodsprings has three ACRE
+# and no ACHR).  Both carry the same NAME/DATA/XSCL subrecords, so the reader
+# treats them identically.
+ACTOR_REF_TYPES = (b"ACHR", b"ACRE")
+
 # Record types that can be the base object of a REFR and may carry a MODL.
 # Actors are indexed too so the converter can report "actor, skipped" rather
 # than "unknown form".
@@ -61,9 +68,23 @@ MODEL_RECORD_TYPES = {
     b"TREE", b"FLOR", b"GRAS", b"IDLM", b"MSTT", b"PWAT", b"SCOL", b"ADDN",
     b"CLUT", b"TXST", b"IMAD", b"LSCR", b"BPTD", b"COBJ", b"COMP", b"CCRD",
     b"CMNY", b"CHIP", b"MICN", b"MSET", b"EXPL", b"EFSH", b"REGN", b"WATR",
-    b"NAVI", b"TERM", b"TACT", b"CREA", b"NPC_",
+    b"NAVI", b"TERM", b"TACT", b"CREA", b"NPC_", b"LVLI", b"LVLN", b"LVLC",
+    # NPC_ appearance parts.  A hair, eye or head-part record is the only place
+    # the NIF path lives, so they have to be indexed like any other model.
+    b"HAIR", b"EYES", b"HDPT",
 }
+# Leveled lists.  A container's CNTO usually points at one of these, not at a
+# concrete item, so the converter has to expand them to know what a crate
+# actually holds.  LVLN does the same for people and LVLC for creatures: a
+# placed ACHR often points at a spawner CREA whose TPLT is a leveled list.
+LEVELED_RECORD_TYPES = {b"LVLI", b"LVLN", b"LVLC"}
 ACTOR_RECORD_TYPES = {b"CREA", b"NPC_"}
+# Records the player can pick up or that hold other records.  Their DATA
+# subrecord carries value/weight, and CONT/NPC_/CREA carry CNTO contents.
+ITEM_RECORD_TYPES = {
+    "WEAP", "ARMO", "AMMO", "ALCH", "MISC", "BOOK", "KEYM", "INGR", "NOTE",
+    "CLUT", "SLGM", "CHIP", "CMNY", "CCRD", "IMOD", "MSET", "MSTT",
+}
 WORLD_RECORD_TYPES = {b"WRLD"}
 LAND_RECORD_TYPES = {b"LAND"}
 LAND_TEXTURE_TYPES = {b"LTEX"}
@@ -78,6 +99,24 @@ CELL_SIZE = 4096.0          # Fallout 3/NV exterior cell size in game units
 
 class EsmError(Exception):
     pass
+
+
+def _localized_string(payload: bytes) -> str | None:
+    """Decode a FULL subrecord.
+
+    A non-localized master stores the text inline; a localized one stores a
+    4-byte string-table index.  The two are told apart by whether the payload
+    is printable ASCII ending in NUL, so a localized ESM simply yields None
+    instead of a garbage name.
+    """
+    if len(payload) < 2 or payload[-1] != 0:
+        return None
+    body = payload[:-1]
+    if not body:
+        return None
+    if any(byte < 0x20 or byte > 0x7E for byte in body):
+        return None
+    return body.decode("ascii")
 
 
 def _cstring(data: bytes) -> str:
@@ -129,21 +168,132 @@ def parse_subrecords(data: bytes) -> list[tuple[bytes, bytes]]:
     return out
 
 
+# ``DATA`` layout per item signature: ``(value_offset, weight_offset)``.
+# The offsets are not uniform -- a weapon puts its health between value and
+# weight, a book puts two flag bytes first, and ammo/alchemy records carry no
+# value or weight at all.  Reading ``<if`` at offset 0 for every signature
+# produced denormal weights (7e-44) and float bit patterns as cap values.
+ITEM_DATA_LAYOUT = {
+    "MISC": (0, 4),
+    "INGR": (0, 4),
+    "KEYM": (0, 4),
+    "SLGM": (0, 4),
+    "CMNY": (0, 4),
+    "CCRD": (0, 4),
+    "CHIP": (0, 4),
+    "WEAP": (0, 8),
+    "ARMO": (0, 8),
+    "CLOT": (0, 8),
+    "CLUT": (0, 8),
+    "BOOK": (2, 6),
+}
+
+
+def _read_data_subrecord(info: "FormInfo", payload: bytes) -> None:
+    """Decode the ``DATA`` subrecord for the record types that carry one.
+
+    ``LIGH`` DATA is 16 bytes of time/radius/colour/flags followed by the
+    falloff and FOV floats.  Item records use the per-signature offsets in
+    :data:`ITEM_DATA_LAYOUT`; signatures absent from that table (``AMMO``,
+    ``ALCH``, ``NOTE``) have no value or weight in ``DATA`` and keep the
+    defaults.  Anything shorter than the layout needs is ignored rather than
+    guessed at.
+    """
+    sig = info.signature
+    if sig == "LIGH" and len(payload) >= 16:
+        _time, radius, color, flags = struct.unpack_from("<IiIi", payload, 0)
+        info.light = {
+            "radius": int(radius),
+            "color": int(color) & 0xFFFFFFFF,
+            "flags": int(flags) & 0xFFFFFFFF,
+            "time": int(_time),
+        }
+        return
+    layout = ITEM_DATA_LAYOUT.get(sig)
+    if layout is None:
+        return
+    value_at, weight_at = layout
+    if len(payload) < weight_at + 4:
+        return
+    info.value = int(struct.unpack_from("<i", payload, value_at)[0])
+    info.weight = float(struct.unpack_from("<f", payload, weight_at)[0])
+
+
 class FormInfo:
-    __slots__ = ("signature", "form_id", "model", "edid", "bounds", "icon")
+    __slots__ = ("signature", "form_id", "model", "world_model", "edid",
+                 "full", "bounds", "icon", "items", "light", "value",
+                 "weight", "health", "flags", "entries", "chance_none",
+                 "template_id", "nifz", "biped", "hair_id", "hair_length",
+                 "eyes_id", "hair_color_id", "head_parts", "female", "parts")
 
     def __init__(self, signature: bytes, form_id: int):
         self.signature = signature.decode("ascii", "replace")
         self.form_id = form_id
+        # MODL for most records.  For ARMO this is the worn (biped) model and
+        # for WEAP the in-hand model; ``world_model`` is MOD2 / MOD4, the
+        # ground object the game shows for a loose item.
         self.model: str | None = None
+        self.world_model: str | None = None
+        # SCOL parts: (base FormID, x, y, z, rx, ry, rz, scale).
+        self.parts: list[tuple[int, float, float, float,
+                               float, float, float, float]] = []
         self.edid: str | None = None
+        # FULL: the in-game display name ("Varmint Rifle"), as opposed to the
+        # editor ID ("WeapNVVarmintRifle").  None in a localized ESM, where the
+        # subrecord holds a string-table index instead of the text.
+        self.full: str | None = None
         # OBND: (x1, y1, z1, x2, y2, z2) local object bounds.
         self.bounds: tuple[int, int, int, int, int, int] | None = None
         self.icon: str | None = None
+        # CNTO: [(base_form_id, count), ...] for CONT and NPC_/CREA records.
+        self.items: list[tuple[int, int]] = []
+        # LIGH DATA: {"radius", "color", "flags", "time"} or None.
+        self.light: dict | None = None
+        # DATA of an item record: value in caps, weight in pounds.
+        self.value: int = 0
+        self.weight: float = 0.0
+        # NPC_/CREA ACBS health, and the record flags word.
+        self.health: float = 0.0
+        self.flags: int = 0
+        # LVLI: [(level, form_id, count), ...] and the LVLD "chance none".
+        self.entries: list[tuple[int, int, int]] = []
+        self.chance_none: int = 0
+        # TPLT: the template record an NPC_/CREA inherits from.  For a leveled
+        # actor this points at an LVLN, which is how a placed "Powder Ganger"
+        # ends up with no FULL of its own.
+        self.template_id: int = 0
+        # NIFZ: the body meshes of a CREA, relative to the MODL's directory.
+        # A creature's MODL is only the skeleton; the visible body is here.
+        self.nifz: list[str] = []
+        # BMDT of an ARMO/CLOT: the biped slot mask.  Bit 2 is "upper body",
+        # bits 0/1/9/22-25 are headgear.  An actor's inventory lists the hat
+        # before the outfit, so this is what tells them apart.
+        self.biped: int = 0
+        # NPC_ appearance.  The record does not carry the meshes: HNAM points at
+        # a HAIR record, ENAM at an EYES record and each PNAM at an HDPT head
+        # part, and those are what name the NIF.  LNAM is the hair length as a
+        # float and HCLR the hair colour, which the runtime does not use yet.
+        self.hair_id: int = 0
+        self.hair_length: float = 0.0
+        self.eyes_id: int = 0
+        self.hair_color_id: int = 0
+        self.head_parts: list[int] = []
+        # ACBS bit 0.  The female body uses its own hand and eye meshes.
+        self.female: bool = False
 
     @property
     def is_actor(self) -> bool:
         return self.signature.encode("ascii") in ACTOR_RECORD_TYPES
+
+    @property
+    def render_model(self) -> str | None:
+        """Model a placed reference draws.
+
+        Loose ARMO/WEAP items show their world (ground) model: MOD2 for ARMO,
+        MOD4 for WEAP.  Everything else uses MODL.  A missing/blank world model
+        falls back to MODL, as the game does.
+        """
+        return self.world_model or self.model
 
     def __repr__(self) -> str:
         return (f"FormInfo({self.signature} 0x{self.form_id:08X}, "
@@ -171,9 +321,30 @@ class TeleportInfo:
                 f"{self.x:.1f},{self.y:.1f},{self.z:.1f})")
 
 
+class PrimitiveInfo:
+    """REFR.XPRM: editor primitive bounds, colour and type.
+
+    Layout (32 bytes): half extents x/y/z, RGBA, type u32 (1 box, 2 sphere,
+    3 portal box).  A reference with XPRM never draws its base model in game.
+    """
+
+    __slots__ = ("x", "y", "z", "r", "g", "b", "a", "kind")
+
+    def __init__(self, payload: bytes):
+        self.x, self.y, self.z, self.r, self.g, self.b, self.a = \
+            struct.unpack_from("<7f", payload, 0)
+        self.kind = struct.unpack_from("<I", payload, 28)[0]
+
+    def __repr__(self) -> str:
+        return (f"PrimitiveInfo(type={self.kind}, half=({self.x:.1f},"
+                f"{self.y:.1f},{self.z:.1f}))")
+
+
 class RefInfo:
     __slots__ = ("signature", "form_id", "base_id", "cell_id", "flags", "data",
-                 "scale", "x", "y", "z", "rx", "ry", "rz", "teleport")
+                 "scale", "x", "y", "z", "rx", "ry", "rz", "teleport",
+                 "enable_parent", "enable_parent_flags", "deleted", "primitive",
+                 "collision_layer")
 
     def __init__(self, signature: bytes, form_id: int, base_id: int,
                  cell_id: int, flags: int, data: bytes, scale: float):
@@ -187,6 +358,17 @@ class RefInfo:
         self.x = self.y = self.z = 0.0
         self.rx = self.ry = self.rz = 0.0
         self.teleport: TeleportInfo | None = None
+        # XESP: the reference's enable parent and its "opposite state" bit.
+        # Without this a reference that the game starts disabled was rendered
+        # (and collided) unconditionally.
+        self.enable_parent: int | None = None
+        self.enable_parent_flags = 0
+        # Header flags: 0x20 deleted.  It is not a visible object at any time.
+        self.deleted = bool(flags & 0x20)
+        # REFR.XPRM editor primitive (trigger, room/portal, CollisionMarker).
+        self.primitive: PrimitiveInfo | None = None
+        # REFR.XTRI collision layer, when stored.
+        self.collision_layer: int | None = None
         if len(data) >= 24:
             self.x, self.y, self.z, self.rx, self.ry, self.rz = struct.unpack_from(
                 "<6f", data, 0)
@@ -388,8 +570,43 @@ class EsmFile:
                 raise EsmError(f"{self.path}: file is too short")
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 self._scan_range(mm, 0, size, None, top=True)
+        self._assign_actors_to_grid()
         self._resolve_land_textures()
         self._resolve_default_water()
+
+    def _assign_actors_to_grid(self) -> None:
+        """Moves actors that stand outside their cell's grid into the right one.
+
+        Fallout: New Vegas keeps every world-persistent actor in a single
+        pseudo-cell (0x000846EA in the base game) whatever its position, so
+        Goodsprings' Easy Pete is filed under grid 0,0.  The runtime streams
+        cells by grid, so an actor has to live in the cell that contains it.
+        Interior cells have no grid and are left alone.
+        """
+        exterior: dict[tuple[int, int, int], CellInfo] = {}
+        for cell in self.cells_by_id.values():
+            if cell.grid_x is None or cell.grid_y is None:
+                continue
+            # Grids repeat across worldspaces, so the world is part of the key.
+            exterior.setdefault((cell.world_id or 0, cell.grid_x, cell.grid_y),
+                                cell)
+        if not exterior:
+            return
+        for cell in list(self.cells_by_id.values()):
+            if cell.grid_x is None or not cell.actors:
+                continue
+            keep: list[RefInfo] = []
+            for ref in cell.actors:
+                grid = (int(ref.x // CELL_SIZE), int(ref.y // CELL_SIZE))
+                target = exterior.get((cell.world_id or 0, grid[0], grid[1]))
+                if grid == (cell.grid_x, cell.grid_y) or target is None:
+                    keep.append(ref)
+                    continue
+                target.actors.append(ref)
+                target.achr_count += 1
+            if len(keep) != len(cell.actors):
+                cell.actors = keep
+                cell.achr_count = len(keep)
 
     def _scan_range(self, buf, start: int, end: int, cell_id: int | None,
                     top: bool = False, world_id: int | None = None) -> None:
@@ -425,7 +642,7 @@ class EsmFile:
                 return
             if top and form_id == 0 and sig == b"TES4":
                 self.header_flags = flags
-            if (sig in (b"CELL", b"REFR", b"ACHR")
+            if (sig in (b"CELL", b"REFR") or sig in ACTOR_REF_TYPES
                     or sig in MODEL_RECORD_TYPES or sig in WORLD_RECORD_TYPES
                     or sig in LAND_RECORD_TYPES or sig in LAND_TEXTURE_TYPES
                     or sig in TEXTURE_SET_TYPES):
@@ -441,7 +658,7 @@ class EsmFile:
                     continue
                 if sig == b"CELL":
                     self._handle_cell(form_id, data, world_id)
-                elif sig in (b"REFR", b"ACHR"):
+                elif sig in (b"REFR",) + ACTOR_REF_TYPES:
                     self._handle_ref(sig, form_id, flags, data, cell_id)
                 elif sig == b"WRLD":
                     self._handle_world(form_id, data)
@@ -541,6 +758,10 @@ class EsmFile:
         data_rec = b""
         scale = 1.0
         teleport = None
+        enable_parent = None
+        enable_parent_flags = 0
+        primitive = None
+        collision_layer = None
         for stype, payload in parse_subrecords(data):
             if stype == b"NAME" and len(payload) >= 4:
                 base_id = _u32(payload, 0)
@@ -548,6 +769,13 @@ class EsmFile:
                 data_rec = payload
             elif stype == b"XSCL" and len(payload) >= 4:
                 scale = struct.unpack_from("<f", payload, 0)[0]
+            elif stype == b"XESP" and len(payload) >= 8:
+                enable_parent = _u32(payload, 0)
+                enable_parent_flags = _u32(payload, 4)
+            elif stype == b"XPRM" and len(payload) >= 32:
+                primitive = PrimitiveInfo(payload)
+            elif stype == b"XTRI" and len(payload) >= 4:
+                collision_layer = payload[0]
             elif stype == b"XTEL" and len(payload) >= 28:
                 # formID, position, rotation (Z-up, radians), flags.  Vanilla
                 # FalloutNV.esm writes 32 bytes; older tools sometimes omit
@@ -558,8 +786,12 @@ class EsmFile:
                 teleport = TeleportInfo(dest, x, y, z, rx, ry, rz, tel_flags)
         ref = RefInfo(sig, form_id, base_id, cell_id or 0, flags, data_rec, scale)
         ref.teleport = teleport
+        ref.enable_parent = enable_parent
+        ref.enable_parent_flags = enable_parent_flags
+        ref.primitive = primitive
+        ref.collision_layer = collision_layer
         self.refs_by_id[form_id] = ref
-        if sig == b"ACHR":
+        if sig in ACTOR_REF_TYPES:
             cell = self.cells_by_id.get(cell_id or 0)
             if cell is not None:
                 cell.achr_count += 1
@@ -686,17 +918,73 @@ class EsmFile:
         if form_id == 0:
             return
         info = FormInfo(sig, form_id)
+        scol_base = 0
         for stype, payload in parse_subrecords(data):
             if stype == b"EDID":
                 info.edid = _cstring(payload)
+            elif stype == b"FULL":
+                text = _localized_string(payload)
+                if text:
+                    info.full = text
             elif stype == b"MODL":
                 info.model = _cstring(payload)
+            elif stype == b"MOD2" and sig == b"ARMO":
+                info.world_model = _cstring(payload)
+            elif stype == b"MOD4" and sig == b"WEAP":
+                info.world_model = _cstring(payload)
             elif stype in (b"MOD2", b"MOD3", b"MOD4") and not info.model:
+                # Legacy fallback for records whose only model is a variant.
                 info.model = _cstring(payload)
+            elif stype == b"ONAM" and sig == b"SCOL" and len(payload) >= 4:
+                scol_base = _u32(payload, 0)
+            elif stype == b"DATA" and sig == b"SCOL":
+                # SCOL.DATA is a repeating 28-byte part: position, rotation
+                # (radians) and uniform scale.  ONAM names the part's base.
+                for p in range(0, len(payload) - 27, 28):
+                    values = struct.unpack_from("<7f", payload, p)
+                    info.parts.append((scol_base, *values))
             elif stype == b"OBND" and len(payload) >= 12:
                 info.bounds = struct.unpack_from("<6h", payload, 0)
             elif stype == b"ICON":
                 info.icon = _cstring(payload)
+            elif stype == b"CNTO" and len(payload) >= 8:
+                item_id, count = struct.unpack_from("<Ii", payload, 0)
+                if item_id and count > 0:
+                    info.items.append((item_id, count))
+            elif stype == b"DATA":
+                _read_data_subrecord(info, payload)
+            elif stype == b"LVLD" and payload:
+                info.chance_none = payload[0]
+            elif stype == b"LVLF" and payload:
+                info.flags = payload[0]
+            elif stype == b"LVLO" and len(payload) >= 12:
+                level, _unused, entry_id, count, _unused2 = \
+                    struct.unpack_from("<hhIhh", payload, 0)
+                if entry_id and count > 0:
+                    info.entries.append((int(level), int(entry_id),
+                                         int(count)))
+            elif stype == b"NIFZ":
+                text = _cstring(payload)
+                if text:
+                    info.nifz.append(text)
+            elif stype == b"TPLT" and len(payload) >= 4:
+                info.template_id = _u32(payload, 0)
+            elif stype == b"BMDT" and len(payload) >= 4:
+                info.biped = _u32(payload, 0)
+            elif stype == b"HNAM" and len(payload) >= 4:
+                info.hair_id = _u32(payload, 0)
+            elif stype == b"LNAM" and len(payload) >= 4:
+                info.hair_length = struct.unpack_from("<f", payload, 0)[0]
+            elif stype == b"ENAM" and len(payload) >= 4:
+                info.eyes_id = _u32(payload, 0)
+            elif stype == b"HCLR" and len(payload) >= 4:
+                info.hair_color_id = _u32(payload, 0)
+            elif stype == b"PNAM" and len(payload) >= 4:
+                part = _u32(payload, 0)
+                if part:
+                    info.head_parts.append(part)
+            elif stype == b"ACBS" and len(payload) >= 4:
+                info.female = bool(_u32(payload, 0) & 0x00000001)
         self.forms[form_id] = info
 
     # ---- public API -----------------------------------------------------
@@ -708,6 +996,36 @@ class EsmFile:
         return [c for c in self.cells_by_id.values()
                 if not c.is_interior and c.has_grid
                 and (world_id is None or c.world_id == world_id)]
+
+    def exterior_cell_at(self, world_id: int | None, gx: int, gy: int):
+        """The exterior cell whose ``XCLC`` grid is ``(gx, gy)``.
+
+        A REFR's owning cell is not always the cell the object stands in:
+        Fallout: New Vegas files persistent references (doors, quest actors,
+        some markers) in the worldspace's persistent pseudo-cell, whose group
+        label is not a grid cell at all.  Resolving a teleport destination by
+        the *position* of the target reference is therefore the only correct
+        way to find the cell the player lands in.  The grid index is built once
+        and cached; interiors have no grid and never match.
+        """
+        index = getattr(self, "_exterior_grid_index", None)
+        if index is None:
+            index = {}
+            for cell in self.cells_by_id.values():
+                if cell.is_interior or not cell.has_grid:
+                    continue
+                index[(cell.world_id or 0, cell.grid_x, cell.grid_y)] = cell
+            self._exterior_grid_index = index
+        return index.get((world_id or 0, gx, gy))
+
+    def grid_cell_of_ref(self, ref: RefInfo) -> CellInfo | None:
+        """The exterior cell containing ``ref``'s position, if it has one."""
+        cell = self.cell_of_ref(ref)
+        if cell is None or cell.is_interior:
+            return cell
+        gx = int(ref.x // CELL_SIZE)
+        gy = int(ref.y // CELL_SIZE)
+        return self.exterior_cell_at(cell.world_id, gx, gy)
 
     def world_by_edid(self, edid: str) -> int | None:
         return self.worlds_by_edid.get(edid.lower())
@@ -721,11 +1039,16 @@ class EsmFile:
         return world_id if world_id in self.worlds else None
 
     def cells_near(self, x: float, y: float, radius: float,
-                   world_id: int | None = None) -> list[CellInfo]:
+                   world_id: int | None = None,
+                   exterior_only: bool = True) -> list[CellInfo]:
         """Exterior cells whose 4096-unit square intersects the circle.
 
         The result is sorted by distance from the point to the cell centre.
+        ``exterior_only`` is accepted for callers that pass it explicitly
+        (tools/locopt does); interiors have no grid, so they never match here
+        either way.
         """
+        del exterior_only
         result = []
         for cell in self.exterior_cells(world_id):
             x0, y0, x1, y1 = cell.bounds()

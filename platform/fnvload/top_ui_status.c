@@ -1,14 +1,15 @@
 /* Top-screen status in the New Vegas HUD layout.
  *
- * HP and AP sit in the two bottom corners with the compass strip between
- * them; ammo and the equipped weapon live above the AP bar.  Location names
- * only appear as a short "DISCOVERED" banner, as in the original HUD. */
+ * The compass strip runs along the top edge; HP and AP sit in the two bottom
+ * corners and ammo and the equipped weapon live above the AP bar.  Location
+ * names only appear as a short "DISCOVERED" banner, as in the original HUD. */
 
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 
 #include "top_ui_status.h"
+#include "top_ui_fps.h"
 #include "top_ui_text.h"
 #include "top_ui_draw.h"
 #include "top_ui_assets.h"
@@ -154,13 +155,15 @@ void top_status_draw(const TopUiSnapshot* snap, const TopUiTheme* th,
     draw_vitals(snap, th);
 
     heading = snap->camera_yaw / (float)(2.0 * 3.14159265358979323846);
-    top_ui_assets_draw_compass(200.0f, 218.0f, 112.0f, 16.0f, heading);
+    top_ui_assets_draw_compass(200.0f, 4.0f, 112.0f, 16.0f, heading);
 
     if (snap->crouched)
     {
-        top_ui_assets_draw_icon(UI_ICON_STEALTH_EYE, 174.0f, 6.0f, 12.0f,
+        /* Step past the frame-rate readout in the corner. */
+        float x = TOP_UI_FPS_X + TOP_UI_FPS_W;
+        top_ui_assets_draw_icon(UI_ICON_STEALTH_EYE, x, 6.0f, 12.0f,
                                 12.0f, th->text_dim);
-        top_ui_text_draw("HIDDEN", 190.0f, 7.0f, 1, th->text_dim);
+        top_ui_text_draw("HIDDEN", x + 16.0f, 7.0f, 1, th->text_dim);
     }
 
     draw_discovery(snap, th, frame);

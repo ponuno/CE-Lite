@@ -81,7 +81,7 @@ def _limits(profile: dict) -> ValidationLimits:
         max_silhouette_error=float(
             validation.get("max_silhouette_error", 0.03)),
         max_normal_error=float(validation.get("max_normal_error", 0.08)),
-        max_uv_error=float(validation.get("max_uv_error", 0.001)),
+        max_uv_error=float(validation.get("max_uv_error", 0.05)),
         max_material_changes=int(
             validation.get("max_material_changes", 0)),
         max_bbox_error=float(validation.get("max_bbox_error", 0.005)),

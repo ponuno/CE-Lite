@@ -31,6 +31,13 @@ extern "C" {
  * at 30 FPS, which is long enough to catch a streaming hitch without hiding
  * it behind a long average. */
 #define PERF_REPORT_RING 256
+/* Minimum buffer a caller must pass to perf_report_format().  The line has
+ * outgrown its buffer three times; the host suite asserts the full line fits
+ * here, so a new field that overflows it fails the build instead of silently
+ * dropping every perf line from the log.  The third growth was world_tris and
+ * fallback, which pushed a line with five 64-character identity fields past
+ * 1024. */
+#define PERF_REPORT_LINE_MAX 1280
 
 /* Optimization profiles are the same names the asset recipes use, so a
  * runtime log and a recipe pack can be compared without a translation table. */
@@ -48,7 +55,25 @@ typedef struct PerfFrameSample
 {
     float frame_ms;
     float update_ms;        /* CPU: world/streaming/physics/UI update */
-    float draw_ms;          /* CPU: draw preparation and submission */
+    float draw_ms;          /* whole draw block, including the GPU sync wait */
+    /* Pure CPU submission: from the first draw command to C3D_FrameEnd().
+     * ``draw_ms`` starts before C3D_FrameBegin(C3D_FRAME_SYNCDRAW), which
+     * blocks until the previous frame's GPU work retires, so it tracks
+     * gpu_ms and cannot be used to price a draw call.  This one can. */
+    float submit_ms;
+    /* CPU time inside stream_draw(): the cell passes, the per-mesh culling
+     * loop and the draw calls.  The rest of submit_ms is sky, billboards,
+     * actors and the top-screen HUD. */
+    float world_ms;
+    float actors_ms;        /* submit_characters(): the actor draw calls */
+    /* prepare_characters(): cull, pose, skin and upload, run before
+     * C3D_FrameBegin so it overlaps the previous frame's GPU work.  It is
+     * therefore outside submit_ms and has to be priced separately. */
+    float prepare_ms;
+    float hud_ms;           /* top_ui_draw() */
+    int characters;         /* actors posed and drawn this frame */
+    int char_verts;         /* vertices uploaded to the actor arena */
+    int char_skinned;       /* vertices that actually went through skinning */
     float gpu_ms;           /* C3D_GetDrawingTime() */
     float gpu_proc_ms;      /* C3D_GetProcessingTime() */
     float physics_ms;       /* physics_world_step() */
@@ -56,8 +81,15 @@ typedef struct PerfFrameSample
     float ui_draw_ms;       /* Pip-Boy + top-screen draw */
     int draws;
     int triangles;
+    /* World cell geometry only.  ``triangles`` also carries characters and
+     * billboards, so a mesh LOD win has to be read off this field. */
+    int world_triangles;
+    /* Passes that re-culled inline instead of using the prepared draw list. */
+    int fallback;
     int meshes;
     int culled;
+    int occl_culled;        /* meshes rejected by the occlusion buffer */
+    int occl_tris;          /* triangles rasterised into that buffer */
     int state_changes;      /* material-key transitions actually emitted */
     /* What the same frame would have cost in submission order.  The pair is
      * the sorting measurement: the win is the difference, not a prediction. */
@@ -95,6 +127,14 @@ typedef struct PerfWindow
     float fps_1pct_low;
     float avg_update_ms;
     float avg_draw_ms;
+    float avg_submit_ms;
+    float avg_world_ms;
+    float avg_actors_ms;
+    float avg_prepare_ms;
+    float avg_hud_ms;
+    float avg_characters;
+    float avg_char_verts;
+    float avg_char_skinned;
     float avg_gpu_ms;
     float avg_gpu_proc_ms;
     float avg_physics_ms;
@@ -102,8 +142,12 @@ typedef struct PerfWindow
     float avg_ui_draw_ms;
     float avg_draws;
     float avg_triangles;
+    float avg_world_triangles;
+    float avg_fallback;
     float avg_meshes;
     float avg_culled;
+    float avg_occl_culled;
+    float avg_occl_tris;
     float avg_state_changes;
     float avg_state_changes_unsorted;
     float avg_tev_updates;
@@ -129,6 +173,14 @@ typedef struct PerfReport
     double sum_frame_ms;
     double sum_update_ms;
     double sum_draw_ms;
+    double sum_submit_ms;
+    double sum_world_ms;
+    double sum_actors_ms;
+    double sum_prepare_ms;
+    double sum_hud_ms;
+    double sum_characters;
+    double sum_char_verts;
+    double sum_char_skinned;
     double sum_gpu_ms;
     double sum_gpu_proc_ms;
     double sum_physics_ms;
@@ -136,8 +188,12 @@ typedef struct PerfReport
     double sum_ui_draw_ms;
     double sum_draws;
     double sum_triangles;
+    double sum_world_triangles;
+    double sum_fallback;
     double sum_meshes;
     double sum_culled;
+    double sum_occl_culled;
+    double sum_occl_tris;
     double sum_state_changes;
     double sum_state_changes_unsorted;
     double sum_tev_updates;

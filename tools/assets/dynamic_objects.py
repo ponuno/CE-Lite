@@ -33,8 +33,13 @@ MOVABLE_SIGNATURES = frozenset({
     "ARMO",   # armor pieces
     "CLOT",   # clothing
     "SLGM",   # soul gems
-    "ACTI",   # activators that are small props
 })
+
+# ACTI is deliberately absent.  Fallout uses it for plants, signs, terminals
+# and scripted activators; treating every ACTI as a rigid body turned the
+# Goodsprings agave/cactus into 250 kg dynamic props.  A small activator that
+# really should move needs an explicit override in the caller, not a class
+# whitelist.
 
 # Material classes.  Index 0 is the fallback.
 MATERIAL_DEFAULT = 0
@@ -49,11 +54,15 @@ MATERIAL_ORGANIC = 7
 # density: kg per cubic world unit (1 unit ~ 1.43 cm).
 # friction/restitution: 0..1, fed straight into the solver.
 MATERIALS = {
-    MATERIAL_DEFAULT: (0.010, 0.60, 0.10),
+    # Default covers MISC clutter: cans, bottles, tools.  The collision box is
+    # a solid volume, while a bottle is a thin hollow shell, so the solid-glass
+    # density made a 29-unit bottle weigh ~20 kg.  0.003 gives ~6 kg, which
+    # still resists a body push but reacts to a bullet.
+    MATERIAL_DEFAULT: (0.003, 0.60, 0.10),
     MATERIAL_METAL: (0.020, 0.45, 0.35),
     MATERIAL_WOOD: (0.008, 0.60, 0.15),
     MATERIAL_PLASTIC: (0.006, 0.50, 0.40),
-    MATERIAL_GLASS: (0.015, 0.35, 0.25),
+    MATERIAL_GLASS: (0.005, 0.35, 0.25),
     MATERIAL_STONE: (0.030, 0.75, 0.05),
     MATERIAL_FABRIC: (0.003, 0.85, 0.02),
     MATERIAL_ORGANIC: (0.005, 0.70, 0.05),
@@ -205,19 +214,29 @@ def mass_for(half_extents, density: float) -> float:
     return min(max(mass, MIN_MASS), MAX_MASS)
 
 
+def is_dynamic_form(form, shapes) -> bool:
+    """True when ``form`` + its collision shapes can become a dynamic body.
+
+    This is the single predicate the converter uses for both the G5M record and
+    the visual/static-duplicate decision.  Keeping it here means a reference
+    cannot be dynamic in the game data but static in the render batch.
+    """
+    if form is None or form.signature not in MOVABLE_SIGNATURES:
+        return False
+    if getattr(form, "is_actor", False):
+        return False
+    return pick_body_shape(shapes) is not None
+
+
 def build_dynamic(ref, form, shapes, ref_matrix, persistent: bool = False):
     """Build one ``GameDynamic`` for a placed reference, or ``None``.
 
     ``ref_matrix`` is ``convert_cell.ref_matrix(ref)``; it is passed in so this
     module does not depend on the converter.
     """
-    if form is None or form.signature not in MOVABLE_SIGNATURES:
-        return None
-    if getattr(form, "is_actor", False):
+    if not is_dynamic_form(form, shapes):
         return None
     shape = pick_body_shape(shapes)
-    if shape is None:
-        return None
     world_m = _mat_mul(ref_matrix, shape.transform)
     position, rotation, half = box_body(world_m, shape.dims)
     material = material_for(form.signature)

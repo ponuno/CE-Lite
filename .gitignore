@@ -12,6 +12,15 @@ tools/niflod/variants/*
 /build/
 .ce-convert-cache/
 
+# portable studio builds
+/dist/
+
+# studio local project state (portable project.json is committed by choice)
+studio.sqlite
+studio.sqlite-*
+project.local.json
+.studio.lock
+
 # fnvload 3DS build outputs
 platform/fnvload/build/
 platform/fnvload/*.3dsx

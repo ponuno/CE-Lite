@@ -1,0 +1,6 @@
+# Build-only and desktop-window dependencies, pinned for reproducible builds.
+# Runtime application dependencies are listed in requirements.txt.
+# WebView2 itself is an operating-system component and is not redistributed.
+pywebview==6.1
+pythonnet==3.0.5
+pyinstaller==6.16.0

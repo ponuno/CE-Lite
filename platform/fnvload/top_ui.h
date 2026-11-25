@@ -33,6 +33,10 @@ void top_ui_update(float dt, u32 frame);
 void top_ui_draw(void);
 /* Fade/loading frame used while a world transition reloads. */
 void top_ui_draw_transition(u32 frame);
+/* Full loading screen: title, real progress bar, status line and a rotating
+ * tip.  ``progress`` is 0..1; ``frame`` drives the sweep and the tip. */
+void top_ui_draw_loading(const char* title, const char* status, float progress,
+                         u32 frame);
 
 void top_ui_notify(const char* text, u32 color, u32 frames);
 void top_ui_damage(int amount, float world_angle, bool critical,

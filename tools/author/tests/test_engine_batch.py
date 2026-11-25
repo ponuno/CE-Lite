@@ -110,7 +110,12 @@ class EngineTests(unittest.TestCase):
             "decision": "select_candidate",
             "candidate_id": candidate_id,
             "classification": "clutter",
-            "protected_regions": ["outer_silhouette", "thin_parts"],
+            "protected_regions": [
+                "outer_silhouette", "thin_parts",
+                {"type": "bbox", "name": "hard_edges", "space": "model",
+                 "bbox": [1.0, 2.0, 3.0, 4.0], "confidence": 0.9,
+                 "source": "ai", "requires_review": True},
+            ],
             "parameters": {"target_ratio": 0.6},
             "confidence": 0.9,
             "reasoning_summary": "silhouette preserved",
@@ -129,6 +134,8 @@ class EngineTests(unittest.TestCase):
                       {region["name"] for region in result["regions"]})
         self.assertIn("thin_parts",
                       set(result["candidate"]["settings"]["protect_regions"]))
+        self.assertIn([1.0, 2.0, 3.0, 4.0],
+                      result["candidate"]["settings"]["protect_boxes"])
         self.assertTrue(result["recipe"])
         with open(session.recipe_path(asset_id), "r", encoding="utf-8") as fh:
             written = json.load(fh)
@@ -181,6 +188,25 @@ class EngineTests(unittest.TestCase):
         self.assertIn("validation passed", page)
         self.assertIn("human review pending", page)
         self.assertIn("Validation passed is not approval", page)
+        self.assertIn("skinned inspection: supported", page)
+        self.assertIn("deformation-preserving simplification: not verified",
+                      page)
+
+    def test_review_page_shows_preserved_unsupported_asset(self):
+        session = self._session("review-skinned")
+        source = os.path.join(self.root, "skinned", "character.nif")
+        job = session.add_asset(source)
+        result = run_asset(session, job["asset_id"], no_ai=True)
+        self.assertEqual(result["status"], "preserved")
+        report = build_review(session)
+        with open(report["index"], "r", encoding="utf-8") as handle:
+            page = handle.read()
+        self.assertIn("Asset preserved without optimization", page)
+        self.assertIn("No recipe approval is needed", page)
+        self.assertIn("deformation-preserving simplification: not verified",
+                      page)
+        self.assertFalse(report["capabilities"]
+                         ["deformation_preserving_simplification"]["supported"])
 
 
 if __name__ == "__main__":

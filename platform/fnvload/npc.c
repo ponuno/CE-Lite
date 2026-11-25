@@ -61,6 +61,21 @@ static Npc* find_npc(NpcWorld* world, u32 form_id)
     return NULL;
 }
 
+/* Rebuild the body-part capsules from the actor's current position, facing and
+ * dimensions.  Cheap enough to run for every actor every frame: seven capsules
+ * of two points each. */
+static void refresh_hitbox(Npc* npc)
+{
+    if (!npc)
+        return;
+    if (npc->flags & NPC_FLAG_HUMANOID)
+        hitbox_humanoid(&npc->hitbox, npc->pos, npc->yaw, npc->height,
+                        npc->radius);
+    else
+        hitbox_creature(&npc->hitbox, npc->pos, npc->yaw, npc->height,
+                        npc->radius);
+}
+
 static void init_npc(Npc* npc, const NpcSpawnDesc* desc)
 {
     memset(npc, 0, sizeof *npc);
@@ -87,6 +102,7 @@ static void init_npc(Npc* npc, const NpcSpawnDesc* desc)
     npc->rng = (desc->form_id * 2654435761u) | 1u;
     npc->wander_timer = 1.0f + (float)(next_random(&npc->rng) % 300u) / 100.0f;
     copy_name(npc->name, desc->name);
+    refresh_hitbox(npc);
 }
 
 int npc_world_spawn(NpcWorld* world, const NpcSpawnDesc* descs, int count)
@@ -117,8 +133,15 @@ int npc_world_spawn(NpcWorld* world, const NpcSpawnDesc* descs, int count)
 
 static void move_along(Npc* npc, float angle, float speed, float dt)
 {
-    npc->pos[0] += cosf(angle) * speed * dt;
-    npc->pos[1] += sinf(angle) * speed * dt;
+    float step = speed * dt;
+    npc->pos[0] += cosf(angle) * step;
+    npc->pos[1] += sinf(angle) * step;
+    /* One bob per NPC_BOB_STRIDE units travelled, so the cycle follows the
+     * actual speed instead of the frame rate. */
+    npc->bob_phase += step * (NPC_TWO_PI / NPC_BOB_STRIDE);
+    if (npc->bob_phase > NPC_TWO_PI)
+        npc->bob_phase -= NPC_TWO_PI;
+    npc->gait = clampf(speed / NPC_HOSTILE_SPEED, 0.0f, 1.0f);
 }
 
 static void wander(Npc* npc, float dt)
@@ -144,32 +167,108 @@ static void wander(Npc* npc, float dt)
     npc->yaw = npc->wander_angle;
 }
 
-void npc_world_update(NpcWorld* world, float dt, const float player_pos[3],
-                      float player_yaw, bool paused)
+/* Damage one strike of this actor deals. */
+static float attack_damage(const Npc* npc)
 {
-    int i;
+    float scale = npc->max_health > 0.0f
+                ? npc->max_health / NPC_DEFAULT_HEALTH : 1.0f;
+    return clampf(NPC_ATTACK_DAMAGE * scale, NPC_ATTACK_DAMAGE_MIN,
+                  NPC_ATTACK_DAMAGE_MAX);
+}
+
+/* Melee state machine for one hostile actor.  Returns true when a strike
+ * lands this step. */
+static bool update_attack(Npc* npc, float dist, float dt)
+{
+    if (dist > NPC_ATTACK_RANGE)
+    {
+        /* Out of reach: cancel a wind-up that has not landed yet and keep the
+         * next strike close, so closing in is followed by a hit rather than a
+         * full interval of standing still. */
+        npc->attacking = false;
+        npc->windup = 0.0f;
+        if (npc->attack_timer > 0.3f)
+            npc->attack_timer = 0.3f;
+        return false;
+    }
+    if (npc->attacking)
+    {
+        npc->windup -= dt;
+        if (npc->windup > 0.0f)
+            return false;
+        npc->attacking = false;
+        npc->windup = 0.0f;
+        npc->attack_timer = NPC_ATTACK_INTERVAL;
+        return true;
+    }
+    npc->attack_timer -= dt;
+    if (npc->attack_timer <= 0.0f)
+    {
+        npc->attacking = true;
+        npc->windup = NPC_ATTACK_WINDUP;
+    }
+    return false;
+}
+
+int npc_world_update(NpcWorld* world, float dt, const float player_pos[3],
+                     float player_yaw, bool paused,
+                     NpcAttackEvent* events, int capacity)
+{
+    int i, written = 0;
     (void)player_yaw;
     if (!world || paused || dt <= 0.0f)
-        return;
+        return 0;
     dt = clampf(dt, 0.0f, NPC_MAX_DT);
     for (i = 0; i < world->count; ++i)
     {
         Npc* npc = &world->npcs[i];
         float dx, dy, dist;
-        if (npc->dead)
-            continue;
-        dx = player_pos[0] - npc->pos[0];
-        dy = player_pos[1] - npc->pos[1];
-        dist = sqrtf(dx * dx + dy * dy);
-        if (dist < NPC_NOTICE_RADIUS)
+        /* Cleared here and set again by move_along(), so an actor that stopped
+         * this frame falls back to the idle pose. */
+        npc->gait = 0.0f;
+        if (!npc->dead)
         {
-            npc->yaw = atan2f(dy, dx);
-            if ((npc->flags & NPC_FLAG_HOSTILE) && dist > NPC_APPROACH_DISTANCE)
-                move_along(npc, npc->yaw, NPC_HOSTILE_SPEED, dt);
-            continue;
+            dx = player_pos[0] - npc->pos[0];
+            dy = player_pos[1] - npc->pos[1];
+            dist = sqrtf(dx * dx + dy * dy);
+            if (dist < NPC_NOTICE_RADIUS)
+            {
+                npc->yaw = atan2f(dy, dx);
+                if (npc->flags & NPC_FLAG_HOSTILE)
+                {
+                    bool landed = update_attack(npc, dist, dt);
+                    /* NPC_APPROACH_DISTANCE is inside NPC_ATTACK_RANGE, so an
+                     * actor that walked up is always close enough to strike. */
+                    if (dist > NPC_APPROACH_DISTANCE)
+                        move_along(npc, npc->yaw, NPC_HOSTILE_SPEED, dt);
+                    if (landed && events && written < capacity)
+                    {
+                        NpcAttackEvent* ev = &events[written++];
+                        memset(ev, 0, sizeof *ev);
+                        ev->form_id = npc->form_id;
+                        ev->base_form_id = npc->base_form_id;
+                        ev->damage = attack_damage(npc);
+                        ev->from[0] = npc->pos[0];
+                        ev->from[1] = npc->pos[1];
+                        ev->from[2] = npc->pos[2];
+                        copy_name(ev->name, npc->name);
+                    }
+                }
+            }
+            else
+            {
+                /* Out of notice range: drop any pending strike so an actor that
+                 * the player left behind does not hit on return. */
+                npc->attacking = false;
+                npc->windup = 0.0f;
+                npc->attack_timer = 0.0f;
+                wander(npc, dt);
+            }
         }
-        wander(npc, dt);
+        /* After the move, so the capsules sit where the actor now stands. */
+        refresh_hitbox(npc);
     }
+    return written;
 }
 
 /* ---- interaction ray ----------------------------------------------------- */
@@ -267,11 +366,16 @@ static bool ray_capsule(const float o[3], const float d[3], const float pos[3],
     return hit;
 }
 
-int npc_raycast_dir(const NpcWorld* world, const float eye[3],
-                    const float dir[3], float max_dist, float* out_distance)
+/* Shared capsule scan.  ``want_dead`` selects corpses instead of live actors,
+ * so the interaction ray can offer a loot prompt on a body.  ``out_part`` is
+ * optional and receives the body part of the nearest hit. */
+static int raycast_impl(const NpcWorld* world, const float eye[3],
+                        const float dir[3], float max_dist, bool want_dead,
+                        float* out_distance, u8* out_part)
 {
     float best = max_dist;
     int best_index = -1;
+    u8 best_part = HITBOX_PART_NONE;
     int i;
     if (!world || !eye || !dir || max_dist <= 0.0f)
         return -1;
@@ -279,17 +383,62 @@ int npc_raycast_dir(const NpcWorld* world, const float eye[3],
     {
         const Npc* npc = &world->npcs[i];
         float t;
-        if (npc->dead)
+        u8 part;
+        if (npc->dead != want_dead)
             continue;
-        if (!ray_capsule(eye, dir, npc->pos, npc->radius, npc->height, best,
-                         &t))
-            continue;
+        if (npc->hitbox.count > 0)
+        {
+            part = hitbox_raycast(&npc->hitbox, eye, dir, best, &t);
+            if (part == HITBOX_PART_NONE)
+                continue;
+        }
+        else
+        {
+            /* No hitbox set: the actor is still a capsule.  Report the torso
+             * so the caller's damage scale is the neutral one. */
+            if (!ray_capsule(eye, dir, npc->pos, npc->radius, npc->height,
+                             best, &t))
+                continue;
+            part = HITBOX_PART_TORSO;
+        }
         best = t;
         best_index = i;
+        best_part = part;
     }
-    if (best_index >= 0 && out_distance)
-        *out_distance = best;
+    if (best_index >= 0)
+    {
+        if (out_distance)
+            *out_distance = best;
+        if (out_part)
+            *out_part = best_part;
+    }
     return best_index;
+}
+
+int npc_raycast_dir(const NpcWorld* world, const float eye[3],
+                    const float dir[3], float max_dist, float* out_distance)
+{
+    return raycast_impl(world, eye, dir, max_dist, false, out_distance, NULL);
+}
+
+int npc_raycast_hit(const NpcWorld* world, const float eye[3],
+                    const float dir[3], float max_dist, float* out_distance,
+                    u8* out_part)
+{
+    return raycast_impl(world, eye, dir, max_dist, false, out_distance,
+                        out_part);
+}
+
+int npc_raycast_corpse(const NpcWorld* world, const float eye[3], float yaw,
+                       float pitch, float max_dist, float* out_distance)
+{
+    float d[3];
+    if (!world || !eye || max_dist <= 0.0f)
+        return -1;
+    d[0] = cosf(pitch) * cosf(yaw);
+    d[1] = cosf(pitch) * sinf(yaw);
+    d[2] = sinf(pitch);
+    return raycast_impl(world, eye, d, max_dist, true, out_distance, NULL);
 }
 
 int npc_raycast(const NpcWorld* world, const float eye[3], float yaw,
@@ -319,7 +468,39 @@ bool npc_describe(const NpcWorld* world, int index, NpcInfo* out)
     out->hostile = (npc->flags & NPC_FLAG_HOSTILE) != 0;
     out->dead = npc->dead;
     out->essential = (npc->flags & NPC_FLAG_ESSENTIAL) != 0;
+    out->trader = (npc->flags & NPC_FLAG_TRADER) != 0;
+    out->guard = (npc->flags & NPC_FLAG_GUARD) != 0;
+    out->friendly = (npc->flags & NPC_FLAG_FRIENDLY) != 0;
     return true;
+}
+
+bool npc_set_hostile(NpcWorld* world, int index, bool hostile)
+{
+    Npc* npc;
+    if (!world || index < 0 || index >= world->count)
+        return false;
+    npc = &world->npcs[index];
+    if (hostile)
+        npc->flags |= NPC_FLAG_HOSTILE;
+    else
+        npc->flags &= ~NPC_FLAG_HOSTILE;
+    return true;
+}
+
+float npc_heal(NpcWorld* world, int index, float amount)
+{
+    Npc* npc;
+    float before;
+    if (!world || index < 0 || index >= world->count || amount <= 0.0f)
+        return 0.0f;
+    npc = &world->npcs[index];
+    if (npc->dead)
+        return 0.0f;
+    before = npc->health;
+    npc->health += amount;
+    if (npc->health > npc->max_health)
+        npc->health = npc->max_health;
+    return npc->health - before;
 }
 
 bool npc_damage(NpcWorld* world, int index, float amount)
@@ -341,6 +522,39 @@ bool npc_damage(NpcWorld* world, int index, float amount)
     npc->health = 0.0f;
     npc->dead = true;
     npc->flags |= NPC_FLAG_DEAD;
+    return true;
+}
+
+bool npc_damage_part(NpcWorld* world, int index, float amount, u8 part)
+{
+    if (amount <= 0.0f)
+        return false;
+    return npc_damage(world, index, amount * hitbox_damage_multiplier(part));
+}
+
+bool npc_set_hitbox(NpcWorld* world, int index, const HitboxSet* set)
+{
+    if (!world || index < 0 || index >= world->count)
+        return false;
+    if (!set)
+    {
+        hitbox_clear(&world->npcs[index].hitbox);
+        return true;
+    }
+    world->npcs[index].hitbox = *set;
+    return true;
+}
+
+bool npc_set_height(NpcWorld* world, int index, float height)
+{
+    Npc* npc;
+    if (!world || index < 0 || index >= world->count || height <= 0.0f)
+        return false;
+    npc = &world->npcs[index];
+    if (fabsf(npc->height - height) < 0.5f)
+        return true;
+    npc->height = height;
+    refresh_hitbox(npc);
     return true;
 }
 
@@ -380,6 +594,7 @@ void npc_world_snap_ground(NpcWorld* world, NpcGroundFn fn, void* user)
             continue;
         npc->pos[2] = z;
         npc->home[2] = z;
+        refresh_hitbox(npc);
     }
 }
 
@@ -419,7 +634,9 @@ int npc_world_apply_save(NpcWorld* world, const SaveNpcState* in, int count)
         Npc* npc = find_npc(world, state->form_id);
         if (!npc)
             continue;
-        npc->flags = state->flags;
+        /* The humanoid bit is a property of the base record, not of the save,
+         * so it survives a load even when the save predates the flag. */
+        npc->flags = state->flags | (npc->flags & NPC_FLAG_HUMANOID);
         npc->dead = (state->flags & NPC_FLAG_DEAD) != 0;
         npc->health = npc->dead ? 0.0f
                                 : clampf(state->health, 0.0f, npc->max_health);
@@ -427,6 +644,7 @@ int npc_world_apply_save(NpcWorld* world, const SaveNpcState* in, int count)
         npc->pos[1] = state->position[1];
         npc->pos[2] = state->position[2];
         npc->yaw = state->yaw;
+        refresh_hitbox(npc);
         ++applied;
     }
     return applied;

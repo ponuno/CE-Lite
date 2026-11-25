@@ -175,7 +175,9 @@ int os_cpu_count(void)
 {
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    return n3ds ? 2 : 1;  /* cores 0 and 2 for applications; core 1 is the system's */
+    /* Applications get core 0 on both models and cores 2 and 3 on a New 3DS.
+     * Core 1 is the system core and is never available. */
+    return n3ds ? 3 : 1;
 }
 
 /* ---- time ---- */

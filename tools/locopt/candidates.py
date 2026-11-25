@@ -239,9 +239,12 @@ def _op_cap_refs(state: _State, cuts: list[dict], spec: dict) -> None:
     remove_count = max(0, total_refs - max_refs)
     if not remove_count:
         return
-    candidates = [ref for ref in static if not ref.get("protected")]
+    # Only provably non-essential clutter may be removed.  Previously every
+    # unprotected static was a candidate, so once clutter ran out the cap could
+    # delete quest-relevant or structural statics.
+    candidates = [ref for ref in static
+                  if not ref.get("protected") and _is_disposable(ref)]
     candidates.sort(key=lambda ref: (
-        0 if _is_disposable(ref) else 1,
         as_int(state.ref_counts(ref)["triangles"]),
         ref["ref"]))
     for ref in candidates[:remove_count]:
@@ -720,6 +723,16 @@ def apply_plan(graph: LocationGraph, spec: dict, *, budget: dict,
     else:
         status = "needs_review"
 
+    evidence = {
+        "stage": "predicted",
+        "built": False,
+        "metrics_measured": False,
+        "visual_error_measured": False,
+        "source": "deterministic-cost-model",
+        "note": "Candidate metrics are a planning prediction.  Build the pack "
+                "and re-scan it before treating them as measurements.",
+    }
+
     return {
         "candidate_id": str(spec.get("id") or "c000"),
         "name": str(spec.get("name") or "candidate"),
@@ -735,11 +748,13 @@ def apply_plan(graph: LocationGraph, spec: dict, *, budget: dict,
         "estimated": estimated,
         "budget_compliance": compliance,
         "status": status,
+        "evidence": evidence,
         "hard_gates": hard_gates,
         "protected_refs_touched": protected_touched,
         "reconcile": reconcile,
         "negative_totals": negative,
         "visual_error": visual_error,
+        "visual_error_kind": "proxy",
         "estimated_fps": estimated["estimated_fps"],
         "warnings": warnings,
         "metrics": {
@@ -750,6 +765,7 @@ def apply_plan(graph: LocationGraph, spec: dict, *, budget: dict,
             "lights": after["lights"],
             "estimated_fps": estimated["estimated_fps"],
             "visual_error": visual_error,
+            "visual_error_kind": "proxy",
         },
     }
 
@@ -770,6 +786,7 @@ def build_plan(graph: LocationGraph, spec: dict, budget: dict,
         "result": {
             "cuts_total": as_int((metrics or {}).get("cuts_total")),
             "by_operation": dict((metrics or {}).get("by_operation") or {}),
+            "evidence": (metrics or {}).get("evidence"),
         },
     }
 
@@ -838,6 +855,8 @@ def generate_candidates(graph: LocationGraph, *, budget: dict,
             "delta": metrics["delta"],
             "protected_refs_touched": metrics["protected_refs_touched"],
             "visual_error": metrics["visual_error"],
+            "visual_error_kind": metrics.get("visual_error_kind"),
+            "evidence": metrics.get("evidence"),
             "estimated": metrics["estimated"],
             "warnings": metrics["warnings"],
         }
@@ -863,6 +882,8 @@ def generate_candidates(graph: LocationGraph, *, budget: dict,
                 "estimated": metrics["estimated"],
                 "budget_compliance": metrics["budget_compliance"],
                 "visual_error": metrics["visual_error"],
+                "visual_error_kind": metrics.get("visual_error_kind"),
+                "evidence": metrics.get("evidence"),
                 "status": metrics["status"],
             }, os.path.join(folder, "metrics.json"))
             write_json({

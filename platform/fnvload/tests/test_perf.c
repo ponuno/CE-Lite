@@ -25,6 +25,13 @@ static PerfFrameSample sample(float frame_ms)
     s.frame_ms = frame_ms;
     s.update_ms = 2.0f;
     s.draw_ms = 3.0f;
+    s.submit_ms = 2.0f;
+    s.world_ms = 1.0f;
+    s.actors_ms = 0.5f;
+    s.hud_ms = 0.25f;
+    s.characters = 6;
+    s.char_verts = 9000;
+    s.char_skinned = 3000;
     s.gpu_ms = 4.0f;
     s.gpu_proc_ms = 1.0f;
     s.physics_ms = 0.5f;
@@ -85,6 +92,8 @@ static void test_window_average(void)
     CHECK(w.avg_fps > 49.9f && w.avg_fps < 50.1f);
     CHECK(w.worst_frame_ms > 19.9f && w.worst_frame_ms < 20.1f);
     CHECK(w.avg_draws > 39.9f && w.avg_draws < 40.1f);
+    CHECK(w.avg_submit_ms > 1.9f && w.avg_submit_ms < 2.1f);
+    CHECK(w.avg_world_ms > 0.9f && w.avg_world_ms < 1.1f);
     CHECK(w.avg_triangles > 49999.0f && w.avg_triangles < 50001.0f);
     CHECK(w.avg_state_changes > 11.9f && w.avg_state_changes < 12.1f);
     CHECK(w.command_buffer_pct == 9);
@@ -124,12 +133,14 @@ static void test_unknown_measurements(void)
     perf_report_init(&r, NULL, NULL, NULL, NULL, NULL, PERF_PROFILE_SAFE);
     PerfFrameSample s = sample(16.0f);
     s.gpu_ms = -1.0f;
+    s.submit_ms = -1.0f;
     s.physics_ms = -1.0f;
     s.command_buffer_pct = -1;
     perf_report_frame(&r, &s);
     PerfWindow w;
     CHECK(perf_report_window(&r, &w));
     CHECK(w.avg_gpu_ms == 0.0f);
+    CHECK(w.avg_submit_ms == 0.0f);
     CHECK(w.avg_physics_ms == 0.0f);
     CHECK(w.command_buffer_pct == -1);
     /* A measured value still averages normally. */
@@ -203,7 +214,7 @@ static void test_format_line(void)
     }
     PerfWindow w;
     CHECK(perf_report_window(&r, &w));
-    char buf[1024];
+    char buf[PERF_REPORT_LINE_MAX];
     int n = perf_report_format(&r, &w, buf, sizeof buf);
     CHECK(n > 0);
     CHECK((size_t)n == strlen(buf));
@@ -218,11 +229,20 @@ static void test_format_line(void)
     CHECK(strstr(buf, "worst_ms=33.3") != NULL);
     CHECK(strstr(buf, "low1_fps=30.0") != NULL);
     CHECK(strstr(buf, "draws=40.0") != NULL);
+    CHECK(strstr(buf, "cpu_submit_ms=2.00") != NULL);
+    CHECK(strstr(buf, "cpu_world_ms=1.00") != NULL);
+    CHECK(strstr(buf, "cpu_actors_ms=0.50") != NULL);
+    CHECK(strstr(buf, "cpu_hud_ms=0.25") != NULL);
+    CHECK(strstr(buf, "chars=6.0") != NULL);
+    CHECK(strstr(buf, "char_verts=9000") != NULL);
+    CHECK(strstr(buf, "char_skinned=3000") != NULL);
     CHECK(strstr(buf, "state_changes=12.0") != NULL);
     CHECK(strstr(buf, "state_changes_unsorted=30.0") != NULL);
     CHECK(strstr(buf, "linear_free=5242880") != NULL);
     CHECK(strstr(buf, "linear_largest=3145728") != NULL);
     CHECK(strstr(buf, "cmd_pct=9") != NULL);
+    /* The line must fit the documented buffer with every field populated. */
+    CHECK((size_t)n < PERF_REPORT_LINE_MAX);
 }
 
 static void test_format_truncation(void)
@@ -251,7 +271,7 @@ static void test_identity_defaults(void)
     perf_report_frame(&r, &s);
     PerfWindow w;
     CHECK(perf_report_window(&r, &w));
-    char buf[512];
+    char buf[PERF_REPORT_LINE_MAX];
     CHECK(perf_report_format(&r, &w, buf, sizeof buf) > 0);
     CHECK(strstr(buf, "build=-") != NULL);
     CHECK(strstr(buf, "baseline=-") != NULL);
@@ -307,7 +327,8 @@ static void test_line_fits_runtime_buffer(void)
     }
     PerfWindow w;
     CHECK(perf_report_window(&r, &w));
-    char buf[1024];
+    /* The documented buffer, not a literal: the line has outgrown 1024. */
+    char buf[PERF_REPORT_LINE_MAX];
     int n = perf_report_format(&r, &w, buf, sizeof buf);
     CHECK(n > 0);
     CHECK((size_t)n < sizeof buf);

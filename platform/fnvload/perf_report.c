@@ -100,6 +100,15 @@ void perf_report_frame(PerfReport* report, const PerfFrameSample* sample)
     report->sum_frame_ms += (double)frame_ms;
     add_measure(&report->sum_update_ms, sample->update_ms);
     add_measure(&report->sum_draw_ms, sample->draw_ms);
+    add_measure(&report->sum_submit_ms, sample->submit_ms);
+    add_measure(&report->sum_world_ms, sample->world_ms);
+    add_measure(&report->sum_actors_ms, sample->actors_ms);
+    add_measure(&report->sum_prepare_ms, sample->prepare_ms);
+    add_measure(&report->sum_hud_ms, sample->hud_ms);
+    if (sample->characters >= 0) report->sum_characters += sample->characters;
+    if (sample->char_verts >= 0) report->sum_char_verts += sample->char_verts;
+    if (sample->char_skinned >= 0)
+        report->sum_char_skinned += sample->char_skinned;
     add_measure(&report->sum_gpu_ms, sample->gpu_ms);
     add_measure(&report->sum_gpu_proc_ms, sample->gpu_proc_ms);
     add_measure(&report->sum_physics_ms, sample->physics_ms);
@@ -107,8 +116,14 @@ void perf_report_frame(PerfReport* report, const PerfFrameSample* sample)
     add_measure(&report->sum_ui_draw_ms, sample->ui_draw_ms);
     if (sample->draws >= 0) report->sum_draws += sample->draws;
     if (sample->triangles >= 0) report->sum_triangles += sample->triangles;
+    if (sample->world_triangles >= 0)
+        report->sum_world_triangles += sample->world_triangles;
+    if (sample->fallback >= 0) report->sum_fallback += sample->fallback;
     if (sample->meshes >= 0) report->sum_meshes += sample->meshes;
     if (sample->culled >= 0) report->sum_culled += sample->culled;
+    if (sample->occl_culled >= 0)
+        report->sum_occl_culled += sample->occl_culled;
+    if (sample->occl_tris >= 0) report->sum_occl_tris += sample->occl_tris;
     if (sample->state_changes >= 0)
         report->sum_state_changes += sample->state_changes;
     if (sample->state_changes_unsorted >= 0)
@@ -203,6 +218,14 @@ bool perf_report_window(PerfReport* report, PerfWindow* out)
     out->fps_1pct_low = worst1 > 0.0f ? 1000.0f / worst1 : 0.0f;
     out->avg_update_ms = average(report->sum_update_ms, frames);
     out->avg_draw_ms = average(report->sum_draw_ms, frames);
+    out->avg_submit_ms = average(report->sum_submit_ms, frames);
+    out->avg_world_ms = average(report->sum_world_ms, frames);
+    out->avg_actors_ms = average(report->sum_actors_ms, frames);
+    out->avg_prepare_ms = average(report->sum_prepare_ms, frames);
+    out->avg_hud_ms = average(report->sum_hud_ms, frames);
+    out->avg_characters = average(report->sum_characters, frames);
+    out->avg_char_verts = average(report->sum_char_verts, frames);
+    out->avg_char_skinned = average(report->sum_char_skinned, frames);
     out->avg_gpu_ms = average(report->sum_gpu_ms, frames);
     out->avg_gpu_proc_ms = average(report->sum_gpu_proc_ms, frames);
     out->avg_physics_ms = average(report->sum_physics_ms, frames);
@@ -210,8 +233,12 @@ bool perf_report_window(PerfReport* report, PerfWindow* out)
     out->avg_ui_draw_ms = average(report->sum_ui_draw_ms, frames);
     out->avg_draws = average(report->sum_draws, frames);
     out->avg_triangles = average(report->sum_triangles, frames);
+    out->avg_world_triangles = average(report->sum_world_triangles, frames);
+    out->avg_fallback = average(report->sum_fallback, frames);
     out->avg_meshes = average(report->sum_meshes, frames);
     out->avg_culled = average(report->sum_culled, frames);
+    out->avg_occl_culled = average(report->sum_occl_culled, frames);
+    out->avg_occl_tris = average(report->sum_occl_tris, frames);
     out->avg_state_changes = average(report->sum_state_changes, frames);
     out->avg_state_changes_unsorted =
         average(report->sum_state_changes_unsorted, frames);
@@ -227,6 +254,14 @@ bool perf_report_window(PerfReport* report, PerfWindow* out)
     report->sum_frame_ms = 0.0;
     report->sum_update_ms = 0.0;
     report->sum_draw_ms = 0.0;
+    report->sum_submit_ms = 0.0;
+    report->sum_world_ms = 0.0;
+    report->sum_actors_ms = 0.0;
+    report->sum_prepare_ms = 0.0;
+    report->sum_hud_ms = 0.0;
+    report->sum_characters = 0.0;
+    report->sum_char_verts = 0.0;
+    report->sum_char_skinned = 0.0;
     report->sum_gpu_ms = 0.0;
     report->sum_gpu_proc_ms = 0.0;
     report->sum_physics_ms = 0.0;
@@ -234,8 +269,12 @@ bool perf_report_window(PerfReport* report, PerfWindow* out)
     report->sum_ui_draw_ms = 0.0;
     report->sum_draws = 0.0;
     report->sum_triangles = 0.0;
+    report->sum_world_triangles = 0.0;
+    report->sum_fallback = 0.0;
     report->sum_meshes = 0.0;
     report->sum_culled = 0.0;
+    report->sum_occl_culled = 0.0;
+    report->sum_occl_tris = 0.0;
     report->sum_state_changes = 0.0;
     report->sum_state_changes_unsorted = 0.0;
     report->sum_tev_updates = 0.0;
@@ -286,21 +325,35 @@ int perf_report_format(const PerfReport* report, const PerfWindow* window,
                window->fps_1pct_low);
     if (n < 0) { buffer[0] = 0; return 0; }
     n = append(buffer, size, n,
-               " cpu_update_ms=%.2f cpu_draw_ms=%.2f gpu_ms=%.2f "
-               "gpu_proc_ms=%.2f physics_ms=%.2f ui_update_ms=%.2f "
-               "ui_draw_ms=%.2f",
-               window->avg_update_ms, window->avg_draw_ms, window->avg_gpu_ms,
+               " cpu_update_ms=%.2f cpu_draw_ms=%.2f cpu_submit_ms=%.2f "
+               "cpu_world_ms=%.2f cpu_actors_ms=%.2f cpu_prepare_ms=%.2f "
+               "cpu_hud_ms=%.2f "
+               "gpu_ms=%.2f gpu_proc_ms=%.2f physics_ms=%.2f "
+               "ui_update_ms=%.2f ui_draw_ms=%.2f",
+               window->avg_update_ms, window->avg_draw_ms,
+               window->avg_submit_ms, window->avg_world_ms,
+               window->avg_actors_ms, window->avg_prepare_ms,
+               window->avg_hud_ms,
+               window->avg_gpu_ms,
                window->avg_gpu_proc_ms, window->avg_physics_ms,
                window->avg_ui_update_ms, window->avg_ui_draw_ms);
     if (n < 0) { buffer[0] = 0; return 0; }
     n = append(buffer, size, n,
-               " draws=%.1f tris=%.0f meshes=%.1f culled=%.1f "
+               " draws=%.1f tris=%.0f world_tris=%.0f fallback=%.1f "
+               "meshes=%.1f culled=%.1f "
+               "occl_culled=%.1f occl_tris=%.0f "
                "state_changes=%.1f state_changes_unsorted=%.1f "
-               "tev=%.1f texbind=%.1f",
-               window->avg_draws, window->avg_triangles, window->avg_meshes,
-               window->avg_culled, window->avg_state_changes,
+               "tev=%.1f texbind=%.1f chars=%.1f char_verts=%.0f "
+               "char_skinned=%.0f",
+               window->avg_draws, window->avg_triangles,
+               window->avg_world_triangles, window->avg_fallback,
+               window->avg_meshes,
+               window->avg_culled, window->avg_occl_culled,
+               window->avg_occl_tris, window->avg_state_changes,
                window->avg_state_changes_unsorted,
-               window->avg_tev_updates, window->avg_tex_binds);
+               window->avg_tev_updates, window->avg_tex_binds,
+               window->avg_characters, window->avg_char_verts,
+               window->avg_char_skinned);
     if (n < 0) { buffer[0] = 0; return 0; }
     n = append(buffer, size, n,
                " lod_transitions=%d stalls=%d cmd_pct=%d",

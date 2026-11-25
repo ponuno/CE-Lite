@@ -176,6 +176,11 @@ Runtime use today:
   in place until the screen-space path is measured on hardware; it is more
   aggressive than the 2 px rule and removing it without a measurement would
   raise draw calls.
+- **Cell containing the camera is never culled.** `f3m_cell_visible()` first
+  tests the cell AABB against the eye, then the bounding sphere and view dot.
+  The sphere alone is not enough: a camera near a cell edge can sit just
+  outside the sphere, and a small turn then rejected the whole cell — the
+  world disappeared while the player was standing in it.
 
 The per-object LOD *levels* are not consumed yet: F3M stores one mesh per
 object, so there is nothing to switch to. The policy module is the contract the
@@ -193,3 +198,43 @@ converter's `screen_thresholds_px` will feed once per-object LOD meshes exist.
 
 All three are opt-in files under `sdmc:/3ds/fnv/`. A missing file means the
 default behaviour described above.
+
+---
+
+## 7. 2026-11-14: draw-list lifetime in the interior pass
+
+`world_draw_interior()` called `f3m_draw_cell_pass()` without
+`f3m_draw_list_reset()`. Doc Mitchell's interior has 156 meshes, so the
+2048-entry draw list and the 152-entry prepared-pass table filled within a
+second; every later pass returned early and the room disappeared while its
+geometry was still resident. The interior path now resets the list exactly
+like `world_draw()`. `f3m_draw_cell()` and `f3m_draw_cell_auto()` received the
+same fix.
+
+Large LOD vegetation is no longer dropped at 32767 vertices: the real limit is
+the 16-bit index space (65535), and `f3m_draw_cell_pass` already splits a batch
+into `F3M_MAX_CHUNK_INDICES` draws. `skipbig.txt` restores the old rule for an
+A/B. Cost of the restored maize/foliage is not yet measured on hardware.
+
+## 8. 2026-11-14: alpha-blend classification and collision root
+
+A v3+ mesh with `F3M_FLAG_ALPHA_BLEND` used to be classified as transparent
+only when `material_alpha < 0.999`. Window glass (`ApartmentPre01gla`) and
+light shafts (`FXSoftGlowBeamMulti`) are authored with material alpha 1.0 and
+an alpha texture, so they fell into the opaque pass: the soft texture became a
+solid white plane. Blend-flagged, non-alpha-test meshes now always use the
+transparent pass; the per-material `blend_src`/`blend_dst` still selects
+additive (`SRC_ALPHA`, `ONE`) for glows and standard alpha for glass.
+
+Soft additive light-shafts (`softglow`/`lightray` texture paths) additionally
+get a `glowscale.txt` multiplier, default **0.5**. Several indoor lamp refs
+overlap additively and the authored white texture clips to solid white; the
+scale restores a soft beam. Set `glowscale.txt` to `1` to restore the raw
+authored intensity or `0.25` for a subtler shaft.
+
+Separately, colliders are now generated in the same root-replaced space as the
+meshes (`collision_shapes(strip_root=True)`). Root-included collision left
+modular walls/windows rotated or shifted relative to their own geometry while
+identity-root props looked fine.
+
+---

@@ -20,8 +20,19 @@ int stream_resident_count(void);
 F3mCell* stream_resident(int index);
 /* True when the cell with this grid coordinate is currently resident. */
 bool stream_cell_resident(int gx, int gy);
+/* How much of the ring the camera at ``eye`` needs is already resident.
+ * ``wanted`` counts the cells inside the ring plus the LOD entry, ``ready``
+ * how many of those are loaded.  The loading screen drives stream_update()
+ * until the two are equal. */
+void stream_progress(const float eye[3], int* wanted, int* ready);
 void stream_draw(C3D_RenderTarget* target, const float eye[3],
                  float yaw_deg, float pitch_deg);
+/* Split form of stream_draw().  stream_prepare() does the camera matrices,
+ * the occlusion pre-pass and the per-mesh cull/sort without touching the GPU,
+ * so it can run before C3D_FrameBegin; stream_submit() issues the draw calls
+ * and must run inside the frame.  stream_draw() is both, in order. */
+void stream_prepare(const float eye[3], float yaw_deg, float pitch_deg);
+void stream_submit(const float eye[3], float yaw_deg, float pitch_deg);
 
 #ifdef __cplusplus
 }

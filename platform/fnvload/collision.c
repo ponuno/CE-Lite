@@ -16,6 +16,11 @@
 
 #define COLLISION_EPS 0.01f
 #define COLLISION_PASSES 3
+#define COLLISION_CELL_SIZE 4096.0f
+/* Upper bound on the grid cells one raycast visits.  A weapon ray is a few
+ * thousand units long and crosses one or two cells; the cap only matters for
+ * diagnostics that cast across the whole world. */
+#define COLLISION_RAY_CELLS 64
 
 /* Upper bound on the triangles handed to the solver for one query.  A cell
  * mesh can hold thousands of triangles; the solver only needs the ones under
@@ -25,10 +30,16 @@
 /* Stage 5 area mode keeps one G5M scene in the game_data singleton.  M5 world
  * mode supplies a lookup over its resident cells instead. */
 static const G5mCell* (*s_cell_source)(int gx, int gy);
+static bool (*s_move_gate)(float x, float y);
 
 void collision_set_cell_source(const G5mCell* (*source)(int gx, int gy))
 {
     s_cell_source = source;
+}
+
+void collision_set_move_gate(bool (*gate)(float x, float y))
+{
+    s_move_gate = gate;
 }
 
 static const G5mCell* find_cell(int gx, int gy)
@@ -72,6 +83,145 @@ static bool normalize3(float v[3])
     if (len < 1e-6f) return false;
     v[0] /= len; v[1] /= len; v[2] /= len;
     return true;
+}
+
+/* Ray vs axis-aligned box.  Returns the entry distance. */
+static bool ray_aabb(const float o[3], const float d[3], const float bounds[6],
+                     float max_t, float* out_t)
+{
+    float tmin = 0.0f, tmax = max_t;
+    for (int i = 0; i < 3; ++i)
+    {
+        float lo = bounds[i], hi = bounds[i + 3];
+        if (fabsf(d[i]) < 1e-8f)
+        {
+            if (o[i] < lo || o[i] > hi) return false;
+        }
+        else
+        {
+            float inv = 1.0f / d[i];
+            float t1 = (lo - o[i]) * inv;
+            float t2 = (hi - o[i]) * inv;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+    }
+    *out_t = tmin;
+    return true;
+}
+
+/* Ray vs the oriented box a G5M box shape describes.  The transform is a
+ * row-major 3x4: rows are the axes and the fourth column is the centre. */
+static bool ray_obb(const G5mShape* shape, const float o[3], const float d[3],
+                    float max_t, float* out_t)
+{
+    const float* m = shape->transform;
+    float ax[3] = { m[0], m[1], m[2] };
+    float ay[3] = { m[4], m[5], m[6] };
+    float az[3] = { m[8], m[9], m[10] };
+    float c[3] = { m[3], m[7], m[11] };
+    float rel[3] = { o[0] - c[0], o[1] - c[1], o[2] - c[2] };
+    float lo[3], ld[3];
+    float tmin = 0.0f, tmax = max_t;
+    normalize3(ax);
+    normalize3(ay);
+    normalize3(az);
+    lo[0] = dot3(rel, ax); lo[1] = dot3(rel, ay); lo[2] = dot3(rel, az);
+    ld[0] = dot3(d, ax);   ld[1] = dot3(d, ay);   ld[2] = dot3(d, az);
+    for (int i = 0; i < 3; ++i)
+    {
+        float half = shape->dims[i];
+        if (fabsf(ld[i]) < 1e-8f)
+        {
+            if (lo[i] < -half || lo[i] > half) return false;
+        }
+        else
+        {
+            float inv = 1.0f / ld[i];
+            float t1 = (-half - lo[i]) * inv;
+            float t2 = ( half - lo[i]) * inv;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+    }
+    *out_t = tmin;
+    return true;
+}
+
+/* Moller-Trumbore, double sided: a wall blocks from either face. */
+static bool ray_triangle(const float o[3], const float d[3], const float a[3],
+                         const float b[3], const float c[3], float max_t,
+                         float* out_t)
+{
+    float e1[3], e2[3], p[3], tvec[3], q[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        e1[i] = b[i] - a[i];
+        e2[i] = c[i] - a[i];
+        tvec[i] = o[i] - a[i];
+    }
+    cross3(d, e2, p);
+    float det = dot3(e1, p);
+    if (fabsf(det) < 1e-8f) return false;
+    float inv = 1.0f / det;
+    float u = dot3(tvec, p) * inv;
+    if (u < 0.0f || u > 1.0f) return false;
+    cross3(tvec, e1, q);
+    float v = dot3(d, q) * inv;
+    if (v < 0.0f || u + v > 1.0f) return false;
+    float t = dot3(e2, q) * inv;
+    if (t < 0.0f || t > max_t) return false;
+    *out_t = t;
+    return true;
+}
+
+/* Nearest static hit inside one cell.  ``best`` is the global nearest so far
+ * and is updated in place. */
+static bool raycast_cell(const G5mCell* cell, const float o[3],
+                         const float d[3], float* best)
+{
+    bool hit = false;
+    if (!cell) return false;
+    for (int i = 0; i < cell->shape_count; ++i)
+    {
+        const G5mShape* shape = &cell->shapes[i];
+        float t;
+        if (!ray_aabb(o, d, shape->bounds, *best, &t)) continue;
+        if (shape->type == G5M_SHAPE_BOX)
+        {
+            if (ray_obb(shape, o, d, *best, &t) && t < *best)
+            {
+                *best = t;
+                hit = true;
+            }
+        }
+        else if (shape->type == G5M_SHAPE_TRIANGLE_MESH)
+        {
+            if (!shape->vertices || !shape->indices) continue;
+            for (u32 k = 0; k + 2 < shape->index_count; k += 3)
+            {
+                u32 ia = shape->indices[k];
+                u32 ib = shape->indices[k + 1];
+                u32 ic = shape->indices[k + 2];
+                if (ia >= shape->vertex_count || ib >= shape->vertex_count ||
+                    ic >= shape->vertex_count)
+                    continue;
+                if (ray_triangle(o, d, &shape->vertices[ia * 3],
+                                 &shape->vertices[ib * 3],
+                                 &shape->vertices[ic * 3], *best, &t) &&
+                    t < *best)
+                {
+                    *best = t;
+                    hit = true;
+                }
+            }
+        }
+    }
+    return hit;
 }
 
 static void closest_point_triangle(const float p[3], const float a[3],
@@ -483,13 +633,180 @@ bool collision_terrain_height(float x, float y, float* out_height)
     return game_data_terrain_height(cell, x, y, out_height);
 }
 
+/* March the heightfield.  The terrain grid is 33x33 over 4096 units, so a
+ * 32-unit step samples every quad four times; the crossing is refined by a
+ * short bisection.  Returns the first point where the ray is at or below the
+ * ground. */
+static bool terrain_raycast(const float o[3], const float d[3], float max_t,
+                            float* out_t)
+{
+    const float step = 32.0f;
+    float t = 0.0f;
+    float prev_t = 0.0f;
+    bool have_prev = false;
+    while (t <= max_t)
+    {
+        float x = o[0] + d[0] * t;
+        float y = o[1] + d[1] * t;
+        float z = o[2] + d[2] * t;
+        float h;
+        if (collision_terrain_height(x, y, &h))
+        {
+            if (z <= h)
+            {
+                if (have_prev)
+                {
+                    float lo = prev_t, hi = t;
+                    int i;
+                    for (i = 0; i < 8; ++i)
+                    {
+                        float mid = (lo + hi) * 0.5f;
+                        float mx = o[0] + d[0] * mid;
+                        float my = o[1] + d[1] * mid;
+                        float mz = o[2] + d[2] * mid;
+                        float mh;
+                        if (collision_terrain_height(mx, my, &mh) && mz <= mh)
+                            hi = mid;
+                        else
+                            lo = mid;
+                    }
+                    *out_t = hi;
+                }
+                else
+                    *out_t = t;
+                return true;
+            }
+            have_prev = true;
+            prev_t = t;
+        }
+        else
+        {
+            have_prev = false;
+        }
+        t += step;
+    }
+    return false;
+}
+
+bool collision_raycast_kind(const float origin[3], const float dir[3],
+                            float max_dist, float* out_t, int* out_kind)
+{
+    float d[3];
+    float best = max_dist;
+    float t = 0.0f;
+    float t_delta_x, t_delta_y, t_max_x, t_max_y;
+    int gx, gy, step_x, step_y, guard = 0;
+    int best_kind = 0;              /* 0 = shape, 1 = terrain */
+    const G5mCell* seen[32];
+    int seen_count = 0;
+    bool hit = false;
+
+    if (!origin || !dir || max_dist <= 0.0f)
+        return false;
+    d[0] = dir[0]; d[1] = dir[1]; d[2] = dir[2];
+    if (!normalize3(d))
+        return false;
+
+    /* Walk the 4096-unit grid along the ray's XY projection, so a shot that
+     * crosses a cell boundary still sees the wall on the other side. */
+    gx = (int)floorf(origin[0] / COLLISION_CELL_SIZE);
+    gy = (int)floorf(origin[1] / COLLISION_CELL_SIZE);
+    step_x = d[0] > 0.0f ? 1 : (d[0] < 0.0f ? -1 : 0);
+    step_y = d[1] > 0.0f ? 1 : (d[1] < 0.0f ? -1 : 0);
+    t_delta_x = step_x ? COLLISION_CELL_SIZE / fabsf(d[0]) : 1e30f;
+    t_delta_y = step_y ? COLLISION_CELL_SIZE / fabsf(d[1]) : 1e30f;
+    if (step_x > 0)
+        t_max_x = ((gx + 1) * COLLISION_CELL_SIZE - origin[0]) / d[0];
+    else if (step_x < 0)
+        t_max_x = (gx * COLLISION_CELL_SIZE - origin[0]) / d[0];
+    else
+        t_max_x = 1e30f;
+    if (step_y > 0)
+        t_max_y = ((gy + 1) * COLLISION_CELL_SIZE - origin[1]) / d[1];
+    else if (step_y < 0)
+        t_max_y = (gy * COLLISION_CELL_SIZE - origin[1]) / d[1];
+    else
+        t_max_y = 1e30f;
+
+    while (t <= max_dist && guard++ < COLLISION_RAY_CELLS)
+    {
+        const G5mCell* cell = find_cell(gx, gy);
+        if (cell)
+        {
+            bool already = false;
+            int i;
+            for (i = 0; i < seen_count; ++i)
+                if (seen[i] == cell) { already = true; break; }
+            if (!already)
+            {
+                if (seen_count < (int)(sizeof seen / sizeof seen[0]))
+                    seen[seen_count++] = cell;
+                if (raycast_cell(cell, origin, d, &best))
+                {
+                    hit = true;
+                    best_kind = 0;
+                }
+            }
+        }
+        if (best <= 0.0f)
+            break;
+        if (t_max_x < t_max_y)
+        {
+            t = t_max_x;
+            gx += step_x;
+            t_max_x += t_delta_x;
+        }
+        else
+        {
+            t = t_max_y;
+            gy += step_y;
+            t_max_y += t_delta_y;
+        }
+    }
+    /* The heightfield is checked last, only up to the nearest shape, so a wall
+     * in front of a hill still wins and the march stays short. */
+    {
+        float terrain_t;
+        if (terrain_raycast(origin, d, best, &terrain_t) && terrain_t < best)
+        {
+            best = terrain_t;
+            hit = true;
+            best_kind = 1;
+        }
+    }
+    if (hit && out_t)
+        *out_t = best;
+    if (hit && out_kind)
+        *out_kind = best_kind;
+    return hit;
+}
+
+bool collision_raycast(const float origin[3], const float dir[3],
+                       float max_dist, float* out_t)
+{
+    return collision_raycast_kind(origin, dir, max_dist, out_t, NULL);
+}
+
 void collision_move_capsule(float pos[3], float vel[3], float radius,
                             float height, float dt, bool* grounded)
 {
     if (dt <= 0.0f) return;
 
-    pos[0] += vel[0] * dt;
-    pos[1] += vel[1] * dt;
+    float before_z = pos[2];
+    float dx = vel[0] * dt;
+    float dy = vel[1] * dt;
+    /* Refuse a horizontal step into a cell with no resident collision source
+     * (or past the dataset edge).  Without this the capsule walks off the
+     * loaded ground and free-falls through an unloaded cell. */
+    if (s_move_gate && (dx != 0.0f || dy != 0.0f) &&
+        !s_move_gate(pos[0] + dx, pos[1] + dy))
+    {
+        vel[0] = 0.0f;
+        vel[1] = 0.0f;
+        dx = dy = 0.0f;
+    }
+    pos[0] += dx;
+    pos[1] += dy;
     pos[2] += vel[2] * dt;
 
     resolve_static(pos, radius, height);
@@ -507,6 +824,18 @@ void collision_move_capsule(float pos[3], float vel[3], float radius,
             *grounded = true;
             return;
         }
+        *grounded = on_floor;
+        return;
+    }
+    if (!on_floor)
+    {
+        /* No heightfield and no static floor under the capsule.  Holding the
+         * previous height is a safe stop; letting gravity run drops the player
+         * into the void below an unloaded or missing cell. */
+        pos[2] = before_z;
+        if (vel[2] < 0.0f) vel[2] = 0.0f;
+        *grounded = true;
+        return;
     }
     *grounded = on_floor;
 }

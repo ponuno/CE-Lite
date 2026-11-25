@@ -9,6 +9,7 @@
 #include "top_ui_dialogue.h"
 #include "top_ui_draw.h"
 #include "top_ui_feedback.h"
+#include "top_ui_fps.h"
 #include "top_ui_markers.h"
 #include "top_ui_prompt.h"
 #include "top_ui_status.h"
@@ -93,6 +94,7 @@ bool top_ui_init(void)
     top_feedback_reset();
     top_markers_reset();
     top_dialogue_reset();
+    top_ui_fps_reset();
     top_ui_theme_apply_pipboy(pipboy_theme_id());
     s_initialized = true;
     return true;
@@ -291,7 +293,6 @@ void top_ui_update(float dt, u32 frame)
 {
     unsigned long long t0 = 0;
     unsigned long long freq = 0;
-    (void)dt;
     if (!s_initialized)
         return;
 #ifdef __3DS__
@@ -299,6 +300,7 @@ void top_ui_update(float dt, u32 frame)
     freq = os_tick_freq();
 #endif
     s_frame = frame;
+    top_ui_fps_sample(dt);
     top_feedback_update(frame);
     top_crosshair_update(&s_crosshair, &s_interaction);
     s_metrics.frames = frame;
@@ -480,6 +482,8 @@ void top_ui_draw(void)
         top_ui_draw_rect(0, 0, (float)TOP_UI_SCREEN_W, (float)TOP_UI_SCREEN_H,
                          0x00000000u | (u32)(s_fade * 255.0f));
 
+    top_ui_fps_draw(th);
+
     if (s_debug)
         draw_debug(th);
 
@@ -510,6 +514,65 @@ void top_ui_draw_transition(u32 frame)
                     th->secondary);
     top_ui_draw_end();
     s_metrics.overlay = 3;
+    s_metrics.quads = top_ui_draw_quads();
+    s_metrics.text_glyphs = top_ui_draw_glyphs();
+}
+
+/* Tips shown under the bar, as in the original loading screens.  Kept short
+ * so they fit one line at scale 1 in the 400 px top screen. */
+static const char* const s_loading_tips[] =
+{
+    "THE PIP-BOY MAP MARKS EVERY PLACE YOU DISCOVER",
+    "CROUCHING MAKES YOU HARDER TO SEE AND HEAR",
+    "AIM FOR THE HEAD TO STAGGER A CLOSE TARGET",
+    "REPAIR YOUR GEAR BEFORE ITS CONDITION FALLS",
+    "DRINKING WATER CLEANS RADIATION SLOWLY",
+    "VATS SPENDS ACTION POINTS, NOT AMMUNITION",
+    "SLEEPING IN A BED GIVES YOU THE WELL RESTED BONUS",
+    "HOLD THE RUN BUTTON TO SPRINT AND DRAIN AP",
+};
+#define TOP_UI_LOADING_TIP_COUNT \
+    ((int)(sizeof s_loading_tips / sizeof s_loading_tips[0]))
+
+void top_ui_draw_loading(const char* title, const char* status, float progress,
+                         u32 frame)
+{
+    const TopUiTheme* th = top_ui_theme_current();
+    float cx = (float)TOP_UI_SCREEN_W * 0.5f;
+    float bar_x = 100.0f, bar_y = 128.0f, bar_w = 200.0f;
+    int tip;
+    if (progress < 0.0f) progress = 0.0f;
+    if (progress > 1.0f) progress = 1.0f;
+
+    top_ui_draw_begin();
+    top_ui_draw_rect(0, 0, (float)TOP_UI_SCREEN_W, (float)TOP_UI_SCREEN_H,
+                     0x000000FF);
+
+    /* Title block: a hairline above and below, like the vanilla headers. */
+    top_ui_text_draw_center(title && title[0] ? title : "LOADING", cx, 92.0f,
+                            2, th->primary_bright);
+    top_ui_draw_hline(bar_x, 112.0f, bar_w, th->secondary);
+
+    top_ui_draw_bar(bar_x, bar_y, bar_w, 4.0f, progress, th->primary,
+                    th->secondary);
+    /* A travelling highlight proves the loader is alive even when a single
+     * cell takes several seconds to come off the SD card. */
+    {
+        float sweep = (float)(frame % 90u) / 90.0f;
+        float sx = bar_x + (bar_w - 24.0f) * sweep;
+        top_ui_draw_rect(sx, bar_y, 24.0f, 4.0f, th->primary_bright);
+    }
+
+    if (status && status[0])
+        top_ui_text_draw_center(status, cx, 140.0f, 1, th->text_dim);
+
+    tip = (int)((frame / 240u) % (u32)TOP_UI_LOADING_TIP_COUNT);
+    top_ui_text_draw_center(s_loading_tips[tip], cx, 196.0f, 1,
+                            th->text_dim);
+    top_ui_draw_hline(bar_x, 186.0f, bar_w, th->secondary);
+
+    top_ui_draw_end();
+    s_metrics.overlay = 5;
     s_metrics.quads = top_ui_draw_quads();
     s_metrics.text_glyphs = top_ui_draw_glyphs();
 }

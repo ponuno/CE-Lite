@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 from typing import Any
 
@@ -153,8 +154,72 @@ def _payload_hashes(out_dir: str) -> dict[str, str]:
     return hashes
 
 
+def _compare_hashes(expected: dict[str, str], actual: dict[str, str],
+                    label: str) -> list[str]:
+    """Describe every missing/extra/changed payload file."""
+    errors: list[str] = []
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    changed = sorted(key for key in set(expected) & set(actual)
+                     if expected[key] != actual[key])
+    if missing or extra or changed:
+        errors.append(
+            f"{label} file hash set differs (missing={missing[:4]}, "
+            f"extra={extra[:4]}, changed={changed[:4]})")
+    return errors
+
+
 def _payload_sha(hashes: dict[str, str]) -> str:
     return sha256_json(hashes)
+
+
+def measure_pack(out_dir: str) -> dict:
+    """Measure the F3M payloads actually present in a built pack.
+
+    This is deliberately separate from candidate prediction: it only reports
+    what can be read back from ``out_dir``.  Missing or unreadable payloads are
+    reported as errors rather than silently treated as zero geometry.
+    """
+    hashes = _payload_hashes(out_dir)
+    payloads = []
+    errors: list[str] = []
+    f3m_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets")
+    if f3m_path not in sys.path:
+        sys.path.insert(0, f3m_path)
+    try:
+        import f3m as f3m_mod  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "unmeasured", "payloads": [], "files": hashes,
+                "errors": [f"F3M reader unavailable: {exc}"]}
+    for relative in sorted(hashes):
+        if not relative.lower().endswith(".f3m"):
+            continue
+        path = os.path.join(out_dir, relative)
+        try:
+            scene = f3m_mod.read_f3m(path)
+            payloads.append({
+                "file": relative,
+                "meshes": len(scene.get("meshes") or []),
+                "triangles": sum(len(mesh.indices) // 3
+                                 for mesh in scene.get("meshes") or []),
+                "vertices": sum(len(mesh.vertices)
+                                for mesh in scene.get("meshes") or []),
+                "bytes": os.path.getsize(path),
+            })
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{relative}: {exc}")
+    return {
+        "status": "measured" if payloads and not errors else (
+            "unmeasured" if not payloads else "failed"),
+        "payloads": payloads,
+        "files": hashes,
+        "triangles": sum(item["triangles"] for item in payloads),
+        "vertices": sum(item["vertices"] for item in payloads),
+        "bytes": sum(item["bytes"] for item in payloads),
+        "errors": errors,
+    }
 
 
 def apply_recipe(recipe: dict, *, out_dir: str,
@@ -226,7 +291,9 @@ def apply_recipe(recipe: dict, *, out_dir: str,
         "recipe_file_sha256": sha256_file(os.path.join(out_dir, RECIPE_NAME)),
         "output_sha256": payload_sha,
         "files": hashes,
-        "status": "validated" if validation is None
+        # A pack is only as validated as the validation record written into it.
+        # Missing validation is explicitly unvalidated, never silently passed.
+        "status": "unvalidated" if validation is None
         else (validation.get("status") or "unknown"),
     }
     write_json(manifest, os.path.join(out_dir, MANIFEST_NAME))
@@ -264,6 +331,50 @@ def verify_recipe(recipe: dict, *, out_dir: str,
         return {"status": "failed",
                 "errors": ["manifest.json is missing or invalid"],
                 "warnings": []}
+    errors: list[str] = []
+
+    # Inspect the pack that actually exists on disk.  Re-applying the recipe to
+    # a temporary tree proves determinism, but it says nothing about a corrupt
+    # or modified out_dir.
+    actual_hashes = _payload_hashes(out_dir)
+    actual_sha = _payload_sha(actual_hashes)
+    manifest_hashes = manifest.get("files") or {}
+    errors.extend(_compare_hashes(manifest_hashes, actual_hashes,
+                                  "applied pack"))
+    if actual_sha != manifest.get("output_sha256"):
+        errors.append("current pack payload hash differs from the manifest")
+
+    recipe_path = os.path.join(out_dir, RECIPE_NAME)
+    if not os.path.isfile(recipe_path):
+        errors.append("location_recipe.json is missing from the applied pack")
+    elif manifest.get("recipe_file_sha256") != sha256_file(recipe_path):
+        errors.append("applied location_recipe.json differs from the manifest")
+    if manifest.get("recipe_sha256") != location_recipe_sha256(recipe):
+        errors.append("supplied recipe differs from the applied recipe")
+
+    # Optional artifacts live inside the pack.  If the caller does not
+    # re-supply them, read the copies that were actually applied so a plain
+    # ``verify --recipe ... --out ...`` can validate a normal pack.
+    def applied_json(name: str, value):
+        if value is not None:
+            return value
+        return read_json(os.path.join(out_dir, name))
+
+    report = applied_json("location_report.json", report)
+    metrics = applied_json("location_metrics.json", metrics)
+    summary = applied_json("simplification_summary.json", summary)
+    plan = applied_json("plan.json", plan)
+    change_log = applied_json("change_log.json", change_log)
+    validation = applied_json("validation.json", validation)
+
+    # Re-apply with the payloads that are actually in the pack.  Without this,
+    # a caller that applied with --assets but verified without --assets would
+    # get a false failure.
+    if assets_dir is None:
+        actual_runtime = os.path.join(out_dir, "runtime")
+        if os.path.isdir(actual_runtime):
+            assets_dir = actual_runtime
+
     with tempfile.TemporaryDirectory(prefix="locopt-verify-") as temp:
         applied = apply_recipe(
             recipe, out_dir=temp, report=report, metrics=metrics,
@@ -271,26 +382,25 @@ def verify_recipe(recipe: dict, *, out_dir: str,
             validation=validation, assets_dir=assets_dir)
         hashes = _payload_hashes(temp)
         payload_sha = _payload_sha(hashes)
-    manifest_hashes = manifest.get("files") or {}
-    errors = []
+        if payload_sha != applied["output_sha256"]:
+            errors.append("re-applied output is not deterministic")
+    errors.extend(_compare_hashes(manifest_hashes, hashes,
+                                  "re-applied output"))
     if payload_sha != manifest.get("output_sha256"):
-        errors.append("payload hash differs from the applied pack")
-    if hashes != manifest_hashes:
-        missing = sorted(set(manifest_hashes) - set(hashes))
-        extra = sorted(set(hashes) - set(manifest_hashes))
-        changed = sorted(key for key in set(hashes) & set(manifest_hashes)
-                         if hashes[key] != manifest_hashes[key])
-        errors.append(
-            f"file hash set differs (missing={missing[:4]}, "
-            f"extra={extra[:4]}, changed={changed[:4]})")
+        errors.append("re-applied payload hash differs from the applied pack")
+    if actual_sha != payload_sha:
+        errors.append("current pack diverges from the re-applied recipe")
+
     expected = (recipe.get("result") or {}).get("output_sha256") or ""
     if expected and expected != payload_sha:
         errors.append("recipe result.output_sha256 does not match the "
                       "re-applied output")
     return {
         "status": "passed" if not errors else "failed",
-        "output_sha256": payload_sha,
+        "output_sha256": actual_sha,
+        "reapplied_sha256": payload_sha,
         "recipe_sha256": location_recipe_sha256(recipe),
+        "measurement": measure_pack(out_dir),
         "errors": errors,
         "warnings": [],
     }

@@ -241,7 +241,14 @@ protected regions and the full recipe, and distinguishes:
 validation passed
 human review pending
 approved for automatic use
+preserved as-is
 ```
+
+The page also carries the asset capability report: skinned inspection and C3M
+conversion are shown as supported, while verified deformation-preserving
+simplification is marked as not supported. A preserved unsupported asset shows
+its reason instead of an empty candidate table; it does not require every
+optimizer to be available before the asset can stay in the build.
 
 Approval is explicit:
 

@@ -129,6 +129,8 @@ static void free_scene(G5mScene* scene)
         free(cell->doors);
         free(cell->dynamics);
         free(cell->npcs);
+        free(cell->items);
+        free(cell->containers);
     }
     free(scene->cells);
 }
@@ -420,6 +422,120 @@ bool game_data_load(const char* path)
                 }
             }
             if (r.error) break;
+            if (version >= 5)
+            {
+                u32 item_count = rd_u32(&r);
+                if (r.error || item_count > 65536)
+                {
+                    r.error = true;
+                    break;
+                }
+                cell->item_count = (int)item_count;
+                cell->items = (G5mItem*)calloc(item_count ? item_count : 1,
+                                               sizeof(G5mItem));
+                if (!cell->items)
+                {
+                    cell->item_count = 0;
+                    r.error = true;
+                    break;
+                }
+                for (u32 ii = 0; ii < item_count; ++ii)
+                {
+                    G5mItem* item = &cell->items[ii];
+                    item->form_id = rd_u32(&r);
+                    item->base_form_id = rd_u32(&r);
+                    item->flags = rd_u32(&r);
+                    rd_vec(&r, item->pos, 3);
+                    rd_vec(&r, item->rot, 3);
+                    item->count = (int)rd_u32(&r);
+                    item->value = (int)rd_u32(&r);
+                    item->weight = rd_f32(&r);
+                    if (r.error) break;
+                    if (item->count <= 0)
+                        item->count = 1;
+                }
+                if (r.error) break;
+
+                u32 container_count = rd_u32(&r);
+                if (r.error || container_count > 65536)
+                {
+                    r.error = true;
+                    break;
+                }
+                cell->container_count = (int)container_count;
+                cell->containers = (G5mContainer*)calloc(
+                    container_count ? container_count : 1,
+                    sizeof(G5mContainer));
+                if (!cell->containers)
+                {
+                    cell->container_count = 0;
+                    r.error = true;
+                    break;
+                }
+                for (u32 bi = 0; bi < container_count; ++bi)
+                {
+                    G5mContainer* cont = &cell->containers[bi];
+                    u32 stacks;
+                    cont->form_id = rd_u32(&r);
+                    cont->base_form_id = rd_u32(&r);
+                    stacks = rd_u32(&r);
+                    if (r.error) break;
+                    if (stacks > G5M_MAX_STACKS)
+                    {
+                        plat_log("game: container 0x%08X: %u stacks, "
+                                 "clamping to %d\n",
+                                 (unsigned)cont->form_id, (unsigned)stacks,
+                                 G5M_MAX_STACKS);
+                        stacks = G5M_MAX_STACKS;
+                    }
+                    cont->item_count = (int)stacks;
+                    for (u32 si2 = 0; si2 < stacks; ++si2)
+                    {
+                        cont->items[si2].base_form_id = rd_u32(&r);
+                        cont->items[si2].count = (int)rd_u32(&r);
+                        if (r.error) break;
+                    }
+                    if (r.error) break;
+                }
+                if (r.error) break;
+
+                u32 holder_count = rd_u32(&r);
+                if (r.error || holder_count > 65536)
+                {
+                    r.error = true;
+                    break;
+                }
+                for (u32 hi = 0; hi < holder_count; ++hi)
+                {
+                    u32 npc_id = rd_u32(&r);
+                    u32 stacks = rd_u32(&r);
+                    G5mNpc* owner = NULL;
+                    if (r.error) break;
+                    if (stacks > G5M_MAX_STACKS)
+                        stacks = G5M_MAX_STACKS;
+                    for (int ni = 0; ni < cell->npc_count; ++ni)
+                    {
+                        if (cell->npcs[ni].form_id == npc_id)
+                        {
+                            owner = &cell->npcs[ni];
+                            break;
+                        }
+                    }
+                    for (u32 si2 = 0; si2 < stacks; ++si2)
+                    {
+                        u32 base_id = rd_u32(&r);
+                        int count = (int)rd_u32(&r);
+                        if (r.error) break;
+                        if (!owner || owner->item_count >= G5M_MAX_STACKS)
+                            continue;
+                        owner->items[owner->item_count].base_form_id = base_id;
+                        owner->items[owner->item_count].count = count;
+                        ++owner->item_count;
+                    }
+                    if (r.error) break;
+                }
+            }
+            if (r.error) break;
         }
         if (r.error) break;
         rd_vec(&r, scene->lod_aabb, 6);
@@ -446,6 +562,7 @@ bool game_data_load(const char* path)
     {
         G5mScene* scene = &s_scenes[si];
         int doors = 0, shapes = 0, dynamics = 0, npcs = 0;
+        int items = 0, containers = 0;
         size_t est_bytes = sizeof(G5mScene) +
                            (size_t)scene->cell_count * sizeof(G5mCell);
         for (int ci = 0; ci < scene->cell_count; ++ci)
@@ -454,9 +571,14 @@ bool game_data_load(const char* path)
             shapes += scene->cells[ci].shape_count;
             dynamics += scene->cells[ci].dynamic_count;
             npcs += scene->cells[ci].npc_count;
+            items += scene->cells[ci].item_count;
+            containers += scene->cells[ci].container_count;
             est_bytes += (size_t)scene->cells[ci].shape_count * sizeof(G5mShape);
             est_bytes += (size_t)scene->cells[ci].dynamic_count * sizeof(G5mDynamic);
             est_bytes += (size_t)scene->cells[ci].npc_count * sizeof(G5mNpc);
+            est_bytes += (size_t)scene->cells[ci].item_count * sizeof(G5mItem);
+            est_bytes += (size_t)scene->cells[ci].container_count *
+                         sizeof(G5mContainer);
             for (int shi = 0; shi < scene->cells[ci].shape_count; ++shi)
             {
                 const G5mShape* shape = &scene->cells[ci].shapes[shi];
@@ -465,10 +587,11 @@ bool game_data_load(const char* path)
             }
         }
         plat_log("game: scene %d: 0x%08X grid %d,%d, %d cells, %d doors, "
-                 "%d shapes, %d dynamic, %d npcs, spawn %.1f %.1f %.1f "
-                 "yaw %.3f\n",
+                 "%d shapes, %d dynamic, %d npcs, %d items, %d containers, "
+                 "spawn %.1f %.1f %.1f yaw %.3f\n",
                  si, (unsigned)scene->form_id, scene->grid_x, scene->grid_y,
                  scene->cell_count, doors, shapes, dynamics, npcs,
+                 items, containers,
                  scene->spawn[0], scene->spawn[1], scene->spawn[2],
                  scene->spawn_yaw);
         event_log_write(EVT_STREAM,

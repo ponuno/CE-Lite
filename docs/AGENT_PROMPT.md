@@ -234,7 +234,7 @@ character-policy).
 Кандидат **отклоняется**, если:
 
 - `material_changes > 0` или `texture_changes > 0`;
-- `uv_error > 0.001` или появились новые UV-швы;
+- `uv_error > 0.05` (искажение texel density) или появились новые UV-швы;
 - `hole_edges_delta > 0`;
 - `bounding_box_error` больше лимита профиля (обычно 0.005–0.01);
 - `export_nif`/`validate` не прошли;
@@ -404,7 +404,7 @@ penalty = (0.40 - triangle_reduction) * 5, иначе
 
 Работай по промпту niflod. Сначала analyze + baseline. Сгенерируй 10–30
 кандидатов, отбрось всех с material_changes>0, texture_changes>0,
-uv_error>0.001, дырками, провалом экспорта или превышением silhouette/normal
+uv_error>0.05, дырками, провалом экспорта или превышением silhouette/normal
 лимитов. Выбери лучший по score, экспортируй NIF, сохрани recipe.json,
 проверь verify-recipe. Верни JSON-отчёт и путь к рецепту.
 

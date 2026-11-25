@@ -144,7 +144,36 @@ class OptimizerTests(unittest.TestCase):
         self.assertLessEqual(cached.vertex_count, model.vertex_count)
         self.assertGreaterEqual(stats["vertices_after"], 3)
 
-    def test_hard_edge_normals_are_split(self):
+    def test_protect_boxes_reach_the_optimizer(self):
+        grid = helpers.make_grid(8, size=10.0)
+        extra = np.asarray([[100, 0, 0], [101, 0, 0], [101, 1, 0],
+                            [100, 1, 0]], dtype=np.float64)
+        positions = np.vstack([grid.positions, extra])
+        triangles = np.vstack([grid.triangles, np.asarray(
+            [[81, 82, 83], [81, 83, 84]], dtype=np.int32)])
+        from niflod.model import Material, MeshData
+        mesh = MeshData(
+            name="Locked", positions=positions, triangles=triangles,
+            normals=np.tile((0.0, 0.0, 1.0), (positions.shape[0], 1)),
+            uvs=np.zeros((positions.shape[0], 2), dtype=np.float64),
+            data_index=2)
+        model = Model(source_path="locked.nif", meshes=[mesh],
+                      materials=[Material(0, "locked")])
+        settings = SimplifySettings(
+            target_triangles=8,
+            protect_boxes=((99.0, -1.0, 102.0, 2.0),))
+        self.assertEqual(
+            SimplifySettings.from_dict(settings.to_dict()).protect_boxes,
+            settings.protect_boxes)
+        optimized, _ = simplify_model(model, settings)
+        kept = 0
+        for triangle in optimized.meshes[0].triangles:
+            pts = optimized.meshes[0].positions[triangle]
+            if bool(np.all(pts[:, 0] > 99.0)):
+                kept += 1
+        self.assertGreaterEqual(kept, 2)
+
+
         # Two quads meeting at 90 degrees with duplicated hard-edge vertices.
         positions = np.array([
             [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],

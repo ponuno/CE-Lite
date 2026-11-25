@@ -132,6 +132,112 @@ int pipboy_text_drawf(float x, float y, int scale, u32 color,
     return pipboy_text_draw(buf, x, y, scale, color);
 }
 
+static void wrap_store(PipboyTextLine* out, int capacity, int* lines,
+                       int start, int length)
+{
+    if (*lines < capacity && out)
+    {
+        out[*lines].start = start;
+        out[*lines].length = length;
+    }
+    ++*lines;
+}
+
+int pipboy_text_wrap(const char* text, float max_w, int scale,
+                     PipboyTextLine* out, int capacity)
+{
+    int lines = 0;
+    int pos = 0;
+    int limit;
+    int len;
+    if (!text || scale <= 0 || max_w <= 0.0f)
+        return 0;
+    limit = (int)max_w;
+    len = (int)strlen(text);
+    while (pos < len)
+    {
+        int para_end = pos;
+        while (para_end < len && text[para_end] != '\n')
+            ++para_end;
+        if (para_end == pos)
+        {
+            /* Empty paragraph between two hard breaks. */
+            wrap_store(out, capacity, &lines, pos, 0);
+        }
+        else
+        {
+            int p = pos;
+            while (p < para_end)
+            {
+                int line_start = p;
+                int j, w = 0, last_space = -1;
+                while (line_start < para_end && text[line_start] == ' ')
+                    ++line_start;
+                if (line_start >= para_end)
+                    break;
+                j = line_start;
+                while (j < para_end)
+                {
+                    int adv = ui_font_advance(&ui_font_fixedsys, text[j]) * scale;
+                    if (w + adv > limit && j > line_start)
+                        break;
+                    if (text[j] == ' ')
+                        last_space = j;
+                    w += adv;
+                    ++j;
+                    if (w >= limit)
+                        break;
+                }
+                /* Prefer the last word boundary; a single word longer than the
+                 * field is split between glyphs instead of being dropped. */
+                if (j < para_end && text[j] != ' ' && last_space >= line_start)
+                    j = last_space;
+                if (j == line_start)
+                    j = line_start + 1;
+                {
+                    int line_end = j;
+                    while (line_end > line_start && text[line_end - 1] == ' ')
+                        --line_end;
+                    wrap_store(out, capacity, &lines, line_start,
+                               line_end - line_start);
+                }
+                p = j;
+                while (p < para_end && text[p] == ' ')
+                    ++p;
+            }
+        }
+        if (para_end >= len)
+            break;
+        pos = para_end + 1;
+    }
+    return lines;
+}
+
+int pipboy_text_draw_span(const char* text, int start, int length, float x,
+                          float y, int scale, u32 color)
+{
+    const UiFont* font = &ui_font_fixedsys;
+    int glyphs = 0;
+    float cx = x;
+    if (!text || start < 0 || length <= 0 || scale <= 0)
+        return 0;
+    for (int i = 0; i < length; ++i)
+    {
+        unsigned char ch = (unsigned char)text[start + i];
+        if (!ch)
+            break;
+        const UiGlyph* g = ui_font_glyph(font, ch);
+        if (g && g->w)
+        {
+            draw_glyph(font, g, cx, y, scale, color);
+            ++glyphs;
+        }
+        cx += (float)(g ? g->advance : 0) * scale;
+    }
+    pipboy_draw_note_glyphs(glyphs);
+    return (int)(cx - x);
+}
+
 int pipboy_text_draw_wrapped(const char* text, float x, float y, float max_w,
                              int max_lines, int scale, u32 color)
 {

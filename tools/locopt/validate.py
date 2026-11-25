@@ -20,6 +20,7 @@ HARD_CHECKS = {
     "protected_refs_touched",
     "doors_present",
     "collision_present",
+    "collision_payload",
     "form_ids_stable",
     "summary_reconcile",
     "recipe_source_hash",
@@ -37,12 +38,13 @@ SOFT_CHECKS = {
 
 
 def _check(checks: list[dict], check_id: str, passed: bool, detail: str,
-           *, hard: bool | None = None) -> None:
+           *, hard: bool | None = None, checked: bool = True) -> None:
     if hard is None:
         hard = check_id in HARD_CHECKS
     checks.append({
         "id": check_id,
-        "status": "passed" if passed else "failed",
+        "status": ("passed" if passed else "failed") if checked
+        else "not_checked",
         "hard": bool(hard),
         "detail": detail,
     })
@@ -52,6 +54,7 @@ def validate_candidate(graph: LocationGraph, report: dict, candidate: dict,
                        *, recipe: dict | None = None,
                        summary: dict | None = None,
                        output_sha256: str | None = None,
+                       built: dict | None = None,
                        budget_is_hard: bool = False) -> dict:
     checks: list[dict] = []
     warnings: list[str] = []
@@ -64,21 +67,32 @@ def validate_candidate(graph: LocationGraph, report: dict, candidate: dict,
            if not missing_protected else
            f"protected refs missing from graph: {missing_protected[:8]}")
 
-    touched = sorted(candidate.get("protected_refs_touched") or [])
-    if summary is not None:
-        touched = sorted(set(touched) | set(
-            summary.get("summary", {}).get("protected_refs") or []))
-    _check(checks, "protected_refs_touched", not touched,
-           "no protected ref appears in the candidate cuts" if not touched
-           else f"protected refs touched: {touched[:8]}")
-
-    door_refs = {ref["ref"] for ref in graph.refs
-                 if ref.get("kind") == "door"}
+    # Derive touched refs from the cuts themselves.  The candidate's own
+    # ``protected_refs_touched`` field is evidence, not the source of truth:
+    # a generator bug that cuts a protected ref but leaves the list empty must
+    # still be caught here.
     cut_refs = {
         str(cut.get("scope", {}).get("ref"))
         for cut in candidate.get("cuts") or []
         if cut.get("scope", {}).get("ref")
     }
+    derived_touched = sorted(cut_refs & protected)
+    declared_touched = sorted(candidate.get("protected_refs_touched") or [])
+    summary_touched = []
+    if summary is not None:
+        summary_touched = sorted(
+            summary.get("summary", {}).get("protected_refs") or [])
+    touched = sorted(set(derived_touched) | set(declared_touched)
+                     | set(summary_touched))
+    detail = "no protected ref appears in the candidate cuts"
+    if touched:
+        detail = (f"protected refs touched: {touched[:8]} "
+                  f"(derived={derived_touched[:8]}, "
+                  f"declared={declared_touched[:8]})")
+    _check(checks, "protected_refs_touched", not touched, detail)
+
+    door_refs = {ref["ref"] for ref in graph.refs
+                 if ref.get("kind") == "door"}
     removed_doors = sorted(door_refs & cut_refs)
     _check(checks, "doors_present", not removed_doors,
            "all door refs are preserved" if not removed_doors
@@ -113,6 +127,25 @@ def validate_candidate(graph: LocationGraph, report: dict, candidate: dict,
            "every modified static ref keeps collision data"
            if not no_collision else
            f"modified refs without collision: {no_collision[:8]}")
+
+    # Collision on the output payload is only verifiable when a build has been
+    # measured.  A predicted candidate must not report this as passed.
+    if built is None:
+        _check(checks, "collision_payload", False,
+               "no built pack was measured; collision payload is unchecked. "
+               "Build and re-scan the pack before acceptance.",
+               checked=False)
+    else:
+        expected_collision = as_int(
+            (candidate.get("after") or {}).get("collision_triangles"))
+        measured_collision = as_int(
+            built.get("collision_triangles",
+                      built.get("measured", {}).get(
+                          "collision_triangles")))
+        _check(checks, "collision_payload",
+               measured_collision == expected_collision,
+               f"built collision triangles={measured_collision}, "
+               f"predicted={expected_collision}")
 
     _check(checks, "navmesh_untouched", True,
            "location recipes never edit NAVM; the source ESM is read-only",
@@ -188,17 +221,23 @@ def validate_candidate(graph: LocationGraph, report: dict, candidate: dict,
            hard=budget_is_hard)
 
     visual_error = float(candidate.get("visual_error") or 0.0)
+    visual_measured = bool(candidate.get("visual_error_measured")) or bool(
+        (candidate.get("evidence") or {}).get("visual_error_measured"))
     _check(checks, "visual_error", visual_error <= 0.05,
-           f"visual error proxy {visual_error:.4f}",
-           hard=False)
+           f"visual error proxy {visual_error:.4f}; no rendered comparison "
+           f"was measured" if not visual_measured else
+           f"measured visual error {visual_error:.4f}",
+           hard=False, checked=visual_measured)
 
     hard_failed = [check for check in checks
                    if check["status"] == "failed" and check["hard"]]
     soft_failed = [check for check in checks
                    if check["status"] == "failed" and not check["hard"]]
+    hard_unchecked = [check for check in checks
+                      if check["status"] == "not_checked" and check["hard"]]
     if hard_failed:
         status = "failed"
-    elif soft_failed or warnings:
+    elif hard_unchecked or soft_failed or warnings:
         status = "needs_review"
     else:
         status = "passed"
@@ -208,10 +247,14 @@ def validate_candidate(graph: LocationGraph, report: dict, candidate: dict,
         "location": graph.location,
         "candidate_id": candidate.get("candidate_id"),
         "status": status,
+        "evidence_level": "built" if built is not None else "predicted",
+        "accepted_for_apply": status == "passed" and built is not None,
         "passed": [check["id"] for check in checks
                    if check["status"] == "passed"],
         "failed": [check["id"] for check in checks
                    if check["status"] == "failed"],
+        "not_checked": [check["id"] for check in checks
+                        if check["status"] == "not_checked"],
         "checks": checks,
         "warnings": sorted(set(warnings)),
     }

@@ -41,7 +41,23 @@ class SimplifySettings:
     max_error_ratio: float = 0.05
     crease_angle_deg: float = 35.0
     protect_regions: tuple[str, ...] = ()
+    # Model-space X/Y boxes [x0, y0, x1, y1] from AI/human region annotations.
+    # Vertices inside a box are locked, so two regions of the same semantic
+    # type still protect different parts of the mesh.
+    protect_boxes: tuple[tuple[float, float, float, float], ...] = ()
     protect_thin: bool = False
+    # Lock every vertex of a connected component with at most this many
+    # triangles.  Such a component has nothing worth simplifying, and a collapse
+    # can delete it outright.  0 disables the lock; the structural guard below
+    # still prevents deletion either way.
+    protect_small_components: int = 4
+    # Quality gate: after simplifying, check that every original component is
+    # still covered by the new surface.  A mesh that fails is returned
+    # unchanged, because a component that no longer represents its shape is
+    # worse than a mesh that did not reach its target ratio.
+    verify_components: bool = True
+    # Coverage tolerance as a fraction of the mesh bounding-box diagonal.
+    component_tolerance_ratio: float = 0.01
 
     def to_dict(self) -> dict:
         return {
@@ -64,7 +80,11 @@ class SimplifySettings:
             "max_error_ratio": self.max_error_ratio,
             "crease_angle_deg": self.crease_angle_deg,
             "protect_regions": list(self.protect_regions),
+            "protect_boxes": [list(box) for box in self.protect_boxes],
             "protect_thin": self.protect_thin,
+            "protect_small_components": self.protect_small_components,
+            "verify_components": self.verify_components,
+            "component_tolerance_ratio": self.component_tolerance_ratio,
         }
 
     @classmethod
@@ -73,6 +93,11 @@ class SimplifySettings:
         values = {k: v for k, v in (data or {}).items() if k in known}
         if "protect_regions" in values:
             values["protect_regions"] = tuple(values["protect_regions"] or ())
+        if "protect_boxes" in values:
+            values["protect_boxes"] = tuple(
+                tuple(float(v) for v in box)
+                for box in (values["protect_boxes"] or ())
+                if isinstance(box, (list, tuple)) and len(box) == 4)
         return cls(**values)
 
 
@@ -104,6 +129,111 @@ def _plane_q(n: np.ndarray, d: float, weight: float) -> np.ndarray:
 def _qerr(q: np.ndarray, p: np.ndarray) -> float:
     h = np.array((p[0], p[1], p[2], 1.0))
     return max(float(h @ q @ h), 0.0)
+
+
+def _point_triangle_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray,
+                             c: np.ndarray) -> np.ndarray:
+    """Distance from point p to each triangle (a, b, c), vectorised."""
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = np.einsum("ij,ij->i", ab, ap)
+    d2 = np.einsum("ij,ij->i", ac, ap)
+    bp = p - b
+    d3 = np.einsum("ij,ij->i", ab, bp)
+    d4 = np.einsum("ij,ij->i", ac, bp)
+    cp = p - c
+    d5 = np.einsum("ij,ij->i", ab, cp)
+    d6 = np.einsum("ij,ij->i", ac, cp)
+
+    closest = np.empty_like(a)
+    done = np.zeros(len(a), dtype=bool)
+
+    m = (d1 <= 0) & (d2 <= 0)
+    closest[m] = a[m]
+    done |= m
+    m = (~done) & (d3 >= 0) & (d4 <= d3)
+    closest[m] = b[m]
+    done |= m
+    m = (~done) & (d6 >= 0) & (d5 <= d6)
+    closest[m] = c[m]
+    done |= m
+
+    vc = d1 * d4 - d3 * d2
+    m = (~done) & (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+    if m.any():
+        denom = d1[m] - d3[m]
+        v = np.where(np.abs(denom) > 1e-30,
+                     d1[m] / np.where(denom == 0, 1, denom), 0.0)
+        closest[m] = a[m] + v[:, None] * ab[m]
+    done |= m
+
+    vb = d5 * d2 - d1 * d6
+    m = (~done) & (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+    if m.any():
+        denom = d2[m] - d6[m]
+        w = np.where(np.abs(denom) > 1e-30,
+                     d2[m] / np.where(denom == 0, 1, denom), 0.0)
+        closest[m] = a[m] + w[:, None] * ac[m]
+    done |= m
+
+    va = d3 * d6 - d5 * d4
+    m = (~done) & (va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0)
+    if m.any():
+        denom = (d4[m] - d3[m]) + (d5[m] - d6[m])
+        w = np.where(np.abs(denom) > 1e-30,
+                     (d4[m] - d3[m]) / np.where(denom == 0, 1, denom), 0.0)
+        closest[m] = b[m] + w[:, None] * (c[m] - b[m])
+    done |= m
+
+    m = ~done
+    if m.any():
+        denom = va[m] + vb[m] + vc[m]
+        safe = np.where(np.abs(denom) > 1e-30, denom, 1.0)
+        v = vb[m] / safe
+        w = vc[m] / safe
+        closest[m] = a[m] + v[:, None] * ab[m] + w[:, None] * ac[m]
+
+    return np.linalg.norm(p - closest, axis=1)
+
+
+def _components_lost(triangles: np.ndarray, positions: np.ndarray,
+                     tri_comp: np.ndarray, comp_tris: dict[int, int],
+                     out_pos: np.ndarray, out_tri: np.ndarray,
+                     tolerance: float, samples: int = 3) -> int:
+    """Original components with no simplified surface within `tolerance`.
+
+    The structural guard keeps every component alive, but a component can still
+    be squashed into a sliver that no longer represents its shape.  This is the
+    quality gate: it samples triangle centroids (which lie on the surface) and
+    asks whether the simplified mesh still covers them.
+    """
+    if out_tri.size == 0:
+        return len(comp_tris)
+    a = out_pos[out_tri[:, 0]]
+    b = out_pos[out_tri[:, 1]]
+    c = out_pos[out_tri[:, 2]]
+
+    by_comp: dict[int, list[int]] = {}
+    for ti in range(len(triangles)):
+        by_comp.setdefault(int(tri_comp[ti]), []).append(ti)
+
+    lost = 0
+    for root, tris in by_comp.items():
+        if len(tris) > samples:
+            step = len(tris) / float(samples)
+            picked = [tris[int(i * step)] for i in range(samples)]
+        else:
+            picked = tris
+        covered = False
+        for ti in picked:
+            centre = positions[triangles[ti]].mean(axis=0)
+            if float(_point_triangle_distance(centre, a, b, c).min()) <= tolerance:
+                covered = True
+                break
+        if not covered:
+            lost += 1
+    return lost
 
 
 def _optimal_point(q: np.ndarray, a: np.ndarray, b: np.ndarray,
@@ -349,6 +479,13 @@ def _simplify_mesh(mesh: MeshData, target: int,
                 continue
             locked[pos[:, axis] <= lo[axis] + tol] = True
             locked[pos[:, axis] >= hi[axis] - tol] = True
+    for box in settings.protect_boxes:
+        x0, y0, x1, y1 = (float(v) for v in box)
+        lo_x, hi_x = min(x0, x1), max(x0, x1)
+        lo_y, hi_y = min(y0, y1), max(y0, y1)
+        inside = ((pos[:, 0] >= lo_x) & (pos[:, 0] <= hi_x)
+                  & (pos[:, 1] >= lo_y) & (pos[:, 1] <= hi_y))
+        locked[inside] = True
     protect = set(settings.protect_regions)
     if "silhouette" in protect:
         protect.add("outer_silhouette")
@@ -386,6 +523,18 @@ def _simplify_mesh(mesh: MeshData, target: int,
     for ti, tri in enumerate(T):
         root = uf.find(int(tri[0]))
         comp_tris[root] = comp_tris.get(root, 0) + 1
+    if settings.protect_small_components > 0:
+        # A component this small has nothing worth simplifying, and a collapse
+        # can delete it entirely.  Locking its vertices keeps it alive; the
+        # thin-parts rule below only covers components that are also flat.
+        comp_verts: dict[int, list[int]] = {}
+        for v in range(n):
+            comp_verts.setdefault(uf.find(v), []).append(v)
+        for root, count in comp_tris.items():
+            if count > settings.protect_small_components:
+                continue
+            for v in comp_verts.get(root, ()):
+                locked[v] = True
     if settings.protect_thin or "thin_parts" in protect:
         comp_verts: dict[int, list[int]] = {}
         for v in range(n):
@@ -476,7 +625,16 @@ def _simplify_mesh(mesh: MeshData, target: int,
     max_error = settings.max_error_ratio * diag
     uv_tol = 1e-6
     reject = {"locked": 0, "move": 0, "degenerate": 0, "flip": 0,
-              "sliver": 0, "linalg": 0}
+              "sliver": 0, "linalg": 0, "component": 0}
+
+    # Structural guard: a collapse must never take a connected component to
+    # zero triangles.  Without this a fence post or a railing simply disappears,
+    # and preserve_bbox hides it -- the bounds and the area stay right while the
+    # piece is gone.
+    tri_comp = np.empty(m, dtype=np.int64)
+    for ti, tri in enumerate(T):
+        tri_comp[ti] = uf.find(int(tri[0]))
+    comp_alive = dict(comp_tris)
 
     def edge_cost(u: int, vv: int):
         if not (alive_v[u] and alive_v[vv]):
@@ -563,8 +721,40 @@ def _simplify_mesh(mesh: MeshData, target: int,
             return
         alive_t[ti] = False
         live_triangles -= 1
+        comp_alive[int(tri_comp[ti])] -= 1
         for x in tri_vert[ti]:
             v_tris[int(x)].discard(ti)
+
+    def collapse_kills(u: int, vv: int) -> list[int]:
+        """Triangles this collapse would remove."""
+        killed = []
+        for ti in v_tris[u]:
+            if not alive_t[ti]:
+                continue
+            tri = tri_vert[ti]
+            if u in tri and vv in tri:
+                killed.append(ti)
+                continue
+            a = vv if int(tri[0]) == u else int(tri[0])
+            b = vv if int(tri[1]) == u else int(tri[1])
+            c = vv if int(tri[2]) == u else int(tri[2])
+            if a == b or b == c or a == c:
+                killed.append(ti)
+        return killed
+
+    def collapse_is_safe(u: int, vv: int) -> bool:
+        """False when the collapse would empty a connected component."""
+        killed = collapse_kills(u, vv)
+        if not killed:
+            return True
+        per_comp: dict[int, int] = {}
+        for ti in killed:
+            root = int(tri_comp[ti])
+            per_comp[root] = per_comp.get(root, 0) + 1
+        for root, count in per_comp.items():
+            if comp_alive.get(root, 0) - count <= 0:
+                return False
+        return True
 
     def collapse(u: int, vv: int, p: np.ndarray, q: np.ndarray):
         nonlocal live_triangles
@@ -607,6 +797,9 @@ def _simplify_mesh(mesh: MeshData, target: int,
             continue
         res = edge_cost(u, vv)
         if res is None:
+            continue
+        if not collapse_is_safe(u, vv):
+            reject["component"] += 1
             continue
         _cost, p, q = res
         collapse(u, vv, p, q)
@@ -780,6 +973,19 @@ def _simplify_mesh(mesh: MeshData, target: int,
         "bbox_diagonal": diag,
         "settings": settings.to_dict(),
     }
+    if settings.verify_components:
+        lost = _components_lost(T, pos, tri_comp, comp_tris,
+                                result.positions, result.triangles,
+                                tolerance=settings.component_tolerance_ratio * diag)
+        stats["components_lost"] = int(lost)
+        if lost:
+            # A component that no longer represents its shape is worse than a
+            # mesh that missed its target ratio.  Fall back to the source.
+            fallback = mesh.clone()
+            stats["triangle_after"] = int(fallback.triangle_count)
+            stats["vertex_after"] = int(fallback.vertex_count)
+            stats["fallback"] = "component coverage"
+            return SimplifyResult(fallback, stats)
     return SimplifyResult(result, stats)
 
 

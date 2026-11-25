@@ -82,5 +82,27 @@ class DdsTests(unittest.TestCase):
         self.assertIsNone(read_dds_header(b"not a dds"))
 
 
+class ModelFactsTests(unittest.TestCase):
+    def test_collision_shape_type_attribute(self):
+        import importlib.util
+        import os
+        import sys
+        tools = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        assets = os.path.join(tools, "assets")
+        if assets not in sys.path:
+            sys.path.insert(0, assets)
+        niflod_helpers = os.path.join(tools, "niflod", "tests", "helpers.py")
+        spec = importlib.util.spec_from_file_location(
+            "niflod_test_helpers", niflod_helpers)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from locopt.location_graph import _model_info_from_scene
+        info = _model_info_from_scene(module.make_nif(collision=True))
+        self.assertIsNone(info.get("error"))
+        self.assertGreater(info["collision_shapes"], 0)
+        self.assertGreater(info["collision_triangles"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ commands.  Approval itself stays an explicit CLI action.
 from __future__ import annotations
 
 import html
+import importlib.util
 import json
 import os
 
@@ -77,6 +78,23 @@ def _load(path: str):
         return json.load(handle)
 
 
+def _capabilities() -> dict:
+    """Load the asset capability report without making author depend on it."""
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets", "capabilities.py")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "ce_asset_capabilities", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.build_capabilities()
+    except Exception:  # noqa: BLE001 - the review page must still render
+        return {}
+
+
 def _badge(label: str, kind: str = "") -> str:
     return f'<span class="badge {kind}">{html.escape(label)}</span>'
 
@@ -96,6 +114,8 @@ def _state_badges(job: dict, recipe: dict | None) -> str:
         badges.append(_badge(f"validation {validation}", "warn"))
     if review == "approved" and state == "approved":
         badges.append(_badge("approved for automatic use", "ok"))
+    elif state == "preserved":
+        badges.append(_badge("preserved as-is", "warn"))
     elif state in ("needs_review", "validated") or review in (
             "needs_review", "validated", "pending"):
         badges.append(_badge("human review pending", "warn"))
@@ -107,6 +127,44 @@ def _state_badges(job: dict, recipe: dict | None) -> str:
 
 def _relative_link(from_dir: str, target: str) -> str:
     return os.path.relpath(target, from_dir).replace("\\", "/")
+
+
+def _capability_badges(capabilities: dict) -> str:
+    if not capabilities:
+        return ""
+    c3m = capabilities.get("c3m_conversion") or {}
+    simplification = capabilities.get(
+        "deformation_preserving_simplification") or {}
+    badges = [
+        _badge("skinned inspection: supported", "ok"),
+        _badge("C3M conversion: " + (
+            "supported" if c3m.get("supported") else "unsupported"),
+            "ok" if c3m.get("supported") else "bad"),
+    ]
+    if simplification.get("supported"):
+        badges.append(_badge("deformation-preserving simplification: yes", "ok"))
+    else:
+        badges.append(_badge(
+            "deformation-preserving simplification: not verified", "warn"))
+    modes = c3m.get("modes") or {}
+    for name, info in sorted(modes.items()):
+        if info.get("status") == "experimental":
+            badges.append(_badge(f"{name}: experimental", "warn"))
+    return '<div class="badges">' + "".join(badges) + "</div>"
+
+
+def _optimization_notice(candidate_result: dict | None,
+                         policy: dict | None) -> str:
+    candidate_result = candidate_result or {}
+    if candidate_result.get("status") == "preserved":
+        reason = html.escape(str(candidate_result.get("reason")
+                                 or "optimization is not supported"))
+        return (f'<p class="warn">Asset preserved without optimization: '
+                f'{reason}</p>')
+    if (policy or {}).get("category") in ("character", "unknown"):
+        return ('<p class="warn">No verified optimization for this category; '
+                'the asset can be preserved.</p>')
+    return ""
 
 
 def _candidate_rows(candidate_result: dict | None) -> str:
@@ -194,7 +252,8 @@ def build_review(session, out_dir: str | None = None) -> dict:
             "candidates": candidates,
             "regions": regions.get("regions") or [],
         })
-    _write_json({"session": session.meta, "assets": assets},
+    _write_json({"session": session.meta, "assets": assets,
+                 "capabilities": _capabilities()},
                 os.path.join(out_dir, "review.json"))
     html_text = _render(session, assets, out_dir)
     index = os.path.join(out_dir, "index.html")
@@ -202,11 +261,13 @@ def build_review(session, out_dir: str | None = None) -> dict:
         handle.write(html_text)
     return {"status": "ok", "out": out_dir, "index": index,
             "review_json": os.path.join(out_dir, "review.json"),
-            "assets": len(assets)}
+            "assets": len(assets),
+            "capabilities": _capabilities()}
 
 
 def _render(session, assets: list[dict], review_dir: str) -> str:
     target = session.target
+    capabilities = _capabilities()
     cards = []
     for item in assets:
         asset_id = item["asset_id"]
@@ -224,9 +285,24 @@ def _render(session, assets: list[dict], review_dir: str) -> str:
                 failed.extend((candidate.get("validation") or {}).get(
                     "errors") or [])
         regions = item["regions"]
+        preserved = (str(job.get("status")) == "preserved"
+                     or (item["candidates"] or {}).get("status") == "preserved")
         command = f"ce-author approve {session.root} {asset_id} --actor human"
         reject = (f"ce-author reject {session.root} {asset_id} "
                   f"--actor human --reason \"...\"")
+        if preserved:
+            toolbar = ('<p class="meta">No recipe approval is needed: the asset '
+                       'is preserved as-is.</p>')
+        else:
+            toolbar = f"""
+  <div class="toolbar">
+    <button onclick="copyCommand('cmd-{html.escape(asset_id)}')">
+      Copy approve command</button>
+    <button onclick="copyCommand('rej-{html.escape(asset_id)}')">
+      Copy reject command</button>
+  </div>
+  <pre id="cmd-{html.escape(asset_id)}">{html.escape(command)}</pre>
+  <pre id="rej-{html.escape(asset_id)}">{html.escape(reject)}</pre>"""
         cards.append(f"""
 <section class="asset" id="{html.escape(asset_id)}">
   <h2>{html.escape(asset_id)}</h2>
@@ -238,6 +314,7 @@ def _render(session, assets: list[dict], review_dir: str) -> str:
      profile: {html.escape(str(policy.get('profile')))}</p>
   <h3>Evidence</h3>
   {_view_grid(evidence, evidence_dir, review_dir)}
+  {_optimization_notice(item["candidates"], policy)}
   <h3>Candidates</h3>
   {_candidate_rows(item["candidates"])}
   <h3>Protected regions</h3>
@@ -251,14 +328,7 @@ def _render(session, assets: list[dict], review_dir: str) -> str:
   <details><summary>Recipe</summary>
     <pre>{html.escape(json.dumps(recipe, indent=2)[:12000])}</pre>
   </details>
-  <div class="toolbar">
-    <button onclick="copyCommand('cmd-{html.escape(asset_id)}')">
-      Copy approve command</button>
-    <button onclick="copyCommand('rej-{html.escape(asset_id)}')">
-      Copy reject command</button>
-  </div>
-  <pre id="cmd-{html.escape(asset_id)}">{html.escape(command)}</pre>
-  <pre id="rej-{html.escape(asset_id)}">{html.escape(reject)}</pre>
+  {toolbar}
 </section>""")
     counts = {}
     for item in assets:
@@ -280,6 +350,7 @@ def _render(session, assets: list[dict], review_dir: str) -> str:
     {html.escape(str(target.get('platform')))}
     · tool {html.escape(str(session.meta.get('tool_version')))}
     · {html.escape(summary)}</div>
+  {_capability_badges(capabilities)}
   <div class="meta">Validation passed is not approval. Only recipes with
     state <code>approved</code> are exported.</div>
 </header>

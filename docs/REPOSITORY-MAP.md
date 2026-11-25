@@ -44,10 +44,12 @@ There is no root `README.md`. The closest user-facing entry points are
 | `BUILD-AND-TEST.md` | **Canonical** | Build, test, emulator, CI and debug-switch commands |
 | `ASSET-PIPELINE.md` | **Canonical** | Deterministic pipeline, AI boundary, status/hash rules |
 | `AUTHOR.md` | **Canonical** | `ce-author` contracts, evidence, candidates, providers, sessions, review, packs |
+| `STUDIO.md` | **Canonical** | Studio application layer: project/run/task contracts, M1 scope, security |
 | `PROMPT-fnv-full-conversion.md` | **Operational prompt** | End-to-end base-game conversion runbook and gates |
 | `CONVERTER.md` | **Canonical** | Converter CLI, VFS, recipe packs, fallback profiles, overlay |
 | `formats/F3M.md` | **Canonical** | F3M1/F3M2 binary contract |
 | `formats/G5M.md` | **Canonical** | G5M1 game-data contract |
+| `formats/I5M.md` | **Canonical** | I5M1 item-catalog contract |
 | `formats/W5M.md` | **Canonical** | W5M1 world-index contract |
 | `formats/T3X.md` | **Canonical** | Runtime texture container usage |
 | `formats/RECIPE.md` | **Canonical** | Unified recipe envelope and statuses |
@@ -59,8 +61,11 @@ There is no root `README.md`. The closest user-facing entry points are
 | `PLAN-stage5.md` | Historical (Russian) | Stage-5 playable slice and M5 world plan |
 | `TOP-UI.md` | **Canonical** | Top-screen gameplay HUD: layout, modules, input, pause, tests |
 | `NPC.md` | **Canonical** | Placed actors: converter policy, runtime module, behaviour, save section, tests |
+| `GAMEPLAY.md` | **Canonical** | Gameplay slice: loot, effects, quests, combat, death/respawn, actor billboards |
 | `CHARACTER-CONTROLS.md` | **Canonical** | Character controls, item catalog, gunplay, ammo model, pickup persistence |
 | `PLAN-optimization.md` | Historical (Russian) | Render/streaming optimization measurements and plan |
+| `PLAN-next.md` | **Canonical** | Plan for Jolt physics, animated textures, OpenDSP audio and the ARM11 core layout |
+| `AUDIO.md` | **Canonical** | OpenDSP audio: voice policy, spatialisation, sound bank, wiring, emulator limits |
 | `RENDERING.md` | **Canonical** | Shader manifest, material key, state cache, texture budget, LOD policy, variant plan |
 | `OPTIMIZATION-REPORT.md` | **Canonical** | PICA200 optimization pass 1: changes, verification, open items, acceptance gates |
 | `AGENT_PROMPT.md` | **Contract input** | External agent role, rules and JSON API usage |
@@ -174,6 +179,8 @@ similar 3DS OS code. Any deduplication must preserve both build paths.
 | `top_ui_status.c/.h` | Compact HP/AP/ammo/radiation/effect status | `hud/top/` |
 | `top_ui_markers.c/.h` | World marker projection, edge clamping and drawing | `hud/top/` |
 | `top_ui_dialogue.c/.h` | Dialogue overlay and shared pause reason | `hud/top/` |
+| `top_ui_fps.c/.h` | Smoothed frame-rate readout in the top-left corner | `hud/top/` |
+| `dialogue.c/.h` | NPC conversation tree, input and lower-screen renderer | `runtime/` |
 | `top_ui_assets.c/.h`, `top_ui_assets.manifest` | Procedural HUD icons + converted-atlas contract | `hud/top/` |
 | `tests/` | Host unit tests for the platform-neutral UI logic | `tests/` |
 | `tools/gen_pipboy_font.py` | Generates `pipboy_font_data.h` | `tools/` |
@@ -255,8 +262,14 @@ scene, run length and CPU/GPU settings.
 | `nif.py` | NIF 20.2.0.7 reader, meshes, materials, bhk collision | library |
 | `dds.py` | DDS decode/encode | library |
 | `f3m.py` | F3M1/F3M2 reader/writer (v1–v5) | library |
-| `game_data.py` | G5M1 reader/writer (v3 written, v2–v3 read) | library |
-| `dynamic_objects.py` | REFR + base form → G5M v3 dynamic-object records | library |
+| `game_data.py` | G5M1 reader/writer (v5 written, v2–v5 read) | library |
+| `dynamic_objects.py` | REFR + base form → G5M dynamic-object records | library |
+| `npc_objects.py` | ACHR + base form → G5M NPC records, `FULL` display names | library |
+| `item_objects.py` | REFR + base form → G5M item/container records, `LVLI` expansion | library |
+| `item_index.py` | I5M1 item catalog reader/writer | library |
+| `c3m.py` | C3M1 skinned character mesh reader/writer, decimation | library |
+| `character.py` | Actor body resolution (outfit / `NIFZ`), skeleton hierarchy, batch build | library |
+| `character_index.py` | `characters.idx` (CHR1) reader/writer | library |
 | `world_index.py` | W5M1 reader/writer (v1) | library |
 | `terrain_bake.py` | Terrain layer compositing | library |
 | `cell_probe.py` | Inspect candidate cells | CLI |
@@ -284,6 +297,8 @@ world/textures/sky/...
 world/world_report.json
 world/_world_cache.json
 world/_textures.json
+characters.idx
+characters/<key>.c3m
 camera.txt
 cell.json
 ```
@@ -392,6 +407,26 @@ Canonical contract: `docs/CONVERTER.md`.
 
 Canonical contract: `docs/AUTHOR.md`. The authoring tool writes recipes; the
 converter applies them. Neither duplicates the other.
+
+---
+
+## 6.2 `tools/studio/` — application layer (M1 slice)
+
+| Path | Responsibility |
+|---|---|
+| `cli.py`, `__main__.py` | `py -3.13 -m tools.studio` / `-m studio` |
+| `runtime.py`, `capabilities.py`, `models.py` | open projects, release boundaries, status axes |
+| `services/` | project, run, candidate/review, build/verify, events, advisory AI, usage/credentials |
+| `providers/` | OpenAI Responses adapter, provider-neutral errors/contracts |
+| `storage/` | SQLite migrations, artifact store, project lock, DPAPI secret store |
+| `jobs/` | persistent scheduler, child-process worker, runners |
+| `adapters/` | shared `niflod` imports, source snapshots |
+| `api/` | local FastAPI endpoints, SSE, Host/Origin/CSRF checks |
+| `ui/` | local HTML/JS/CSS dashboard (Russian by default) |
+| `tests/` | synthetic end-to-end, scheduler, API/security tests |
+
+Canonical contract: `docs/STUDIO.md`. This is a composition layer; it is not a
+second optimizer and does not move other tool directories.
 
 ---
 

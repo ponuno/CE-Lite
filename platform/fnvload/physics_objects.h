@@ -107,7 +107,11 @@ typedef struct PhysicsBodyRuntime
     u8 sleep_frames;
     u8 contact_frames;
     float inv_mass;
-    float inv_inertia;
+    float inv_inertia;              /* scalar fallback (sphere/capsule) */
+    /* Principal inverse inertia in body-local axes.  A bottle must spin much
+     * faster around its long axis than end-over-end; a scalar inertia made
+     * every prop rotate like a ball. */
+    float inv_inertia_local[3];
     float bound_radius;
     float aabb_min[3];
     float aabb_max[3];

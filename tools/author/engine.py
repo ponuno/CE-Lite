@@ -19,8 +19,8 @@ from .classify import (classify_evidence, merge_ai_classification,
 from .evidence import evidence_hash, inspect_asset
 from .providers import AgentCall, AgentClient, NullProvider
 from .recipes import approve_recipe, make_author_recipe, write_recipe
-from .regions import (normalize_regions, optimizer_constraints,
-                      save_regions)
+from .regions import (normalize_regions, optimizer_boxes,
+                      optimizer_constraints, save_regions)
 from .schemas import REQUEST_VERSION, sha256_json, validate_request
 
 
@@ -270,10 +270,14 @@ def run_asset(session, asset_id: str, *, client: AgentClient | None = None,
 
     if candidate_result.get("status") == "preserved":
         reason = candidate_result.get("reason", "preserved by policy")
+        # Preserving an unsupported asset is a successful, terminal outcome,
+        # not a failed optimization.  The review UI can then show the reason
+        # and the asset remains usable as-is.
         session.set_asset_state(asset_id, "needs_review", actor="engine",
-                                payload={"reason": reason},
-                                job_status="needs_review")
-        return {"asset_id": asset_id, "status": "needs_review",
+                                payload={"reason": reason,
+                                         "disposition": "preserved"},
+                                job_status="preserved")
+        return {"asset_id": asset_id, "status": "preserved",
                 "classification": classification, "policy": policy,
                 "reason": reason, "candidates": candidate_result}
 
@@ -369,12 +373,16 @@ def run_asset(session, asset_id: str, *, client: AgentClient | None = None,
             save_regions(regions, os.path.join(session.asset_dir(asset_id),
                                                "regions.json"))
             new_constraints = optimizer_constraints(regions)
-            if decision.get("decision") == "select_candidate" and \
+            new_boxes = optimizer_boxes(regions)
+            if decision.get("decision") == "select_candidate" and (
                     sorted(new_constraints) != sorted(
-                        candidate_result.get("protect_regions") or []):
-                # The AI added a geometric constraint after candidates were
-                # generated. Regenerate so the optimizer actually consumes it;
-                # candidate ids carry the same ratio/weight index.
+                        candidate_result.get("protect_regions") or [])
+                    or sorted(new_boxes) != sorted(
+                        candidate_result.get("protect_boxes") or [])):
+                # The AI added a geometric constraint (flag or box) after
+                # candidates were generated. Regenerate so the optimizer
+                # actually consumes it; candidate ids carry the same
+                # ratio/weight index.
                 candidate_result = _generate_or_load_candidates(
                     session, job, policy, regions, limits)
                 session.write_json(asset_id, "candidates.json",

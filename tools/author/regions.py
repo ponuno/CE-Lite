@@ -80,6 +80,38 @@ def optimizer_constraints(regions: list[dict]) -> list[str]:
     return flags
 
 
+def optimizer_boxes(regions: list[dict]) -> list[list[float]]:
+    """Model-space boxes that must reach the optimizer as spatial constraints.
+
+    ``optimizer_constraints`` only exposes semantic flags; without these boxes
+    two AI regions of the same type would produce identical protection.  The
+    schema stores model-space boxes as ``[x0, y0, x1, y1]``.  Constraint-only
+    regions are names, not drawable boxes, and are skipped.
+    """
+    boxes: list[list[float]] = []
+    seen = set()
+    for region in regions or []:
+        if region.get("type") != "bbox" or region.get("constraint_only"):
+            continue
+        if region.get("space") != "model":
+            continue
+        bbox = region.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        try:
+            box = [float(value) for value in bbox]
+        except (TypeError, ValueError):
+            continue
+        if not (box[0] < box[2] and box[1] < box[3]):
+            continue
+        key = tuple(round(value, 6) for value in box)
+        if key in seen:
+            continue
+        seen.add(key)
+        boxes.append([round(value, 6) for value in box])
+    return sorted(boxes)
+
+
 def texture_bboxes(regions: list[dict]) -> list[dict]:
     return [region for region in regions or []
             if region.get("space") == "texture"

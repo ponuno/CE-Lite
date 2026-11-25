@@ -47,6 +47,7 @@ The writer accepts any object with ``vertices`` (list of 3-tuples),
 
 from __future__ import annotations
 
+import os
 import struct
 
 MAGIC = b"F3M1"
@@ -436,8 +437,14 @@ def _q8(value: float) -> int:
 
 def write_f3m(path: str, meshes, flip_v: bool = True,
               transparent_last: bool = False,
-              optimize_cache: bool = False) -> tuple[list[float], list[float]]:
-    """Write ``meshes`` and return (bounds_min, bounds_max)."""
+              optimize_cache: bool = False,
+              atomic: bool = False) -> tuple[list[float], list[float]]:
+    """Write ``meshes`` and return (bounds_min, bounds_max).
+
+    ``atomic`` writes ``<path>.tmp`` and renames it over ``path`` only after the
+    whole scene is complete, so an interrupted conversion can never leave a
+    truncated ``.f3m`` that the runtime would happily open.
+    """
     batches = [m for m in meshes if m.vertices and m.indices]
     if not batches:
         raise F3MError("scene has no renderable geometry")
@@ -456,10 +463,13 @@ def write_f3m(path: str, meshes, flip_v: bool = True,
 
     lo, hi = compute_bounds(batches)
 
-    with open(path, "wb") as f:
+    target = path + ".tmp" if atomic else path
+    with open(target, "wb") as f:
         f.write(SCENE_HEADER.pack(MAGIC, VERSION, len(batches), *lo, *hi))
         for mesh in batches:
             _write_mesh(f, mesh, flip_v, optimize_cache)
+    if atomic:
+        os.replace(target, path)
     return lo, hi
 
 

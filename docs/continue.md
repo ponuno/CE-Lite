@@ -673,8 +673,11 @@ make -j4 EXE='D:/SteamLibrary/steamapps/common/Fallout New Vegas enplczru/Fallou
   мелкий декор < `--lod-drop-size 96` не пишется, terrain/water копируются
   из полной ячейки. Runtime: full только для центра, ring — `.lod.f3m`;
   при смене центра роль перезагружается (`WorldCellSlot.lod_file`).
-- **Decimation отклонён.** `--decimate` (fast_simplification) даёт «месиво»:
-  QEM без UV-швов рвёт атласы. Оставлен opt-in.
+- **Decimation.** Первый `--decimate` на `fast_simplification` был отклонён:
+  QEM без UV-швов рвёт атласы. Позже production path переведён на
+  attribute-aware QEM `niflod` через `tools/niflod/nif_adapter.py`; старый
+  geometry-only fallback удалён. `--decimate` остаётся opt-in до визуальной и
+  аппаратной приёмки.
 - **Per-mesh culling + spatial split.** `--mesh-bin 2048`, AABB в `F3mMesh`,
   отсечение по 4 боковым плоскостям, near/far, мелкий дальний декор.
   37 % мешей без split, 48 % со split; `nocull.txt`/`nodist.txt` — A/B.

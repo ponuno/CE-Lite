@@ -28,12 +28,15 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(
     __file__.replace("\\", "/"))))
 
+import character
+import collision_policy
 import convert_cell
 import convert_textures
 import dynamic_objects
 import esm as esm_mod
 import f3m
 import game_data
+import item_objects
 import nif as nif_mod
 import npc_objects
 from gamefs import GameFiles
@@ -49,6 +52,15 @@ def host_path(value: str) -> str:
 # (geometry + terrain + LOD) while the 8 MiB linear heap still fits it.
 MAX_AREA_F3M_BYTES = 5 * 1024 * 1024
 MAX_AREA_TOTAL_BYTES = 7 * 1024 * 1024
+
+# F3M_MAX_CELLS in platform/fnvload/render_f3m.h.  Each cell can contribute a
+# full entry and a .mid entry, plus the shared 'lod' carpet.
+MAX_STREAM_ENTRIES = 48
+
+# F3M_MAX_MESHES in platform/fnvload/render_f3m.h.  A cell over this fails the
+# whole load on the console with only "could not start", so the converter
+# refuses to write one.  --mesh-bin is what drives the count up.
+MAX_CELL_MESHES = 192
 
 
 def safe_name(value: str) -> str:
@@ -349,10 +361,33 @@ def parse_spawn(value: str):
     return pos, yaw
 
 
-def find_spawn(esm: esm_mod.EsmFile, converted, override: str | None):
-    """Explicit --spawn, then a PlayerStart reference, then cell centre."""
+def door_spawn(esm: esm_mod.EsmFile, cell_edid: str):
+    """Landing position of the first door of an interior cell.
+
+    A door reference sits *in* its frame, so spawning on it puts the player
+    inside the wall.  The ``XTEL`` subrecord carries the position the game
+    actually teleports to, which is the ground in front of the door.
+    """
+    cell = esm.cell_by_edid(cell_edid)
+    if cell is None:
+        return None
+    for ref in esm.refs(cell):
+        if ref.teleport is None:
+            continue
+        return [ref.teleport.x, ref.teleport.y, ref.teleport.z], ref.teleport.rz
+    return None
+
+
+def find_spawn(esm: esm_mod.EsmFile, converted, override: str | None,
+               door_cell: str | None = None):
+    """Explicit --spawn, then --spawn-door, then PlayerStart, then cell centre."""
     if override:
         return parse_spawn(override)
+    if door_cell:
+        found = door_spawn(esm, door_cell)
+        if found is not None:
+            return found
+        print(f"warning: --spawn-door {door_cell}: no door with XTEL found")
     for item in converted:
         for ref in esm.refs(item["cell"]):
             form = esm.form(ref.base_id)
@@ -418,13 +453,35 @@ def append_collision_shapes(game_cell, ref, shapes) -> None:
                 indices=shape.indices))
 
 
+def append_primitive_collision(game_cell, ref) -> int:
+    """Collision for a REFR.XPRM CollisionMarker.
+
+    XPRM primitives never draw their base model, so any collider they create is
+    an invisible wall.  The original game uses them for map/room blockers, but
+    in this runtime the dataset edge and cell admission already stop the player
+    safely; keeping XPRM collision only reproduced the “invisible wall” bug.
+    The function stays as the single policy point and returns 0.
+    """
+    return 0
+
+
 def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
                      spawn_yaw: float, lod_meshes, no_doors: bool = False,
                      game=None, no_collision: bool = False,
                      center=None, radius: float = 0.0,
                      no_dynamic: bool = False, dynamic_stats: dict | None = None,
-                     no_npcs: bool = False):
-    """Build the G5M scene that mirrors the converted F3M cells."""
+                     no_npcs: bool = False, no_items: bool = False,
+                     active_refs: list | None = None,
+                     skip_vegetation_collision: bool = True):
+    """Build the G5M scene that mirrors the converted F3M cells.
+
+    ``active_refs`` is the initial-state-filtered reference list for a
+    single-cell interior.  When given, collision, doors, pickups and NPCs are
+    built from exactly that list, not from every REFR the ESM files in the
+    cell; otherwise a hidden object still leaves a collider or a pickup behind.
+    """
+    active_ids = ({ref.form_id for ref in active_refs}
+                  if active_refs is not None else None)
     cells = []
     cell_index = {item["cell"].form_id: index
                   for index, item in enumerate(converted)}
@@ -450,7 +507,8 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
         cells.append(game_cell)
         game_cells_by_grid[(gx, gy)] = game_cell
         if not no_npcs:
-            npc_objects.append_npcs(game_cell, esm, cell, dynamic_stats)
+            npc_objects.append_npcs(game_cell, esm, cell, dynamic_stats,
+                                    refs=active_refs)
 
         if game is None:
             continue
@@ -459,14 +517,40 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
         if not used_models:
             continue
         for ref in esm.refs_by_id.values():
-            form = esm.form(ref.base_id)
-            if form is None or not form.model:
+            if active_ids is not None and ref.form_id not in active_ids:
                 continue
+            if not no_collision and getattr(ref, "primitive", None) is not None:
+                if is_interior_scene:
+                    if ref.cell_id != cell.form_id:
+                        continue
+                else:
+                    rgx = math.floor(ref.x / esm_mod.CELL_SIZE)
+                    rgy = math.floor(ref.y / esm_mod.CELL_SIZE)
+                    if (rgx, rgy) != (gx, gy):
+                        continue
+                if center is not None and radius > 0:
+                    if math.hypot(ref.x - center[0],
+                                  ref.y - center[1]) > radius:
+                        continue
+                before = len(game_cell.shapes)
+                append_primitive_collision(game_cell, ref)
+                if dynamic_stats is not None:
+                    dynamic_stats["shapes"] = (
+                        dynamic_stats.get("shapes", 0) +
+                        len(game_cell.shapes) - before)
+                continue
+            form = esm.form(ref.base_id)
+            model_path = (getattr(form, "render_model", None) or
+                          getattr(form, "model", None)) if form else None
+            if form is None or not model_path:
+                continue
+            vegetation = (skip_vegetation_collision and
+                          collision_policy.is_vegetation_model(model_path))
             if form.signature == "DOOR":
                 # Doors are interaction triggers; their collision boxes would
                 # block the doorway and push the player off the threshold.
                 continue
-            model_key = form.model.replace("\\", "/").lower()
+            model_key = model_path.replace("\\", "/").lower()
             if model_key not in used_models:
                 continue
             if is_interior_scene:
@@ -483,21 +567,44 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
             shapes = model_shapes.get(model_key)
             if shapes is None:
                 try:
-                    data, _archive, _resolved = game.read_model(form.model)
-                    shapes = nif_mod.NifFile(data).collision_shapes()
+                    data, _archive, _resolved = game.read_model(model_path)
+                    shapes = nif_mod.NifFile(data).collision_shapes(
+                        strip_root=True)
                 except Exception:
                     shapes = []
                 model_shapes[model_key] = shapes
             if not shapes:
                 continue
-            if not no_collision:
+            # A reference that becomes a dynamic body must not keep a static
+            # collision copy at its spawn point: the copy would block the shot
+            # before the body and leave an invisible wall after the prop moves.
+            is_dynamic = (not no_dynamic and
+                          dynamic_objects.is_dynamic_form(form, shapes))
+            if not no_collision and not is_dynamic and not vegetation:
                 append_collision_shapes(game_cell, ref, shapes)
-            if not no_dynamic:
+            if is_dynamic:
                 dynamic_objects.append_dynamic(
                     game_cell, ref, form, shapes,
                     convert_cell.ref_matrix(ref),
                     persistent=bool(ref.flags & 0x400),
                     stats=dynamic_stats)
+                if vegetation and game_cell.dynamics:
+                    # Keep the pickable body (gourd/maize) but let the player
+                    # walk through it.  Removing the body would remove the
+                    # pickup as well.
+                    game_cell.dynamics[-1].flags |= \
+                        game_data.FLAG_NO_PLAYER_COLLIDE
+
+    if not no_items:
+        # Loose items and container contents.  A reference that already became
+        # a dynamic body is skipped: that body carries G5M_FLAG_PICKUP, so
+        # emitting an item record too would offer the same object twice.
+        for item, game_cell in zip(converted, cells):
+            skip = {body.form_id for body in game_cell.dynamics}
+            refs = (active_refs if active_refs is not None
+                    and len(converted) == 1 else None)
+            item_objects.append_items(game_cell, esm, item["cell"],
+                                      dynamic_stats, skip, refs=refs)
 
     if not no_doors:
         # Doors are often persistent references: their REFR lives in a
@@ -505,6 +612,8 @@ def build_game_scene(esm: esm_mod.EsmFile, converted, world_id, spawn,
         # contains the visible props.  Match by world position instead of
         # by ESM group membership.
         for ref in esm.refs_by_id.values():
+            if active_ids is not None and ref.form_id not in active_ids:
+                continue
             if ref.teleport is None:
                 continue
             form = esm.form(ref.base_id)
@@ -607,6 +716,8 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
         cmd.append("--no-normal-maps")
     if args.no_textures:
         cmd.append("--no-textures")
+    if getattr(args, "dynamic_visuals", False) and not args.no_dynamic:
+        cmd += ["--dynamic-visuals", "--prop-dir", out]
     # The per-cell F3M is an intermediate: keep raw NIF V here and flip once
     # when the merged scene is written below (avoids a double flip).
     cmd.append("--no-flip-v")
@@ -657,7 +768,7 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
             esm, [item], None, spawn_pos, spawn_yaw, [],
             no_doors=args.no_doors, game=game_files,
             no_collision=args.no_collision, no_dynamic=args.no_dynamic,
-            no_npcs=args.no_npcs)
+            no_npcs=args.no_npcs, no_items=args.no_items)
         game_data.write_g5m(game_path, [gscene])
         game_report = {
             "enabled": True,
@@ -677,6 +788,28 @@ def convert_interior(args, esm: esm_mod.EsmFile, game_root: str) -> int:
               f"{game_report['shapes']} shapes, "
               f"{game_report['triangles']} collision triangles, "
               f"{game_report['dynamic']} dynamic")
+        if not args.no_characters:
+            char_stats: dict = {}
+            character.build_all(
+                esm, game_files, out,
+                character.collect_actor_ids(esm, gscene.cells),
+                max_texture=args.character_max_texture,
+                triangle_budget=args.character_triangles,
+                mode=args.character_mode,
+                stats=char_stats)
+            game_report["characters"] = {
+                "assets": char_stats.get("assets", 0),
+                "actors": char_stats.get("actors", 0),
+                "triangles": char_stats.get("triangles", 0),
+                "vertices": char_stats.get("vertices", 0),
+                "mode": char_stats.get("mode"),
+                "validated": char_stats.get("validated", 0),
+                "deformation_preserving_simplification": False,
+                "capabilities": char_stats.get("capabilities", {}),
+                "errors": char_stats.get("errors", []),
+                "warnings": char_stats.get("warnings", []),
+                "review": char_stats.get("review", []),
+            }
     else:
         print("game data: skipped (use --game-data)")
 
@@ -752,7 +885,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-bake-terrain", dest="bake_terrain",
                     action="store_false",
                     help="use only the first base texture, tiled")
-    ap.add_argument("--terrain-bake-size", type=int, default=512)
+    ap.add_argument("--mesh-bin", type=float, default=0.0,
+                    help="split merged material batches into squares of this "
+                         "size in world units (0 = off).  Merging by material "
+                         "gives a batch a cell-wide bounding box, which the "
+                         "runtime frustum and occlusion tests can never "
+                         "reject; 1024-2048 restores per-object granularity "
+                         "at the cost of more draw calls")
+    ap.add_argument("--terrain-bake-size", type=int, default=128,
+                    help="baked terrain texture side in pixels (default 128; "
+                         "512 costs 170 KiB per cell and misses the "
+                         "slow-texture budget on hardware)")
     ap.add_argument("--terrain-tiling", type=float, default=2.0)
     ap.add_argument("--terrain-texture-size", type=int, default=128)
     ap.add_argument("--no-water", action="store_true",
@@ -763,12 +906,21 @@ def main(argv: list[str] | None = None) -> int:
                     help="override water opacity (0..1; default: WATR.ANAM)")
     ap.add_argument("--no-lod", action="store_true",
                     help="do not add the baked level-4 terrain LOD")
+    ap.add_argument("--no-mid-lod", dest="mid_lod", action="store_false",
+                    help="do not write the simplified cell_<gx>_<gy>.mid "
+                         "entries used by the streaming mid ring")
+    ap.add_argument("--mid-drop-size", type=float, default=96.0,
+                    help="skip props smaller than this (world units) in the "
+                         "mid tier (default 96)")
     ap.add_argument("--stream", action="store_true",
                     help="write F3M2 with one entry per cell (+ a 'lod' entry) "
                          "for camera-based streaming")
     ap.add_argument("--game-data", action="store_true",
                     help="write area.game (G5M1): terrain heights, spawn, "
                          "doors and static shapes for stage 5")
+    ap.add_argument("--spawn-door", default=None, metavar="CELL_EDID",
+                    help="spawn at the XTEL landing position of the first "
+                         "door of this interior cell (e.g. GSDocMitchellHouse)")
     ap.add_argument("--spawn", default=None,
                     help="player spawn x,y,z[,yaw_deg] (feet position; "
                          "default: first PlayerStart-like reference or the "
@@ -779,8 +931,26 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not extract bhk collision shapes into area.game")
     ap.add_argument("--no-npcs", action="store_true",
                     help="do not write G5M v4 NPC records")
+    ap.add_argument("--no-items", action="store_true",
+                    help="do not write G5M v5 item, container or NPC "
+                         "inventory records")
     ap.add_argument("--no-dynamic", action="store_true",
                     help="do not extract G5M v3 dynamic physics objects")
+    ap.add_argument("--dynamic-visuals", action="store_true",
+                    help="write props/<base>.f3m for dynamic references and "
+                         "remove their static visual/collision copies")
+    ap.add_argument("--no-characters", action="store_true",
+                    help="do not write characters.idx / characters/*.c3m "
+                         "(skinned actor bodies)")
+    ap.add_argument("--character-max-texture", type=int, default=128,
+                    help="largest actor diffuse texture side (default 128)")
+    ap.add_argument("--character-triangles", type=int, default=900,
+                    help="triangle budget per actor body in experimental mode "
+                         "(default 900)")
+    ap.add_argument("--character-mode", choices=character.BUILD_MODES,
+                    default=character.BUILD_MODE_PRESERVE,
+                    help="preserve source geometry (default) or opt into "
+                         "experimental vertex clustering")
     ap.add_argument("--lod-rings", type=int, default=1,
                     help="LOD block rings around the selected cells (default 1)")
     ap.add_argument("--lod-max-blocks", type=int, default=24,
@@ -859,13 +1029,11 @@ def main(argv: list[str] | None = None) -> int:
     build = os.path.join(out, "_build")
     os.makedirs(build, exist_ok=True)
 
-    converted = []
-    errors = []
-    for index, cell in enumerate(cells):
-        cell_dir = os.path.join(build, safe_name(f"{cell.form_id:08X}"))
+    def cell_cmd(cell, out_dir, extra):
+        """convert_cell.py invocation shared by the full and mid passes."""
         cmd = [sys.executable, convert_cell_py,
                "--game", game, "--cell", f"0x{cell.form_id:08X}",
-               "--out", cell_dir,
+               "--out", out_dir,
                f"--center={cx:.3f},{cy:.3f}",
                "--radius", f"{args.radius:.3f}",
                "--max-texture", str(args.max_texture),
@@ -878,53 +1046,99 @@ def main(argv: list[str] | None = None) -> int:
             cmd += ["--include-ref", value]
         if args.signatures:
             cmd += ["--signatures", args.signatures]
-        if args.skip_transparent:
-            cmd.append("--skip-transparent")
         if args.skip_unlit:
             cmd.append("--skip-unlit")
         if args.no_normal_maps:
             cmd.append("--no-normal-maps")
-        if not args.no_land:
-            cmd += ["--include-land", "--land-uv", str(args.land_uv),
-                    "--terrain-bake-size", str(args.terrain_bake_size),
-                    "--terrain-tiling", str(args.terrain_tiling),
-                    "--terrain-texture-size", str(args.terrain_texture_size)]
-            cmd.append("--bake-terrain" if args.bake_terrain
-                       else "--no-bake-terrain")
-        if not args.no_water:
-            cmd += ["--include-water", "--water-uv", str(args.water_uv)]
-            if args.water_alpha is not None:
-                cmd += ["--water-alpha", str(args.water_alpha)]
         if args.no_textures:
             cmd.append("--no-textures")
+        if getattr(args, "dynamic_visuals", False) and not args.no_dynamic:
+            cmd += ["--dynamic-visuals", "--prop-dir", out]
         # Intermediate per-cell F3M: raw NIF V; the merged area flips once.
         cmd.append("--no-flip-v")
+        return cmd + extra
+
+    def full_extra():
+        extra = []
+        if args.skip_transparent:
+            extra.append("--skip-transparent")
+        if not args.no_land:
+            extra += ["--include-land", "--land-uv", str(args.land_uv),
+                      "--terrain-bake-size", str(args.terrain_bake_size),
+                      "--terrain-tiling", str(args.terrain_tiling),
+                      "--terrain-texture-size", str(args.terrain_texture_size)]
+            extra.append("--bake-terrain" if args.bake_terrain
+                         else "--no-bake-terrain")
+        if not args.no_water:
+            extra += ["--include-water", "--water-uv", str(args.water_uv)]
+            if args.water_alpha is not None:
+                extra += ["--water-alpha", str(args.water_alpha)]
+        if args.mesh_bin > 0.0:
+            extra += ["--mesh-bin", str(args.mesh_bin)]
+        return extra
+
+    def mid_extra():
+        # The mid tier is objects only: the terrain carpet and the full cells
+        # draw the ground, and a second copy of it would cost memory for
+        # nothing.  Alpha-blended materials are dropped because the authored
+        # _lod.nif meshes are the ones that hung the GPU in the transparent
+        # pass (docs/HANDOFF.md, M5j).
+        return ["--use-lod", "--lod-drop-size", f"{args.mid_drop_size:.1f}",
+                "--skip-transparent"]
+
+    def read_cell_scene(cell_dir):
+        scene = f3m.read_f3m(os.path.join(cell_dir, "cell.f3m"))
+        src_tex = os.path.join(cell_dir, "textures")
+        if os.path.isdir(src_tex):
+            shutil.copytree(src_tex, os.path.join(out, "textures"),
+                            dirs_exist_ok=True)
+        return scene
+
+    converted = []
+    errors = []
+    for index, cell in enumerate(cells):
+        cell_dir = os.path.join(build, safe_name(f"{cell.form_id:08X}"))
         print(f"[{index + 1}/{len(cells)}] {cell.edid or hex(cell.form_id)}")
-        proc = subprocess.run(cmd)
+        proc = subprocess.run(cell_cmd(cell, cell_dir, full_extra()))
         if proc.returncode != 0:
             errors.append(f"0x{cell.form_id:08X}: convert_cell.py exited "
                           f"{proc.returncode}")
             continue
 
-        scene_path = os.path.join(cell_dir, "cell.f3m")
         report_path = os.path.join(cell_dir, "cell.json")
         try:
-            scene = f3m.read_f3m(scene_path)
+            scene = read_cell_scene(cell_dir)
             with open(report_path, encoding="utf-8") as f:
                 report = json.load(f)
         except Exception as exc:
             errors.append(f"0x{cell.form_id:08X}: {type(exc).__name__}: {exc}")
             continue
-        src_tex = os.path.join(cell_dir, "textures")
-        if os.path.isdir(src_tex):
-            shutil.copytree(src_tex, os.path.join(out, "textures"),
-                            dirs_exist_ok=True)
         converted.append({
             "cell": cell,
             "scene": scene,
             "report": report,
             "report_path": report_path,
+            "mid_scene": None,
         })
+
+    if args.mid_lod and converted:
+        print(f"mid: converting {len(converted)} simplified cells")
+        for index, item in enumerate(converted):
+            cell = item["cell"]
+            mid_dir = os.path.join(build,
+                                   safe_name(f"{cell.form_id:08X}") + "_mid")
+            print(f"  mid [{index + 1}/{len(converted)}] "
+                  f"{cell.edid or hex(cell.form_id)}")
+            proc = subprocess.run(cell_cmd(cell, mid_dir, mid_extra()))
+            if proc.returncode != 0:
+                errors.append(f"0x{cell.form_id:08X}: mid convert_cell.py "
+                              f"exited {proc.returncode}")
+                continue
+            try:
+                item["mid_scene"] = read_cell_scene(mid_dir)
+            except Exception as exc:
+                errors.append(f"0x{cell.form_id:08X}: mid "
+                              f"{type(exc).__name__}: {exc}")
 
     if not converted:
         print("error: no cells converted", file=sys.stderr)
@@ -982,11 +1196,14 @@ def main(argv: list[str] | None = None) -> int:
 
     area_path = os.path.join(out, "area.f3m")
     game_path = os.path.join(out, "area.game")
-    spawn_pos, spawn_yaw = find_spawn(esm, converted, args.spawn)
+    spawn_pos, spawn_yaw = find_spawn(esm, converted, args.spawn,
+                                      args.spawn_door)
     stream_cells: list[dict] = []
     if args.stream:
-        # One F3M2 entry per exterior cell; the runtime keeps a ring of
-        # cells around the camera and loads the 'lod' entry once.
+        # One F3M2 entry per exterior cell plus an optional simplified copy;
+        # the runtime keeps a full bubble and a mid ring around the camera and
+        # loads the 'lod' entry once.
+        mid_report = {"cells": 0, "triangles": 0, "full_triangles": 0}
         for item in converted:
             cell = item["cell"]
             cell_meshes = [mesh for mesh in item["scene"]["meshes"]
@@ -1001,6 +1218,32 @@ def main(argv: list[str] | None = None) -> int:
                 "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
                 "meshes": cell_meshes,
             })
+            mid_scene = item.get("mid_scene")
+            if not mid_scene:
+                continue
+            mid_meshes = [mesh for mesh in mid_scene["meshes"]
+                          if mesh.vertices and mesh.indices]
+            if not mid_meshes:
+                continue
+            mid_lo, mid_hi = f3m.compute_bounds(mid_meshes)
+            stream_cells.append({
+                "name": f"cell_{cell.grid_x}_{cell.grid_y}.mid",
+                "bounds_min": mid_lo,
+                "bounds_max": mid_hi,
+                "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
+                "meshes": mid_meshes,
+            })
+            mid_report["cells"] += 1
+            mid_report["triangles"] += sum(len(m.indices) // 3
+                                           for m in mid_meshes)
+            mid_report["full_triangles"] += sum(len(m.indices) // 3
+                                                for m in cell_meshes)
+        if mid_report["cells"]:
+            ratio = (mid_report["triangles"] /
+                     max(1, mid_report["full_triangles"]))
+            print(f"mid: {mid_report['cells']} cells, "
+                  f"{mid_report['triangles']} triangles "
+                  f"({ratio * 100:.0f}% of the full cells)")
         if lod_meshes:
             lo, hi = f3m.compute_bounds(lod_meshes)
             stream_cells.append({
@@ -1010,6 +1253,21 @@ def main(argv: list[str] | None = None) -> int:
                 "camera": {"eye": eye, "yaw": yaw, "pitch": pitch},
                 "meshes": lod_meshes,
             })
+        if len(stream_cells) > MAX_STREAM_ENTRIES:
+            print(f"error: {len(stream_cells)} F3M2 entries; the runtime "
+                  f"table holds {MAX_STREAM_ENTRIES}.  Rebuild with "
+                  f"--no-mid-lod or a smaller --radius.", file=sys.stderr)
+            return 1
+        over = [(entry["name"], len(entry["meshes"]))
+                for entry in stream_cells
+                if len(entry["meshes"]) > MAX_CELL_MESHES]
+        if over:
+            name, count = max(over, key=lambda item: item[1])
+            print(f"error: {name} has {count} meshes; the runtime cell holds "
+                  f"{MAX_CELL_MESHES}.  Rebuild with a larger --mesh-bin "
+                  f"(fewer, bigger batches) or raise F3M_MAX_MESHES.",
+                  file=sys.stderr)
+            return 1
         f3m.write_f3m2(area_path, stream_cells, flip_v=not args.no_flip_v,
                        transparent_last=True)
     else:
@@ -1033,6 +1291,7 @@ def main(argv: list[str] | None = None) -> int:
                                  center=(cx, cy), radius=args.radius,
                                  no_dynamic=args.no_dynamic,
                                  no_npcs=args.no_npcs,
+                                 no_items=args.no_items,
                                  dynamic_stats=dynamic_stats)
         game_data.write_g5m(game_path, [scene])
         game_report = {
@@ -1055,6 +1314,28 @@ def main(argv: list[str] | None = None) -> int:
               f"{game_report['triangles']} collision triangles, "
               f"{game_report['dynamic']} dynamic, "
               f"spawn {game_report['spawn']} yaw {game_report['spawn_yaw']:.3f}")
+        if not args.no_characters:
+            char_stats: dict = {}
+            character.build_all(
+                esm, game_files, out,
+                character.collect_actor_ids(esm, scene.cells),
+                max_texture=args.character_max_texture,
+                triangle_budget=args.character_triangles,
+                mode=args.character_mode,
+                stats=char_stats)
+            game_report["characters"] = {
+                "assets": char_stats.get("assets", 0),
+                "actors": char_stats.get("actors", 0),
+                "triangles": char_stats.get("triangles", 0),
+                "vertices": char_stats.get("vertices", 0),
+                "mode": char_stats.get("mode"),
+                "validated": char_stats.get("validated", 0),
+                "deformation_preserving_simplification": False,
+                "capabilities": char_stats.get("capabilities", {}),
+                "errors": char_stats.get("errors", []),
+                "warnings": char_stats.get("warnings", []),
+                "review": char_stats.get("review", []),
+            }
     else:
         print("game data: skipped (use --game-data for stage 5)")
 

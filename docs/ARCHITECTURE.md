@@ -151,11 +151,16 @@ working: `renderonly.txt`, `gameonly.txt`, `worldonly.txt`, `play.txt`,
 | `main.cpp` | Stage selection, decompiled game entry, watchdog, wrapped `free`/`realloc` diagnostics | `runtime/` or stable root entry |
 | `render_f3m.c/.h` | F3M1/F3M2 parsing, texture cache, GPU init, shader, TEV state, sky, fog, crosshair, culling, draw passes, stats | `render/` split + compatibility header |
 | `world.c/.h` | W5M1 index, per-cell ring, incremental load, prefetch, LOD slots, world draw order | `streaming/` |
-| `stream.c/.h` | Camera ring for monolithic F3M2 areas | `streaming/` |
+| `stream.c/.h` | Camera ring for monolithic F3M2 areas: full bubble, mid ring, terrain carpet | `streaming/` |
+| `cell_tier.c/.h` | Manhattan full radius, Chebyshev mid radius, slack, mid/full exclusivity | `streaming/` |
 | `game_data.c/.h` | G5M1 reader, terrain, doors, static shapes | `runtime/` or `streaming/` |
 | `collision.c/.h` | Terrain height, capsule vs static shapes, floor resolution, `collision_physics_query()` static-world adapter | `collision/` |
 | `physics*.c/.h` | Dynamic-object physics: shapes, events, body pool, broadphase, solver, world step, interaction, projectiles, save, debug draw | `physics/` |
-| `npc.c/.h` | Placed-actor pool: spawn from G5M v4, idle wander, capsule ray, damage/death, talk lines, save bridge | `actors/` |
+| `npc.c/.h` | Placed-actor pool: spawn from G5M v5, idle wander, capsule ray, damage/death, talk lines, save bridge | `actors/` |
+| `character.c/.h` | C3M1 loader, topological bone order, bind-pose resolution, procedural pose (idle/walk), CPU skinning into `CharacterOutVertex` | `actors/` |
+| `character_set.c/.h` | `characters.idx` (CHR1) FormID → asset key map, LRU cache of loaded bodies | `actors/` |
+| `item_catalog.c/.h` | I5M1 item catalog: name/value/weight/category per base object, applied over the hand-written item table | `items/` |
+| `loot.c/.h` | Container loot: authored contents from the G5M provider, random table otherwise | `items/` |
 | `player.c/.h` | Capsule player, input, gravity, fixed-step motion | `player/` |
 | `interact.c/.h` | Door ray/AABB, prompt selection | `player/` or `runtime/` |
 | `hud.c/.h` | Bottom-screen debug HUD | `hud/` |
@@ -165,6 +170,7 @@ working: `renderonly.txt`, `gameonly.txt`, `worldonly.txt`, `play.txt`,
 | `render_sort.c/.h` | Material key, stable submission order, opaque vs transparent policy, state-transition counting | `render/` |
 | `tex_budget.c/.h` | VRAM/linear byte accounting, priority + LRU eviction, pinning, over-budget reporting | `render/` |
 | `lod_select.c/.h` | Projected pixel size, five levels with dead band, sub-pixel cull | `render/` |
+| `occlusion.c/.h` | 64x36 software depth buffer, occluder rasteriser, max pyramid, conservative box test | `render/` |
 | `render_test.c/.h` | Stage-4 debug viewer | `diagnostics/` or stable debug entry |
 | `read_delay.c/.h` | Reproducible SD read delay injection | `diagnostics/` |
 | `os_3ds.c` | 3DS virtual memory, threads, game root, log | `runtime/` |
@@ -186,7 +192,9 @@ the renderer.
    world-space frustum capture, sun direction in view space.
 5. **Culling** — whole-cell conservative frustum test, per-mesh AABB/sphere
    test, distance rejection for small props, sub-pixel rejection through
-   `lod_select.c`.
+   `lod_select.c`.  Which cells exist at all is decided by `cell_tier.c`:
+   a Manhattan radius-1 full bubble, a Chebyshev radius-2 ring of `.mid`
+   entries, and the always-resident terrain carpet.
 6. **Sky** — procedural gradient dome, optional WastelandNV cloud plane.
 7. **TEV/material state** — lit/unlit, textured/untextured, alpha test,
    blend, two-sided cull, detail-map stage, bump mode.
@@ -226,6 +234,14 @@ the public `render_f3m.h` interface and the emitted GPU commands stay the same.
   texture binds, state changes, CPU update/draw time, GPU drawing/processing
   time, command-buffer usage, streaming stalls, physics step time and the
   memory trend.
+- `cpu_submit_ms` is the only honest CPU draw number: it runs from the first
+  draw command to `C3D_FrameEnd()`, so it excludes the
+  `C3D_FrameBegin(C3D_FRAME_SYNCDRAW)` wait that makes `cpu_draw_ms` track
+  `gpu_ms`. It is split into `cpu_world_ms` (`stream_draw()`),
+  `cpu_actors_ms` (`draw_characters()`) and `cpu_hud_ms` (`top_ui_draw()`).
+  `drawsplit.txt` splits every mesh into N index-range draws with identical
+  geometry and state, which is how the per-draw cost is measured rather than
+  inferred. See `docs/OPTIMIZATION-REPORT.md` §6.6.
 
 ### 3.6 Collision and player today
 
@@ -238,10 +254,17 @@ the public `render_f3m.h` interface and the emitted GPU commands stay the same.
 - Dynamic bodies (`physics*.c`) run on the same 60 Hz step. They are
   platform-neutral and reach static collision only through
   `collision_physics_query()`. See `docs/PHYSICS.md`.
-- Placed actors (`npc.c`) spawn from the G5M v4 cell, wander inside a home
+- Placed actors (`npc.c`) spawn from the G5M v5 cell, wander inside a home
   radius, face or approach the player, and share the view ray with doors and
   bodies. They are platform-neutral and reach the terrain through an
-  `NpcGroundFn` callback. See `docs/NPC.md`.
+  `NpcGroundFn` callback. Their display name is the record's `FULL` string,
+  so the dialogue box reads "Doc Mitchell", not "DocMitchell". See
+  `docs/NPC.md`.
+- Loose items and container contents travel in the same G5M v5 cell. A
+  container's authored contents are authoritative: `loot.c` asks the game
+  layer first and only rolls its own table when the record is absent. Names,
+  values and weights come from `items.idx` (`item_catalog.c`), written once
+  per world. See `docs/formats/I5M.md`.
 - This is a vertical slice, not a complete game.
 
 ---
@@ -335,6 +358,8 @@ All formats are little-endian. Field-by-field contracts live in
 | F3M2 | `F3M2` | 5 | Container of named cells for streaming/debug viewer | Same mesh encoding; per-cell header |
 | G5M1 | `G5M1` | 3 written; 2–3 read | Terrain, spawn, doors, static collision, dynamic objects | v2 adds world AABB per static shape; v3 adds the per-cell dynamic-object section |
 | W5M1 | `W5M1` | 1 | World grid, cell/LOD bounds, spawn, texture/cell/LOD roots | File names derived from grid; no offsets |
+| C3M1 | `C3M1` | 1 | One actor body: skeleton, bind-pose skinned mesh, outfit texture | No animation data; the pose is procedural |
+| CHR1 | `CHR1` | 1 | `characters.idx`: base FormID → C3M asset key | Missing file is not an error; actors keep their billboards |
 | `.t3x` | tex3ds | — | ETC1/ETC1A4 diffuse, RGB8 normal maps | VRAM strongly preferred; compressed sampling from linear is not a supported hardware path |
 | DDS output | DDS | — | BC1/BC2/BC3/BC5 or uncompressed RGBA | Format defaults to source unless a recipe/profile allows otherwise |
 | NIF | `NetImmerse File Format` | 20.2.0.7 / BSVER 34 | Input; output is a byte-copy with mesh blocks replaced | Only static FNV/FO3 supported; Oblivion 20.0.0.5 unsupported |
@@ -482,7 +507,7 @@ Gates:
 | Streaming | Incremental one-mesh load | No per-frame byte budget, no async prefetch |
 | LOD runtime | `lod_select.c` computes projected size and a sub-pixel cull; F3M stores one mesh per object so no level switching | Fixed distance heuristics still decide the rest |
 | HLOD/impostors | Offline tools exist | No runtime shader/support |
-| Culling | Cell + mesh frustum + distance + sub-pixel | No occlusion/portal/PVS |
+| Culling | Cell + mesh frustum + distance + sub-pixel; `occlusion.c` adds a coarse software depth buffer, opt-in via `occl.txt` | Occlusion culls 1.1% because merged batches have cell-wide boxes; no portal/PVS |
 | Collision | Terrain + static bhk primitives | No MOPP rebuild |
 | Dynamic physics | Box/sphere/capsule bodies, 64 max, one save file, `safe`/`balanced`/`performance` budgets, broadphase timing | No ragdolls/vehicles/cloth; convex hulls approximated as boxes; one static mesh per query; hitscan gunplay does not spawn projectiles |
 | Placed actors | 64 max, idle wander, capsule ray, damage/death, save state | No skeleton/animation, navmesh, factions, combat AI or enemy fire |

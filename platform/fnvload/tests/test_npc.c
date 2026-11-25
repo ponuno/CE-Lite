@@ -22,6 +22,12 @@ static int s_checks;
     } \
 } while (0)
 
+/* The shipped human C3M is 128 units from the soles to the top of the hair, and
+ * the converter now writes that height.  TEST_EYE_Z is chest height, 0.72 of
+ * the body, which is where the weapon ray is aimed in the tests below. */
+#define TEST_HEIGHT 128.0f
+#define TEST_EYE_Z  92.0f
+
 static void make_desc(NpcSpawnDesc* desc, u32 form_id, const char* name,
                       float x, float y, float z, u32 flags)
 {
@@ -29,14 +35,14 @@ static void make_desc(NpcSpawnDesc* desc, u32 form_id, const char* name,
     desc->form_id = form_id;
     desc->base_form_id = form_id + 1;
     desc->cell_id = 0x000DAEBB;
-    desc->flags = flags;
+    desc->flags = flags | NPC_FLAG_HUMANOID;
     desc->pos[0] = x;
     desc->pos[1] = y;
     desc->pos[2] = z;
     desc->yaw = 0.0f;
     desc->health = 50.0f;
     desc->radius = 16.0f;
-    desc->height = 72.0f;
+    desc->height = TEST_HEIGHT;
     snprintf(desc->name, sizeof desc->name, "%s", name);
 }
 
@@ -99,7 +105,7 @@ static void test_raycast(void)
 {
     NpcWorld world;
     NpcSpawnDesc descs[2];
-    float eye[3] = { 0.0f, 0.0f, 1000.0f + 36.0f };
+    float eye[3] = { 0.0f, 0.0f, 1000.0f + TEST_EYE_Z };
     float dist = -1.0f;
     int hit;
 
@@ -134,7 +140,7 @@ static void test_raycast(void)
     /* The eye inside the capsule still hits at zero range. */
     eye[0] = 100.0f;
     eye[1] = 0.0f;
-    eye[2] = 1000.0f + 36.0f;
+    eye[2] = 1000.0f + TEST_EYE_Z;
     hit = npc_raycast(&world, eye, 0.0f, 0.0f, NPC_REACH, &dist);
     CHECK(hit == 0);
     CHECK(dist == 0.0f);
@@ -226,7 +232,7 @@ static void test_wander(void)
     npc_world_spawn(&world, &desc, 1);
 
     for (i = 0; i < 600; ++i)
-        npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, false);
+        npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, false, NULL, 0);
     npc = npc_world_at(&world, 0);
     CHECK(npc != NULL);
     dx = npc->pos[0] - npc->home[0];
@@ -239,7 +245,7 @@ static void test_wander(void)
         float before[3];
         memcpy(before, npc->pos, sizeof before);
         for (i = 0; i < 60; ++i)
-            npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, true);
+            npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, true, NULL, 0);
         CHECK(npc->pos[0] == before[0]);
         CHECK(npc->pos[1] == before[1]);
     }
@@ -259,7 +265,7 @@ static void test_hostile_approach(void)
               NPC_FLAG_HOSTILE);
     npc_world_spawn(&world, &desc, 1);
     for (i = 0; i < 600; ++i)
-        npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, false);
+        npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, false, NULL, 0);
     npc = npc_world_at(&world, 0);
     dist = sqrtf(npc->pos[0] * npc->pos[0] + npc->pos[1] * npc->pos[1]);
     CHECK(dist <= NPC_APPROACH_DISTANCE + 2.0f);
@@ -273,7 +279,7 @@ static void test_hostile_approach(void)
               NPC_FLAG_FRIENDLY);
     npc_world_spawn(&world, &desc, 1);
     for (i = 0; i < 600; ++i)
-        npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, false);
+        npc_world_update(&world, 1.0f / 60.0f, player, 0.0f, false, NULL, 0);
     npc = npc_world_at(&world, 0);
     dist = sqrtf(npc->pos[0] * npc->pos[0] + npc->pos[1] * npc->pos[1]);
     CHECK(dist > NPC_APPROACH_DISTANCE);
@@ -404,6 +410,295 @@ static void test_save_section(void)
     CHECK(save_npc_write(&writer, in, 2) == SAVE_BAD_SECTION);
 }
 
+/* ---- melee combat -------------------------------------------------------- */
+
+static int run_frames(NpcWorld* world, int frames, const float player[3],
+                      NpcAttackEvent* events, int capacity)
+{
+    int i, total = 0;
+    for (i = 0; i < frames; ++i)
+        total += npc_world_update(world, 1.0f / 60.0f, player, 0.0f, false,
+                                  events, capacity);
+    return total;
+}
+
+static void test_attack_lands(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc desc;
+    NpcAttackEvent events[4];
+    float player[3] = { 0.0f, 0.0f, 1000.0f };
+    int landed;
+
+    npc_world_init(&world);
+    /* Inside NPC_ATTACK_RANGE, so the actor stops and strikes. */
+    make_desc(&desc, 0x00100001, "RAIDER", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    npc_world_spawn(&world, &desc, 1);
+
+    /* The first strike lands after the wind-up, well inside one second. */
+    landed = run_frames(&world, 60, player, events, 4);
+    CHECK(landed == 1);
+    CHECK(events[0].form_id == 0x00100001);
+    CHECK(events[0].base_form_id == 0x00100002);
+    CHECK(strcmp(events[0].name, "RAIDER") == 0);
+    CHECK(events[0].damage == NPC_ATTACK_DAMAGE);
+    CHECK(events[0].from[0] == 40.0f);
+    CHECK(events[0].from[2] == 1000.0f);
+
+    /* The next strike waits out NPC_ATTACK_INTERVAL plus the wind-up. */
+    landed = run_frames(&world, 140, player, events, 4);
+    CHECK(landed == 1);
+    CHECK(events[0].damage == NPC_ATTACK_DAMAGE);
+
+    /* Nothing lands in the gap between two strikes. */
+    landed = run_frames(&world, 60, player, events, 4);
+    CHECK(landed == 0);
+}
+
+static void test_attack_range(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc desc;
+    NpcAttackEvent events[4];
+    float player[3] = { 0.0f, 0.0f, 1000.0f };
+    const Npc* npc;
+
+    npc_world_init(&world);
+    make_desc(&desc, 0x00100001, "RAIDER", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    npc_world_spawn(&world, &desc, 1);
+
+    /* Start a wind-up, then step out of reach: the strike is cancelled. */
+    CHECK(run_frames(&world, 10, player, events, 4) == 0);
+    npc = npc_world_at(&world, 0);
+    CHECK(npc->attacking);
+    CHECK(npc->windup > 0.0f);
+
+    player[0] = 200.0f;
+    CHECK(run_frames(&world, 60, player, events, 4) == 0);
+    CHECK(!npc->attacking);
+    CHECK(npc->windup == 0.0f);
+
+    /* Walking back into reach resumes the attack. */
+    player[0] = 0.0f;
+    CHECK(run_frames(&world, 120, player, events, 4) >= 1);
+}
+
+static void test_attack_only_hostile(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc desc;
+    NpcAttackEvent events[4];
+    float player[3] = { 0.0f, 0.0f, 1000.0f };
+
+    /* A friendly actor in reach never strikes. */
+    npc_world_init(&world);
+    make_desc(&desc, 0x00100001, "FRIEND", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_FRIENDLY);
+    npc_world_spawn(&world, &desc, 1);
+    CHECK(run_frames(&world, 300, player, events, 4) == 0);
+
+    /* A dead hostile never strikes either. */
+    npc_world_init(&world);
+    make_desc(&desc, 0x00100002, "CORPSE", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    npc_world_spawn(&world, &desc, 1);
+    CHECK(npc_damage(&world, 0, 1000.0f));
+    CHECK(run_frames(&world, 300, player, events, 4) == 0);
+
+    /* A hostile outside NPC_NOTICE_RADIUS ignores the player entirely. */
+    npc_world_init(&world);
+    make_desc(&desc, 0x00100003, "DISTANT", 2000.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    npc_world_spawn(&world, &desc, 1);
+    CHECK(run_frames(&world, 300, player, events, 4) == 0);
+}
+
+static void test_attack_damage_scaling(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc desc;
+    NpcAttackEvent events[4];
+    float player[3] = { 0.0f, 0.0f, 1000.0f };
+
+    /* A tougher actor hits harder, clamped at NPC_ATTACK_DAMAGE_MAX. */
+    npc_world_init(&world);
+    make_desc(&desc, 0x00100001, "BOSS", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    desc.health = 200.0f;
+    npc_world_spawn(&world, &desc, 1);
+    CHECK(run_frames(&world, 60, player, events, 4) == 1);
+    CHECK(events[0].damage == NPC_ATTACK_DAMAGE_MAX);
+
+    /* A frail actor still hurts, clamped at NPC_ATTACK_DAMAGE_MIN. */
+    npc_world_init(&world);
+    make_desc(&desc, 0x00100002, "WEAK", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    desc.health = 10.0f;
+    npc_world_spawn(&world, &desc, 1);
+    CHECK(run_frames(&world, 60, player, events, 4) == 1);
+    CHECK(events[0].damage == NPC_ATTACK_DAMAGE_MIN);
+}
+
+static void test_attack_event_capacity(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc descs[3];
+    NpcAttackEvent events[4];
+    float player[3] = { 0.0f, 0.0f, 1000.0f };
+
+    npc_world_init(&world);
+    make_desc(&descs[0], 0x00100001, "A", 40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    make_desc(&descs[1], 0x00100002, "B", 0.0f, 40.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    make_desc(&descs[2], 0x00100003, "C", -40.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    npc_world_spawn(&world, descs, 3);
+
+    /* Three actors land in the same window; the capacity caps the report. */
+    CHECK(run_frames(&world, 60, player, events, 1) == 1);
+    CHECK(run_frames(&world, 200, player, events, 4) == 3);
+
+    /* A NULL buffer is allowed and simply reports nothing. */
+    CHECK(run_frames(&world, 200, player, NULL, 0) == 0);
+}
+
+static void test_raycast_corpse(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc descs[2];
+    float eye[3] = { 0.0f, 0.0f, 1000.0f + TEST_EYE_Z };
+    float dist = -1.0f;
+
+    npc_world_init(&world);
+    make_desc(&descs[0], 0x00100001, "LIVE", 100.0f, 0.0f, 1000.0f,
+              NPC_FLAG_FRIENDLY);
+    make_desc(&descs[1], 0x00100002, "DEAD", 200.0f, 0.0f, 1000.0f,
+              NPC_FLAG_FRIENDLY);
+    npc_world_spawn(&world, descs, 2);
+    CHECK(npc_damage(&world, 1, 1000.0f));
+
+    /* The live actor is the weapon target; the corpse is not. */
+    CHECK(npc_raycast(&world, eye, 0.0f, 0.0f, NPC_REACH, &dist) == 0);
+    CHECK(npc_raycast_corpse(&world, eye, 0.0f, 0.0f, 512.0f, &dist) == 1);
+    CHECK(dist > 180.0f && dist < 200.0f);
+
+    /* Kill the near actor too: the corpse ray now finds it first. */
+    CHECK(npc_damage(&world, 0, 1000.0f));
+    CHECK(npc_raycast(&world, eye, 0.0f, 0.0f, NPC_REACH, &dist) == -1);
+    CHECK(npc_raycast_corpse(&world, eye, 0.0f, 0.0f, 512.0f, &dist) == 0);
+
+    /* Looking away finds nothing. */
+    CHECK(npc_raycast_corpse(&world, eye, 3.14159265f, 0.0f, 512.0f,
+                             &dist) == -1);
+}
+
+static void test_raycast_dir(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc descs[2];
+    float eye[3] = { 0.0f, 0.0f, 1000.0f + TEST_EYE_Z };
+    float dir[3] = { 1.0f, 0.0f, 0.0f };
+    float dist = -1.0f;
+
+    npc_world_init(&world);
+    make_desc(&descs[0], 0x00100001, "NEAR", 100.0f, 0.0f, 1000.0f,
+              NPC_FLAG_FRIENDLY);
+    make_desc(&descs[1], 0x00100002, "FAR", 200.0f, 0.0f, 1000.0f,
+              NPC_FLAG_FRIENDLY);
+    npc_world_spawn(&world, descs, 2);
+
+    /* The weapon path uses an explicit direction, not yaw/pitch. */
+    CHECK(npc_raycast_dir(&world, eye, dir, NPC_REACH, &dist) == 0);
+    CHECK(dist > 80.0f && dist < 100.0f);
+
+    /* A direction that misses returns -1. */
+    dir[0] = -1.0f;
+    CHECK(npc_raycast_dir(&world, eye, dir, NPC_REACH, &dist) == -1);
+
+    /* A short reach cannot touch the far actor. */
+    dir[0] = 1.0f;
+    eye[0] = 150.0f;
+    CHECK(npc_raycast_dir(&world, eye, dir, 20.0f, &dist) == -1);
+    CHECK(npc_raycast_dir(&world, eye, dir, NPC_REACH, &dist) == 1);
+
+    /* A dead actor is not a target. */
+    CHECK(npc_damage(&world, 1, 1000.0f));
+    CHECK(npc_raycast_dir(&world, eye, dir, NPC_REACH, &dist) == -1);
+
+    /* A zero direction must not divide by zero or hit anything. */
+    dir[0] = 0.0f;
+    CHECK(npc_raycast_dir(&world, eye, dir, NPC_REACH, &dist) == -1);
+}
+
+/* The reason the hitbox module exists: a shot at the head must report HEAD and
+ * do double damage, and a shot at the chest must not.  Before the change the
+ * actor was one capsule 72 tall, so the head sat outside it entirely. */
+static void test_raycast_parts(void)
+{
+    NpcWorld world;
+    NpcSpawnDesc descs[1];
+    float eye[3] = { 0.0f, 0.0f, 1000.0f };
+    float dir[3] = { 1.0f, 0.0f, 0.0f };
+    float dist = -1.0f;
+    u8 part = HITBOX_PART_NONE;
+
+    npc_world_init(&world);
+    make_desc(&descs[0], 0x00100001, "SETTLER", 100.0f, 0.0f, 1000.0f,
+              NPC_FLAG_FRIENDLY);
+    npc_world_spawn(&world, descs, 1);
+
+    /* Head height: 0.91 of the 128-unit body. */
+    eye[2] = 1000.0f + TEST_HEIGHT * 0.91f;
+    CHECK(npc_raycast_hit(&world, eye, dir, NPC_REACH, &dist, &part) == 0);
+    CHECK(part == HITBOX_PART_HEAD);
+    CHECK(hitbox_damage_multiplier(part) == 2.0f);
+
+    /* Chest height. */
+    eye[2] = 1000.0f + TEST_HEIGHT * 0.72f;
+    CHECK(npc_raycast_hit(&world, eye, dir, NPC_REACH, &dist, &part) == 0);
+    CHECK(part == HITBOX_PART_TORSO);
+    CHECK(hitbox_damage_multiplier(part) == 1.0f);
+
+    /* Above the head is a clean miss, which the old 72-tall capsule could not
+     * distinguish from a headshot. */
+    eye[2] = 1000.0f + TEST_HEIGHT * 1.05f;
+    CHECK(npc_raycast_hit(&world, eye, dir, NPC_REACH, &dist, &part) == -1);
+
+    /* The head is nearer than the chest, so the headshot wins the tie. */
+    eye[2] = 1000.0f + TEST_HEIGHT * 0.91f;
+    CHECK(npc_raycast_hit(&world, eye, dir, NPC_REACH, &dist, &part) == 0);
+    CHECK(dist > 80.0f && dist < 100.0f);
+
+    /* npc_set_height rebuilds the layout, so a shorter actor's head drops. */
+    CHECK(npc_set_height(&world, 0, TEST_HEIGHT * 0.5f));
+    eye[2] = 1000.0f + TEST_HEIGHT * 0.91f;
+    CHECK(npc_raycast_hit(&world, eye, dir, NPC_REACH, &dist, &part) == -1);
+    eye[2] = 1000.0f + TEST_HEIGHT * 0.5f * 0.91f;
+    CHECK(npc_raycast_hit(&world, eye, dir, NPC_REACH, &dist, &part) == 0);
+    CHECK(part == HITBOX_PART_HEAD);
+
+    /* A creature is a body plus a head, not a humanoid. */
+    npc_world_init(&world);
+    make_desc(&descs[0], 0x00100002, "BIGHORNER", 100.0f, 0.0f, 1000.0f,
+              NPC_FLAG_HOSTILE);
+    descs[0].flags &= ~NPC_FLAG_HUMANOID;
+    descs[0].height = 121.0f;
+    descs[0].radius = 24.0f;
+    npc_world_spawn(&world, descs, 1);
+    /* A bighorner is 145 long, so its head sits 137 units from its origin --
+     * past NPC_REACH.  The weapon ray uses a longer range than the interaction
+     * ray for exactly this reason. */
+    eye[2] = 1000.0f + 121.0f * 0.70f;
+    CHECK(npc_raycast_hit(&world, eye, dir, 512.0f, &dist, &part) == 0);
+    CHECK(part == HITBOX_PART_HEAD);
+    eye[2] = 1000.0f + 121.0f * 0.55f;
+    CHECK(npc_raycast_hit(&world, eye, dir, 512.0f, &dist, &part) == 0);
+    CHECK(part == HITBOX_PART_TORSO);
+}
+
 int main(void)
 {
     test_spawn();
@@ -416,6 +711,14 @@ int main(void)
     test_ground_snap();
     test_save_roundtrip();
     test_save_section();
+    test_attack_lands();
+    test_attack_range();
+    test_attack_only_hostile();
+    test_attack_damage_scaling();
+    test_attack_event_capacity();
+    test_raycast_corpse();
+    test_raycast_dir();
+    test_raycast_parts();
     printf("%d checks, %d failed\n", s_checks, s_failures);
     return s_failures == 0 ? 0 : 1;
 }

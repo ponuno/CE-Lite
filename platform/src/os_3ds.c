@@ -175,7 +175,9 @@ int os_cpu_count(void)
 {
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    return n3ds ? 2 : 1;  /* cores 0 and 2 for applications; core 1 is the system's */
+    /* Applications get core 0 on both models and cores 2 and 3 on a New 3DS.
+     * Core 1 is the system core and is never available. */
+    return n3ds ? 3 : 1;
 }
 
 /* ---- time ---- */
@@ -240,28 +242,65 @@ static int s_log_tried;
 static int s_console_ready;        /* consoleInit has run: stdout is a real device */
 static char s_log_buf[64 * 1024];
 static size_t s_log_n;
-/* An fflush() per line is an SD write per line.  Cell streaming logs one to
- * three lines per mesh, so on hardware the log cost more than the mesh data it
- * described.  Buffer instead and flush on a size or time budget; os_log_flush()
- * covers the points where the log has to be on the card already. */
-#define OS_LOG_FLUSH_BYTES (8 * 1024)
-#define OS_LOG_FLUSH_MS 1000
-static size_t s_log_pending;
-static uint64_t s_log_flushed_at;
+/* Open-file writes are buffered.  The old code issued fwrite()+fflush() for
+ * every line — on hardware that is one SD transaction per mesh, per texture
+ * and per frame.  The measured "tex 75 ms" in the hardware log was almost
+ * entirely that flush.  Flush at most every 200 ms, on a short buffer, or as
+ * soon as a line looks like a failure. */
+#define OS_LOG_OUT_BUF 16384
+#define OS_LOG_FLUSH_MS 200ULL
+static char s_out_buf[OS_LOG_OUT_BUF];
+static size_t s_out_n;
+static unsigned long long s_out_last_ms;
+static int s_out_have_last;
 
-void os_log_flush(void)
+static unsigned long long log_now_ms(void)
 {
-    if (!s_log) return;
-    fflush(s_log);
-    s_log_pending = 0;
-    s_log_flushed_at = os_ticks();
+    return (unsigned long long)svcGetSystemTick() * 1000ULL / SYSCLOCK_ARM11;
 }
 
-static int log_flush_due(void)
+static void log_flush_file(void)
 {
-    uint64_t freq = os_tick_freq();
-    if (!freq) return 0;
-    return (os_ticks() - s_log_flushed_at) * 1000ULL >= freq * OS_LOG_FLUSH_MS;
+    if (!s_log) return;
+    if (s_out_n)
+    {
+        fwrite(s_out_buf, 1, s_out_n, s_log);
+        s_out_n = 0;
+    }
+    fflush(s_log);
+    s_out_last_ms = log_now_ms();
+    s_out_have_last = 1;
+}
+
+/* Bounded, case-insensitive search for a diagnostic marker. */
+static int contains_ci(const char* text, size_t len, const char* needle)
+{
+    size_t n = 0;
+    while (needle[n]) ++n;
+    if (n == 0 || len < n) return 0;
+    for (size_t i = 0; i + n <= len; ++i)
+    {
+        size_t k = 0;
+        while (k < n)
+        {
+            char a = text[i + k], b = needle[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++k;
+        }
+        if (k == n) return 1;
+    }
+    return 0;
+}
+
+static int log_line_is_critical(const char* text, size_t len)
+{
+    return contains_ci(text, len, "fatal") ||
+           contains_ci(text, len, "error") ||
+           contains_ci(text, len, "failed") ||
+           contains_ci(text, len, "crash") ||
+           contains_ci(text, len, "dump");
 }
 
 void os_log_open(void)
@@ -273,33 +312,65 @@ void os_log_open(void)
     s_root_probe_allowed = 1;          /* from here on the file system may be touched */
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/fnv", 0777);
+    /* The save slots live in their own directory; without it every write fails
+     * with ENOENT and the Pip-Boy reports "SAVE FAILED: i/o error". */
+    mkdir("sdmc:/3ds/fnv/saves", 0777);
     s_log = fopen("sdmc:/3ds/fnv/fnvplat.log", "w");
     if (s_log && s_log_n) { fwrite(s_log_buf, 1, s_log_n, s_log); fflush(s_log); s_log_n = 0; }
-    s_log_flushed_at = os_ticks();
+    if (s_log) log_flush_file();
     if (!s_root_picked) pick_root();
 }
 
 void os_log_write(const char* text, size_t len)
 {
+    if (!text || len == 0) return;
     if (s_console_ready) fwrite(text, 1, len, stdout);
-    if (s_log)
+    if (!s_log)
     {
-        fwrite(text, 1, len, s_log);
-        s_log_pending += len;
-        if (s_log_pending >= OS_LOG_FLUSH_BYTES || log_flush_due())
-            os_log_flush();
+        if (s_log_tried) return;                   /* the file could not be opened: console only */
+        size_t room = sizeof s_log_buf - s_log_n;
+        if (len > room) len = room;
+        memcpy(s_log_buf + s_log_n, text, len);
+        s_log_n += len;
         return;
     }
-    if (s_log_tried) return;                       /* the file could not be opened: console only */
-    size_t room = sizeof s_log_buf - s_log_n;
-    if (len > room) len = room;
-    memcpy(s_log_buf + s_log_n, text, len);
-    s_log_n += len;
+    unsigned long long now = log_now_ms();
+    int due = 0;
+    if (!s_out_have_last)
+    {
+        s_out_last_ms = now;
+        s_out_have_last = 1;
+    }
+    else if (now - s_out_last_ms >= OS_LOG_FLUSH_MS)
+        due = 1;
+    if (len >= sizeof s_out_buf || s_out_n + len >= sizeof s_out_buf ||
+        due || log_line_is_critical(text, len))
+    {
+        log_flush_file();
+        if (len >= sizeof s_out_buf)
+        {
+            fwrite(text, 1, len, s_log);
+            fflush(s_log);
+            s_out_last_ms = now;
+            return;
+        }
+    }
+    memcpy(s_out_buf + s_out_n, text, len);
+    s_out_n += len;
 }
 
 void os_log_console(int enabled)
 {
     s_console_ready = enabled != 0;
+}
+
+void os_log_flush(void)
+{
+    /* core.c calls this before shutdown.  os_posix.c defines it for the host,
+     * but the 3DS build links os_3ds.c instead; without this the call became a
+     * named trap and the runtime printed "MISSING os_log_flush" on exit. */
+    if (s_console_ready) fflush(stdout);
+    if (s_log) log_flush_file();
 }
 
 void os_clear_top_lcd(void)

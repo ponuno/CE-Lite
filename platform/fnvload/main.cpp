@@ -15,8 +15,7 @@
 
 extern "C" {
 extern const char fnvload_build_id[];
-void plat_log(const char* fmt, ...);
-void os_clear_top_lcd(void);
+void plat_log(const char* fmt, ...);void os_clear_top_lcd(void);
 int plat_run_static_init(int first, int last);
 int plat_run_unit_ctors(int first, int last);
 int plat_run_c_init(void);
@@ -336,6 +335,39 @@ static void stage5_world()
         SAY("world: flew %d frames\n", frames);
 }
 
+/* A crash that happens outside a debugger leaves nothing useful in the log:
+ * the last line can be seconds old.  This handler runs on a dedicated stack,
+ * writes the fault registers to sdmc:/3ds/fnv/crash.txt and stops.  It is a
+ * diagnostic, not a recovery path. */
+static u8 s_crash_stack[16 * 1024] __attribute__((aligned(8)));
+static ERRF_ExceptionData s_crash_data;
+
+static void crash_handler(ERRF_ExceptionInfo* ex, CpuRegisters* regs)
+{
+    FILE* f = fopen("sdmc:/3ds/fnv/crash.txt", "wb");
+    if (f)
+    {
+        fprintf(f, "type=%u fsr=%08lX far=%08lX fpexc=%08lX\n",
+                (unsigned)ex->type, (unsigned long)ex->fsr,
+                (unsigned long)ex->far, (unsigned long)ex->fpexc);
+        for (int i = 0; i < 13; ++i)
+            fprintf(f, "r%d=%08lX%s", i, (unsigned long)regs->r[i],
+                    (i % 4 == 3) ? "\n" : " ");
+        fprintf(f, "sp=%08lX lr=%08lX pc=%08lX cpsr=%08lX\n",
+                (unsigned long)regs->sp, (unsigned long)regs->lr,
+                (unsigned long)regs->pc, (unsigned long)regs->cpsr);
+        const volatile unsigned* sp = (const volatile unsigned*)regs->sp;
+        for (int i = 0; i < 32; ++i)
+            fprintf(f, "[%08lX]=%08lX\n",
+                    (unsigned long)(regs->sp + (unsigned)i * 4),
+                    (unsigned long)sp[i]);
+        fflush(f);
+        fclose(f);
+    }
+    svcBreak(USERBREAK_PANIC);
+    for (;;) { svcSleepThread(1000000000LL); }
+}
+
 int main()
 {
     gfxInitDefault();
@@ -346,6 +378,8 @@ int main()
     consoleInit(GFX_TOP, NULL);
     gfxSetDoubleBuffering(GFX_TOP, false);   // the console draws straight to the visible buffer
     os_log_open();                           // console is up and libctru has registered sdmc:
+    threadOnException(crash_handler, s_crash_stack + sizeof s_crash_stack,
+                      &s_crash_data);
     event_log_init(NULL);
     event_log_write(EVT_BOOT, "event=boot build=%s root=%s auto=%d",
                     fnvload_build_id, os_game_root(), auto_run());

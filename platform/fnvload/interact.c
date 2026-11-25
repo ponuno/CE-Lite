@@ -47,11 +47,52 @@ const G5mDoor* interact_find_door_cell(const G5mCell* cell, const float eye[3],
     for (int di = 0; di < cell->door_count; ++di)
     {
         const G5mDoor* door = &cell->doors[di];
+        /* The stored AABB is a coarse box around the door reference origin,
+         * which is usually the hinge, not the middle of the leaf.  Inflate it
+         * before the ray test so aiming anywhere on the door works, as in the
+         * original game. */
+        float bounds[6] = {
+            door->aabb[0] - 24.0f, door->aabb[1] - 24.0f,
+            door->aabb[2] - 12.0f,
+            door->aabb[3] + 24.0f, door->aabb[4] + 24.0f,
+            door->aabb[5] + 24.0f,
+        };
         float t;
-        if (ray_aabb(eye, dir, door->aabb, best_t, &t) && t < best_t)
+        if (ray_aabb(eye, dir, bounds, best_t, &t) && t < best_t)
         {
             best_t = t;
             best = door;
+        }
+    }
+    /* Proximity fallback: stand next to a door and look roughly at it.  This
+     * is the "press A anywhere on the door" behaviour; without it the player
+     * has to put the crosshair on the hinge-sized AABB. */
+    if (!best)
+    {
+        float best_d2 = 0.0f;
+        for (int di = 0; di < cell->door_count; ++di)
+        {
+            const G5mDoor* door = &cell->doors[di];
+            float cx = (door->aabb[0] + door->aabb[3]) * 0.5f;
+            float cy = (door->aabb[1] + door->aabb[4]) * 0.5f;
+            float cz = (door->aabb[2] + door->aabb[5]) * 0.5f;
+            float dx = cx - eye[0];
+            float dy = cy - eye[1];
+            float dz = cz - eye[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > max_dist * max_dist) continue;
+            float len = sqrtf(d2);
+            if (len > 1e-4f)
+            {
+                float dot = (dx * dir[0] + dy * dir[1] + dz * dir[2]) / len;
+                if (dot < 0.35f) continue;
+            }
+            if (!best || d2 < best_d2)
+            {
+                best = door;
+                best_d2 = d2;
+                best_t = sqrtf(d2);
+            }
         }
     }
     if (out_distance) *out_distance = best_t;

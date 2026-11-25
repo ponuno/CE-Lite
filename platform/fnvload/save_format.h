@@ -38,7 +38,11 @@ extern "C" {
 #endif
 
 #define SAVE_MAGIC "CES1"
-#define SAVE_FORMAT_VERSION 1u
+/* Version 2 adds the GAMEPLAY section (quests, dialogue said-once flags,
+ * variables).  Version 1 files remain readable: the gameplay section is
+ * optional there because the state simply did not exist in that runtime. */
+#define SAVE_FORMAT_VERSION 2u
+#define SAVE_FORMAT_VERSION_LEGACY 1u
 #define SAVE_HEADER_SIZE 44u
 #define SAVE_SECTION_HEADER_SIZE 12u
 #define SAVE_MAX_SECTIONS 24
@@ -72,6 +76,9 @@ extern "C" {
 #ifndef SAVE_MAX_APPAREL
 #define SAVE_MAX_APPAREL 8
 #endif
+#ifndef SAVE_MAX_GAMEPLAY
+#define SAVE_MAX_GAMEPLAY 32768
+#endif
 #define SAVE_LOCATION_MAX 48
 #define SAVE_METADATA_VERSION 1u
 
@@ -100,6 +107,9 @@ typedef enum SaveResult
 #define SAVE_SECTION_TIME (SAVE_SECTION_REQUIRED | 0x0006u)
 #define SAVE_SECTION_METADATA (SAVE_SECTION_REQUIRED | 0x0007u)
 #define SAVE_SECTION_NPCS (SAVE_SECTION_REQUIRED | 0x0008u)
+/* Opaque payload owned by gameplay.c.  Required for format 2; a version-1
+ * save does not have it and is migrated as "no imported state". */
+#define SAVE_SECTION_GAMEPLAY (SAVE_SECTION_REQUIRED | 0x0009u)
 
 /* Player flags. */
 #define SAVE_PLAYER_FLAG_PLACEHOLDER 0x00000001u

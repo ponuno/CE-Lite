@@ -113,6 +113,7 @@ def build_agent_request(*, location_report: dict, candidates: dict,
                 "cuts_total": as_int(candidate.get("cuts_total")),
             },
             "hard_gates": dict(candidate.get("hard_gates") or {}),
+            "evidence": dict(candidate.get("evidence") or {}),
             "validation_status": (
                 "passed" if eligible else status or "failed"),
             "views": [],

@@ -181,7 +181,31 @@ Cell header (`<I6f5fI`, 52 bytes):
 Then `name_length` UTF-8 bytes, then `mesh_count` mesh records encoded exactly
 as the F3M1 mesh records for the same container version.
 
-### 2.3 Compatibility
+### 2.3 Entry names and streaming tiers
+
+The runtime does not read grid coordinates from the file: it parses the entry
+name. Three shapes exist.
+
+| Name | Meaning |
+|---|---|
+| `cell_<gx>_<gy>` | Full geometry of one exterior cell: terrain, water, props, doors, items. |
+| `cell_<gx>_<gy>.mid` | Simplified copy of the same cell: authored `_lod.nif` geometry with props below `--mid-drop-size` dropped, no terrain, no water, no alpha-blended materials. |
+| `lod` | The baked level-4 terrain carpet, one entry for the whole area. |
+
+`convert_area.py --stream` writes the full entry for every cell and, unless
+`--no-mid-lod` is given, a `.mid` entry next to it. The runtime keeps a
+Manhattan radius-1 bubble of full cells, a Chebyshev radius-2 ring of `.mid`
+cells around it, and the `lod` carpet. A `.mid` entry is never resident at the
+same time as the full entry of its cell: the full one wins, so the same
+building is never drawn twice. When a cell becomes full, its `.mid` entry stays
+resident until the full one has finished streaming, so walking into a mid cell
+does not open a hole for the frames the full cell takes to arrive.
+
+The entry count is bounded by `F3M_MAX_CELLS` (48) in
+`platform/fnvload/render_f3m.h`; `convert_area.py` refuses to write a file that
+would not fit.
+
+### 2.4 Compatibility
 
 - F3M2 v1–v5 are readable with the same per-mesh version rules as F3M1.
 - The converter writes F3M2 v5.
@@ -189,6 +213,8 @@ as the F3M1 mesh records for the same container version.
   no cells is an error.
 - The runtime treats each cell as an independent streamable unit. Cell names
   are diagnostic; grid coordinates are carried separately in G5M/W5M.
+- A file without `.mid` entries still streams: the mid ring is simply empty and
+  the world ends at the full bubble, which is the pre-mid behaviour.
 
 ---
 

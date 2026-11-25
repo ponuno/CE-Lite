@@ -65,6 +65,37 @@ class RecipeTests(unittest.TestCase):
             self.assertEqual(result["status"], "passed", result["errors"])
             self.assertEqual(result["output_sha256"],
                              applied["output_sha256"])
+            self.assertEqual(result["measurement"]["status"], "unmeasured")
+        finally:
+            remove_dir(out)
+
+    def test_verify_detects_corrupted_built_pack(self):
+        out = temp_dir()
+        try:
+            self._apply(out)
+            runtime_index = os.path.join(out, "runtime", "world.idx")
+            with open(runtime_index, "w", encoding="utf-8") as handle:
+                handle.write('{"corrupted": true}\n')
+            result = recipes_mod.verify_recipe(
+                self.recipe, out_dir=out, report=self.report,
+                metrics=self.metrics, summary=self.summary, plan=self.plan,
+                change_log=self.change_log, validation=self.validation)
+            self.assertEqual(result["status"], "failed")
+            self.assertTrue(any("applied pack" in error
+                                or "current pack" in error
+                                for error in result["errors"]))
+        finally:
+            remove_dir(out)
+
+    def test_apply_without_validation_is_not_validated(self):
+        out = temp_dir()
+        try:
+            recipes_mod.apply_recipe(
+                self.recipe, out_dir=out, report=self.report,
+                metrics=self.metrics, summary=self.summary, plan=self.plan,
+                change_log=self.change_log, validation=None)
+            manifest = read_json(os.path.join(out, recipes_mod.MANIFEST_NAME))
+            self.assertEqual(manifest["status"], "unvalidated")
         finally:
             remove_dir(out)
 

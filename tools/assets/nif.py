@@ -37,6 +37,35 @@ import sys
 NIF_VERSION = 0x14020007          # 20.2.0.7
 SUPPORTED_BSVER = {34}            # Fallout 3 / New Vegas
 HAVOK_SCALE = 7.0                 # Gamebryo units per Havok unit (Bethesda)
+# Fallout 3/NV Havok layers that must not become solid world collision.
+# 15 is FOL_NONCOLLIDABLE, which is where grass, vines, agave, yucca and the
+# other pass-through plants live (BUGS B-07).  The trigger/zone/camera layers
+# are volumes, not scenery, and used to become invisible walls too.
+NON_COLLIDING_LAYERS = frozenset({
+    12,   # FOL_TRIGGER
+    15,   # FOL_NONCOLLIDABLE
+    16,   # FOL_CLOUD_TRAP
+    18,   # FOL_PORTAL
+    21,   # FOL_ACOUSTIC_SPACE
+    22,   # FOL_ACTORZONE
+    23,   # FOL_PROJECTILEZONE
+    24,   # FOL_GASTRAP
+    25,   # FOL_SHELLCASING
+    27,   # FOL_INVISIBLE_WALL (authored invisible blockers)
+    30,   # FOL_CHARCONTROLLER
+    31,   # FOL_AVOIDBOX
+    32,   # FOL_COLLISIONBOX
+    33,   # FOL_CAMERASPHERE
+    34,   # FOL_DOORDETECTION
+    35,   # FOL_CAMERAPICK
+    36,   # FOL_ITEMPICK
+    37,   # FOL_LINEOFSIGHT
+    38,   # FOL_PATHPICK
+    39,   # FOL_CUSTOMPICK1
+    40,   # FOL_CUSTOMPICK2
+    41,   # FOL_SPELLEXPLOSION
+    42,   # FOL_DROPPINGPICK
+})
 
 # Subclasses of NiNode: the inherited part (including the children array) is
 # serialised first, so walking it is safe even when the trailing fields of the
@@ -195,6 +224,10 @@ class Mesh:
         self.water = False
         self.lod = False
         self.transform = identity()
+        # Skinning.  ``skin`` is the NiSkinData of this shape and
+        # ``bone_slots[i]`` the skeleton bone that skin slot ``i`` drives.
+        self.skin: "SkinData | None" = None
+        self.bone_slots: list[int] = []
 
 
 class Scene:
@@ -204,6 +237,64 @@ class Scene:
         self.normal_textures: list[str] = []
         self.shader_textures: list[str] = []
         self.unsupported_properties: dict[str, int] = {}
+        # The file's root node transform.  A placed reference replaces it; the
+        # converter asks for a root-stripped scene and this is kept for the
+        # provenance manifest.  Identity when the file has no node root.
+        self.root_name: str | None = None
+        self.root_transform = identity()
+        self.root_stripped = False
+        self.skeleton: "Skeleton | None" = None
+
+
+class SkinBone:
+    """One bone of a skinned mesh's skeleton.
+
+    ``local`` is the bind-pose transform relative to the parent bone and
+    ``world`` the same transform relative to the scene root.  ``block`` is the
+    NiNode the bone came from, which is how a NiSkinInstance names it.
+    """
+
+    __slots__ = ("name", "parent", "local", "world", "block")
+
+    def __init__(self, name, parent, local, world, block):
+        self.name = name
+        self.parent = parent
+        self.local = local
+        self.world = world
+        self.block = block
+
+
+class Skeleton:
+    """The bone tree a skinned mesh is bound to, in depth-first order."""
+
+    def __init__(self):
+        self.bones: list[SkinBone] = []
+        self.by_name: dict[str, int] = {}
+        self.by_block: dict[int, int] = {}
+
+    def add(self, name, parent, local, world, block) -> int:
+        index = len(self.bones)
+        self.bones.append(SkinBone(name, parent, local, world, block))
+        if name and name not in self.by_name:
+            self.by_name[name] = index
+        self.by_block[block] = index
+        return index
+
+
+class SkinData:
+    """NiSkinData: the bind pose and the per-vertex bone weights.
+
+    ``bind[i]`` maps mesh space to bone slot ``i`` at bind time, so the runtime
+    matrix for a slot is ``bone_to_mesh * bind[i]``.  ``weights[v]`` holds at
+    most ``MAX_INFLUENCES`` ``(slot, weight)`` pairs, normalised to sum to 1.
+    """
+
+    MAX_INFLUENCES = 4
+
+    def __init__(self):
+        self.bones: list[int] = []       # NiNode block index per slot
+        self.bind: list[list[list[float]]] = []
+        self.weights: list[list[tuple[int, float]]] = []
 
 
 class CollisionShape:
@@ -215,18 +306,20 @@ class CollisionShape:
     the converter; packed tri-strips stay as triangles.
     """
 
-    __slots__ = ("type", "transform", "dims", "vertices", "indices")
+    __slots__ = ("type", "transform", "dims", "vertices", "indices", "layer")
 
     def __init__(self, type_: str, transform=None, dims=(0.0, 0.0, 0.0),
-                 vertices=None, indices=None):
+                 vertices=None, indices=None, layer: int = 1):
         self.type = type_
         self.transform = transform or identity()
         self.dims = tuple(float(v) for v in dims)
         self.vertices = list(vertices or ())
         self.indices = list(indices or ())
+        self.layer = int(layer)
 
     def __repr__(self) -> str:
         return (f"CollisionShape({self.type!r}, dims={self.dims}, "
+                f"layer={self.layer}, "
                 f"{len(self.vertices)} verts, {len(self.indices)} indices)")
 
 
@@ -243,6 +336,33 @@ def identity():
 def mat_mul(a, b):
     return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)]
             for i in range(4)]
+
+
+def mat_inverse(m):
+    """Invert a 4x4 matrix by Gauss-Jordan elimination.
+
+    Only the converter calls this, and only once per bone, so the cost does not
+    matter.  A singular matrix returns the identity rather than raising: a
+    broken bind transform should degrade to "no offset", not fail a build.
+    """
+    n = 4
+    a = [list(m[i]) + [1.0 if i == j else 0.0 for j in range(n)]
+         for i in range(n)]
+    for column in range(n):
+        pivot = max(range(column, n), key=lambda r: abs(a[r][column]))
+        if abs(a[pivot][column]) < 1e-12:
+            return identity()
+        a[column], a[pivot] = a[pivot], a[column]
+        divisor = a[column][column]
+        a[column] = [value / divisor for value in a[column]]
+        for row in range(n):
+            if row == column:
+                continue
+            factor = a[row][column]
+            if factor == 0.0:
+                continue
+            a[row] = [a[row][k] - factor * a[column][k] for k in range(2 * n)]
+    return [row[n:] for row in a]
 
 
 def local_transform(translation, rotation, scale):
@@ -378,14 +498,15 @@ class NifFile:
         name, _controller = self._net(r)
         translation, rotation, scale, props, _collision = self._av(r)
         data_index = r.i32()
-        r.i32()                      # skin instance
+        skin_index = r.i32()
         num_materials = r.u32()
         for _ in range(num_materials):
             r.u32()                  # material name (NiFixedString)
             r.i32()                  # material extra data
         r.i32()                      # active material
         r.u8()                       # material needs update
-        return name, local_transform(translation, rotation, scale), props, data_index
+        return (name, local_transform(translation, rotation, scale), props,
+                data_index, skin_index)
 
     # ---- geometry data ----
 
@@ -670,6 +791,29 @@ class NifFile:
                                      tz * HAVOK_SCALE)
         return m
 
+    def _collision_layer(self, block: Block) -> int:
+        """Havok collision layer of a bhkRigidBody.
+
+        Fallout 3/NV serialise ``bhkWorldObject`` (shape ref + Havok filter)
+        and then a second Havok filter inside the body CInfo.  The CInfo
+        filter is the one the engine applies; the world-object copy at +4 is
+        the fallback for older layouts.  Layer is the first byte of the
+        filter; see ``Fallout3Layer`` in nif.xml.
+        """
+        end = block.offset + block.size
+        for offset in (36, 4):
+            if block.offset + offset + 4 > end:
+                continue
+            r = block.reader(self.data)
+            r.p = block.offset + offset
+            try:
+                layer = r.u8()
+            except NifError:
+                continue
+            if 0 <= layer <= 0x3F:
+                return layer
+        return 1                       # FOL_STATIC
+
     @staticmethod
     def _box_from_points(points, transform, radius: float = 0.0):
         if not points:
@@ -880,10 +1024,25 @@ class NifFile:
         self.unsupported_properties[key] = \
             self.unsupported_properties.get(key, 0) + 1
 
-    def collision_shapes(self) -> list[CollisionShape]:
-        """All bhk collision shapes of this NIF, in NIF local space."""
+    def collision_shapes(self, strip_root: bool = False) -> list[CollisionShape]:
+        """All bhk collision shapes of this NIF, in NIF local space.
+
+        ``strip_root=True`` mirrors ``scene(strip_root=True)``: a placed
+        reference replaces the model root, so the root transform must not be
+        baked into the collider geometry.  Fallout NIFs store the body
+        transform in root-included model space; without this the collider of a
+        model with a non-identity root (window/wall modules, clocks) ends up
+        rotated or shifted relative to its own mesh while identity-root models
+        look fine.
+        """
         out: list[CollisionShape] = []
         visited: set[int] = set()
+        root_inverse = None
+        if strip_root:
+            _name, root = self.root_transform()
+            if not all(abs(root[i][j] - (1.0 if i == j else 0.0)) < 1e-6
+                       for i in range(4) for j in range(4)):
+                root_inverse = mat_inverse(root)
         for index, block in enumerate(self.blocks):
             if block.type not in ("bhkCollisionObject", "bhkPCollisionObject",
                                   "bhkSPCollisionObject",
@@ -897,19 +1056,224 @@ class NifFile:
             body_block = self.blocks[body]
             if body_block.type not in ("bhkRigidBody", "bhkRigidBodyT"):
                 continue
+            layer = self._collision_layer(body_block)
+            if layer in NON_COLLIDING_LAYERS:
+                # BUGS B-07: pass-through plants and trigger volumes used to
+                # become solid walls.  Keep the visual geometry; only the
+                # collider is omitted.
+                key = "collision_layer:" + str(layer)
+                self.unsupported_properties[key] = \
+                    self.unsupported_properties.get(key, 0) + 1
+                continue
             transform = self._body_transform(body_block)
+            if root_inverse is not None:
+                transform = mat_mul(root_inverse, transform)
+            before = len(out)
             br = body_block.reader(self.data)
             shape = br.u32()
             self._collect_shape(shape, transform, out, visited)
+            for collected in out[before:]:
+                collected.layer = layer
+        return out
+
+    # ---- skinning ----
+
+    def skeleton(self) -> Skeleton:
+        """The bone tree of this file, in depth-first order.
+
+        Every NiNode becomes a bone.  A static prop has a node tree too, so the
+        result is only meaningful for a file whose shapes carry a
+        NiSkinInstance; ``scene()`` attaches it to the meshes that need it.
+        """
+        skel = Skeleton()
+        seen: set[int] = set()
+
+        def walk(index: int, parent_bone: int, parent_world, depth: int):
+            if depth > 32 or index < 0 or index >= len(self.blocks):
+                return
+            if index in seen:
+                return
+            seen.add(index)
+            block = self.blocks[index]
+            if block.type not in NODE_TYPES:
+                return
+            r = block.reader(self.data)
+            name, _ = self._net(r)
+            translation, rotation, scale, _props, _coll = self._av(r)
+            local = local_transform(translation, rotation, scale)
+            world = mat_mul(parent_world, local)
+            bone = skel.add(name, parent_bone, local, world, index)
+            num_children = r.u32()
+            children = [r.i32() for _ in range(num_children)]
+            for child in children:
+                walk(child, bone, world, depth + 1)
+
+        if self.blocks:
+            walk(0, -1, identity(), 0)
+        return skel
+
+    def _skin_data(self, index: int) -> SkinData | None:
+        """Parse a NiSkinData block into per-vertex bone weights.
+
+        The layout is ``skin transform, bone count, has-weights byte`` and then
+        one record per bone: bind transform, bounding sphere, vertex count and
+        ``(vertex, weight)`` pairs.  The byte after the bone count is present in
+        every Fallout: New Vegas file and is what makes the record sizes add up
+        to the block size exactly.
+        """
+        if not (0 <= index < len(self.blocks)):
+            return None
+        block = self.blocks[index]
+        if block.type != "NiSkinData":
+            return None
+        r = block.reader(self.data)
+        skin = SkinData()
+        r.p += 52                        # skin transform: vertices are already
+                                         # in mesh space, so it is not needed
+        num_bones = r.u32()
+        r.p += 1                         # has-vertex-weights flag
+        pairs: list[tuple[int, int, float]] = []
+        for slot in range(num_bones):
+            rotation = [[r.f32() for _ in range(3)] for _ in range(3)]
+            translation = r.vec3()
+            scale = r.f32()
+            r.vec3()                     # bounding sphere centre
+            r.f32()                      # bounding sphere radius
+            count = r.u16()
+            skin.bind.append(local_transform(translation, rotation, scale))
+            for _ in range(count):
+                vertex = r.u16()
+                weight = r.f32()
+                if weight > 0.0:
+                    pairs.append((vertex, slot, weight))
+        if not pairs:
+            return None
+        count = max(vertex for vertex, _slot, _w in pairs) + 1
+        buckets: list[list[tuple[int, float]]] = [[] for _ in range(count)]
+        for vertex, slot, weight in pairs:
+            buckets[vertex].append((slot, weight))
+        for influences in buckets:
+            if len(influences) > SkinData.MAX_INFLUENCES:
+                influences.sort(key=lambda item: item[1], reverse=True)
+                del influences[SkinData.MAX_INFLUENCES:]
+            total = sum(weight for _slot, weight in influences)
+            if total > 0.0 and abs(total - 1.0) > 1e-4:
+                influences[:] = [(slot, weight / total)
+                                 for slot, weight in influences]
+        skin.weights = buckets
+        return skin
+
+    def _skin_instance(self, index: int) -> tuple[list[int], int] | None:
+        """``(bone block indices, skeleton root block)`` of a skin instance."""
+        if not (0 <= index < len(self.blocks)):
+            return None
+        block = self.blocks[index]
+        if block.type not in ("NiSkinInstance", "BSDismemberSkinInstance"):
+            return None
+        r = block.reader(self.data)
+        r.i32()                          # skin data
+        r.i32()                          # skin partition
+        root = r.i32()
+        num_bones = r.u32()
+        bones = [r.i32() for _ in range(num_bones)]
+        return bones, root
+
+    def _attach_skin(self, mesh: Mesh, skin_index: int, scene: Scene) -> None:
+        """Bind a shape to the file's skeleton, if it has one."""
+        instance = self._skin_instance(skin_index)
+        if not instance:
+            return
+        bones, _root = instance
+        block = self.blocks[skin_index]
+        r = block.reader(self.data)
+        data_index = r.i32()             # NiSkinData
+        r.i32()                          # NiSkinPartition, not needed: the
+                                         # shape keeps its full vertex array
+        skin = self._skin_data(data_index)
+        if not skin or not skin.weights:
+            return
+        if scene.skeleton is None:
+            scene.skeleton = self.skeleton()
+        slots = [scene.skeleton.by_block.get(bone, -1) for bone in bones]
+        if all(slot < 0 for slot in slots):
+            return
+        mesh.skin = skin
+        mesh.bone_slots = slots
+
+    def root_transform(self):
+        """The root node's local transform, without parsing the whole scene.
+
+        Block 0 is the root in every Fallout NIF this converter has seen.  A
+        file whose first block is not a node has no root transform to replace.
+        """
+        if not self.blocks:
+            return None, identity()
+        block = self.blocks[0]
+        if block.type not in NODE_TYPES:
+            return None, identity()
+        r = block.reader(self.data)
+        name, _ = self._net(r)
+        translation, rotation, scale, _props, _coll = self._av(r)
+        return name, local_transform(translation, rotation, scale)
+
+    def node_list(self) -> list[dict]:
+        """Every scene node with its composed model-space transform.
+
+        Used by the transform audit to compare a static collection's part
+        records with the authored combined mesh.  The root is included with
+        its own transform, so the caller can decide whether a part carries
+        placement only or placement composed with the root.
+        """
+        out: list[dict] = []
+        seen: set[int] = set()
+
+        def walk(index: int, parent, path: str, depth: int):
+            if depth > 64 or index < 0 or index >= len(self.blocks):
+                return
+            if index in seen:
+                return
+            seen.add(index)
+            block = self.blocks[index]
+            if block.type not in NODE_TYPES:
+                return
+            r = block.reader(self.data)
+            name, _ = self._net(r)
+            translation, rotation, scale, _props, _coll = self._av(r)
+            local = local_transform(translation, rotation, scale)
+            world = mat_mul(parent, local)
+            node_path = f"{path}/{name}" if path else name
+            out.append({"name": name, "path": node_path, "depth": depth,
+                        "transform": world, "local": local,
+                        "rotation": [[rotation[i][j] for j in range(3)]
+                                     for i in range(3)],
+                        "translation": translation, "scale": scale})
+            n = r.u32()
+            children = [r.i32() for _ in range(n)]
+            effects = r.u32()
+            for _ in range(effects):
+                r.i32()
+            for child in children:
+                walk(child, world, node_path, depth + 1)
+
+        if self.blocks:
+            walk(0, identity(), "", 0)
         return out
 
     # ---- scene walk ----
 
-    def scene(self) -> Scene:
+    def scene(self, strip_root: bool = False) -> Scene:
+        """Read visible meshes.
+
+        ``strip_root=True`` implements the engine rule for a placed reference:
+        the reference transform replaces the model's root transform, so the
+        root must not be baked into the vertices.  Nodes below the root compose
+        normally.  Without it the root is included (model-space inspection and
+        the character/asset tools use this).
+        """
         scene = Scene()
         visited = set()
 
-        def walk(index: int, parent, path: str = ""):
+        def walk(index: int, parent, path: str = "", is_root: bool = False):
             if index < 0 or index >= len(self.blocks) or index in visited:
                 return
             visited.add(index)
@@ -919,7 +1283,15 @@ class NifFile:
             if block.type in NODE_TYPES:
                 name, _ = self._net(r)
                 translation, rotation, scale, props, _coll = self._av(r)
-                local = mat_mul(parent, local_transform(translation, rotation, scale))
+                local_only = local_transform(translation, rotation, scale)
+                if is_root and scene.root_name is None:
+                    scene.root_name = name
+                    scene.root_transform = local_only
+                if is_root and strip_root:
+                    local = identity()
+                    scene.root_stripped = True
+                else:
+                    local = mat_mul(parent, local_only)
                 node_path = f"{path}/{name}" if path else name
                 num_children = r.u32()
                 children = [r.i32() for _ in range(num_children)]
@@ -931,7 +1303,8 @@ class NifFile:
                 return
 
             if block.type in ("NiTriShape", "NiTriStrips"):
-                name, local, props, data_index = self._geometry_header(r)
+                (name, local, props, data_index,
+                 skin_index) = self._geometry_header(r)
                 if not (0 <= data_index < len(self.blocks)):
                     return
                 data_block = self.blocks[data_index]
@@ -974,6 +1347,8 @@ class NifFile:
                     mesh.bitangents = [normalize(transform_normal(mesh.transform, b))
                                        for b in geo.bitangents]
                 mesh.indices = indices
+                if skin_index >= 0:
+                    self._attach_skin(mesh, skin_index, scene)
                 scene.meshes.append(mesh)
                 if mesh.texture and mesh.texture not in scene.textures:
                     scene.textures.append(mesh.texture)
@@ -989,7 +1364,7 @@ class NifFile:
             return
 
         if self.blocks:
-            walk(0, identity())
+            walk(0, identity(), is_root=True)
         scene.unsupported_properties = dict(self.unsupported_properties)
         return scene
 

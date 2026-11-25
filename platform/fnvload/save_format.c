@@ -389,6 +389,7 @@ bool save_format_is_known_section(u32 type)
     case SAVE_SECTION_NPCS:
     case SAVE_SECTION_TIME:
     case SAVE_SECTION_METADATA:
+    case SAVE_SECTION_GAMEPLAY:
         return true;
     default:
         return false;
@@ -421,7 +422,8 @@ SaveResult save_format_parse(const u8* data, u32 size, SaveFileView* out)
     view.header.header_crc32 = get_u32(data + 40);
     memcpy(view.header.magic, data, 4);
 
-    if (view.header.format_version != SAVE_FORMAT_VERSION)
+    if (view.header.format_version != SAVE_FORMAT_VERSION &&
+        view.header.format_version != SAVE_FORMAT_VERSION_LEGACY)
         return SAVE_BAD_VERSION;
     if (view.header.header_size != SAVE_HEADER_SIZE)
         return SAVE_BAD_SIZE;

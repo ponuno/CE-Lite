@@ -21,6 +21,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r tools/niflod/requirements.txt
           python -m pip install -r tools/locopt/requirements.txt
+          python -m pip install -r tools/studio/requirements.txt
 
       - name: Asset tests
         run: python -B -m unittest discover -s tools/assets -v
@@ -43,6 +44,9 @@ jobs:
       - name: Location dashboard tests
         run: python -B -m unittest discover -s tools/locopt/gui/tests -v
 
+      - name: Studio tests
+        run: python -B -m unittest discover -s tools/studio/tests -v
+
       - name: Whitespace check
         run: git diff --check
 
@@ -54,4 +58,4 @@ jobs:
         with:
           python-version: "3.13"
       - name: Check line endings
-        run: python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter tools/author tools/locopt docs
+        run: python tools/niflod/tools/normalize_eol.py --check tools/niflod tools/converter tools/author tools/locopt tools/studio docs

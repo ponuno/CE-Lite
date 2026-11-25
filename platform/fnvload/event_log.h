@@ -64,6 +64,8 @@ typedef struct EventFrameStats
     int triangles;
     int meshes;
     int culled;
+    int occl_culled;
+    int occl_tris;
     int resident_cells;
     int resident_lod;
     int textures;

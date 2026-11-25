@@ -99,11 +99,12 @@ have no NPCs.
 from __future__ import annotations
 
 import math
+import os
 import struct
 
 MAGIC = b"G5M1"
-VERSION = 4
-READ_VERSIONS = (2, 3, 4)
+VERSION = 5
+READ_VERSIONS = (2, 3, 4, 5)
 TERRAIN_GRID = 33
 TERRAIN_POINTS = TERRAIN_GRID * TERRAIN_GRID
 
@@ -158,6 +159,9 @@ NPC_FLAG_FRIENDLY = 0x0008
 NPC_FLAG_TRADER = 0x0010
 NPC_FLAG_GUARD = 0x0020
 NPC_FLAG_PERSISTENT = 0x0040
+# A biped: the runtime lays out the humanoid hitbox rather than the quadruped
+# one.  Set for every NPC_ record.
+NPC_FLAG_HUMANOID = 0x0080
 
 NPC_NAME_MAX = 32
 
@@ -172,6 +176,11 @@ CELL_HEADER = struct.Struct("<IiiI")
 SHAPE_HEADER = struct.Struct("<I 16f 3f 6f I")
 DYNAMIC_RECORD = struct.Struct("<IIIII 3f 4f 8f f f f IIII")
 NPC_RECORD = struct.Struct(f"<III 3f f f f f {NPC_NAME_MAX}s")
+# v5: loose placed items, container contents and actor inventories.
+ITEM_RECORD = struct.Struct("<III 3f 3f i i f")
+CONTAINER_HEADER = struct.Struct("<III")
+NPC_ITEMS_HEADER = struct.Struct("<II")
+ITEM_ENTRY = struct.Struct("<Ii")
 
 
 class G5mError(Exception):
@@ -208,6 +217,13 @@ def door_destination(esm, ref, scene_cell_ids=()):
     written; a destination among them is ``DOOR_SAME_CELL``.  Everything else
     is classified by the destination cell itself, so the runtime can pick the
     world catalog or ``interiors/<formid>`` without parsing ESM at run time.
+
+    The destination cell is resolved from the *position* of the target
+    reference, not from its owning group: exterior doors, quest actors and a
+    few markers live in the worldspace's persistent pseudo-cell, so their
+    owning cell is not a grid cell at all.  Using the owner there produced a
+    ``DOOR_EXTERIOR`` edge to ``0x000846EA``, which the runtime can never find
+    in the world index even though the landing position was correct.
     """
     if ref is None or getattr(ref, "teleport", None) is None:
         return DOOR_UNKNOWN, DOOR_UNKNOWN
@@ -215,6 +231,11 @@ def door_destination(esm, ref, scene_cell_ids=()):
     dest_cell = esm.cell_of_ref(dest_ref) if dest_ref is not None else None
     if dest_cell is None:
         return DOOR_UNKNOWN, DOOR_UNKNOWN
+    grid_cell = getattr(esm, "grid_cell_of_ref", None)
+    if grid_cell is not None and not dest_cell.is_interior:
+        resolved = grid_cell(dest_ref)
+        if resolved is not None:
+            dest_cell = resolved
     if dest_cell.form_id in scene_cell_ids:
         return DOOR_SAME_CELL, dest_cell.form_id
     if dest_cell.is_interior:
@@ -287,12 +308,12 @@ class GameNpc:
     """One placed actor (ACHR) with an NPC_/CREA base object (G5M1 v4)."""
 
     __slots__ = ("form_id", "base_form_id", "flags", "pos", "yaw", "health",
-                 "radius", "height", "name")
+                 "radius", "height", "name", "items")
 
     def __init__(self, form_id: int = 0, base_form_id: int = 0,
                  flags: int = 0, pos=(0.0, 0.0, 0.0), yaw: float = 0.0,
                  health: float = 50.0, radius: float = 16.0,
-                 height: float = 72.0, name: str = ""):
+                 height: float = 128.0, name: str = ""):
         self.form_id = int(form_id)
         self.base_form_id = int(base_form_id)
         self.flags = int(flags)
@@ -302,15 +323,56 @@ class GameNpc:
         self.radius = float(radius)
         self.height = float(height)
         self.name = str(name)
+        # CNTO of the NPC_/CREA base object: [(base_form_id, count), ...].
+        self.items: list[tuple[int, int]] = []
 
     def __repr__(self) -> str:
         return (f"GameNpc(0x{self.form_id:08X} {self.name!r} at "
                 f"{self.pos!r}, flags 0x{self.flags:02X})")
 
 
+class GameItem:
+    """One loose placed item the player can pick up (G5M1 v5)."""
+
+    __slots__ = ("form_id", "base_form_id", "flags", "pos", "rot", "count",
+                 "value", "weight")
+
+    def __init__(self, form_id: int = 0, base_form_id: int = 0, flags: int = 0,
+                 pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0), count: int = 1,
+                 value: int = 0, weight: float = 0.0):
+        self.form_id = int(form_id)
+        self.base_form_id = int(base_form_id)
+        self.flags = int(flags)
+        self.pos = tuple(float(v) for v in pos)
+        self.rot = tuple(float(v) for v in rot)
+        self.count = int(count)
+        self.value = int(value)
+        self.weight = float(weight)
+
+    def __repr__(self) -> str:
+        return (f"GameItem(0x{self.form_id:08X} base 0x{self.base_form_id:08X}"
+                f" x{self.count} at {self.pos!r})")
+
+
+class GameContainer:
+    """Contents of one CONT reference, straight from its CNTO subrecords."""
+
+    __slots__ = ("form_id", "base_form_id", "items")
+
+    def __init__(self, form_id: int = 0, base_form_id: int = 0,
+                 items=None):
+        self.form_id = int(form_id)
+        self.base_form_id = int(base_form_id)
+        self.items = [(int(i), int(c)) for i, c in (items or ()) if c > 0]
+
+    def __repr__(self) -> str:
+        return (f"GameContainer(0x{self.form_id:08X} base "
+                f"0x{self.base_form_id:08X}, {len(self.items)} stacks)")
+
+
 class GameCell:
     __slots__ = ("form_id", "gx", "gy", "flags", "terrain", "doors", "shapes",
-                 "dynamics", "npcs")
+                 "dynamics", "npcs", "items", "containers")
 
     def __init__(self, form_id: int = 0, gx: int = 0, gy: int = 0,
                  flags: int = 0):
@@ -323,6 +385,8 @@ class GameCell:
         self.shapes: list[GameShape] = []
         self.dynamics: list[GameDynamic] = []
         self.npcs: list[GameNpc] = []
+        self.items: list[GameItem] = []
+        self.containers: list[GameContainer] = []
 
     @property
     def has_terrain(self) -> bool:
@@ -477,10 +541,11 @@ def _npc_name_bytes(name: str) -> bytes:
     return raw.ljust(NPC_NAME_MAX, b"\0")
 
 
-def write_g5m(path: str, scenes) -> None:
+def write_g5m(path: str, scenes, atomic: bool = False) -> None:
     if not scenes:
         raise G5mError("no scenes")
-    with open(path, "wb") as f:
+    target = path + ".tmp" if atomic else path
+    with open(target, "wb") as f:
         f.write(MAGIC)
         _write_u32(f, VERSION)
         _write_u32(f, len(scenes))
@@ -532,7 +597,28 @@ def write_g5m(path: str, scenes) -> None:
                         npc.form_id, npc.base_form_id, npc.flags,
                         *npc.pos, npc.yaw, npc.health, npc.radius,
                         npc.height, _npc_name_bytes(npc.name)))
+                _write_u32(f, len(cell.items))
+                for item in cell.items:
+                    f.write(ITEM_RECORD.pack(
+                        item.form_id, item.base_form_id, item.flags,
+                        *item.pos, *item.rot, item.count, item.value,
+                        item.weight))
+                _write_u32(f, len(cell.containers))
+                for container in cell.containers:
+                    f.write(CONTAINER_HEADER.pack(
+                        container.form_id, container.base_form_id,
+                        len(container.items)))
+                    for base_id, count in container.items:
+                        f.write(ITEM_ENTRY.pack(base_id, count))
+                holders = [npc for npc in cell.npcs if npc.items]
+                _write_u32(f, len(holders))
+                for npc in holders:
+                    f.write(NPC_ITEMS_HEADER.pack(npc.form_id, len(npc.items)))
+                    for base_id, count in npc.items:
+                        f.write(ITEM_ENTRY.pack(base_id, count))
             _write_vec(f, scene.lod_aabb, 6)
+    if atomic:
+        os.replace(target, path)
 
 
 # ---- reading ----------------------------------------------------------------
@@ -677,6 +763,55 @@ def read_g5m(path: str) -> list[GameScene]:
                         npc.name = values[10].split(b"\0", 1)[0].decode(
                             "ascii", "replace")
                         cell.npcs.append(npc)
+                if version >= 5:
+                    item_count = r.u32()
+                    if item_count > 65536:
+                        raise G5mError(
+                            f"{path}: too many items ({item_count})")
+                    for _ in range(item_count):
+                        values = ITEM_RECORD.unpack(r.raw(ITEM_RECORD.size))
+                        item = GameItem()
+                        item.form_id = values[0]
+                        item.base_form_id = values[1]
+                        item.flags = values[2]
+                        item.pos = tuple(values[3:6])
+                        item.rot = tuple(values[6:9])
+                        item.count = values[9]
+                        item.value = values[10]
+                        item.weight = values[11]
+                        cell.items.append(item)
+                    container_count = r.u32()
+                    if container_count > 65536:
+                        raise G5mError(
+                            f"{path}: too many containers "
+                            f"({container_count})")
+                    for _ in range(container_count):
+                        form_id, base_id, stacks = CONTAINER_HEADER.unpack(
+                            r.raw(CONTAINER_HEADER.size))
+                        if stacks > 4096:
+                            raise G5mError(
+                                f"{path}: container has {stacks} stacks")
+                        entries = [ITEM_ENTRY.unpack(r.raw(ITEM_ENTRY.size))
+                                   for _ in range(stacks)]
+                        cell.containers.append(
+                            GameContainer(form_id, base_id, entries))
+                    holder_count = r.u32()
+                    if holder_count > 65536:
+                        raise G5mError(
+                            f"{path}: too many npc inventories "
+                            f"({holder_count})")
+                    by_id = {npc.form_id: npc for npc in cell.npcs}
+                    for _ in range(holder_count):
+                        npc_id, stacks = NPC_ITEMS_HEADER.unpack(
+                            r.raw(NPC_ITEMS_HEADER.size))
+                        if stacks > 4096:
+                            raise G5mError(
+                                f"{path}: npc has {stacks} stacks")
+                        entries = [ITEM_ENTRY.unpack(r.raw(ITEM_ENTRY.size))
+                                   for _ in range(stacks)]
+                        npc = by_id.get(npc_id)
+                        if npc is not None:
+                            npc.items = [(int(i), int(c)) for i, c in entries]
                 scene.cells.append(cell)
             scene.lod_aabb = r.vec(6)
             scenes.append(scene)

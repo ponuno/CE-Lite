@@ -14,16 +14,24 @@ sdmc:/3ds/fnv/saves/
 ```
 
 Temporary and backup files stay in the save directory; the game `Data` folder
-is never written.
+is never written.  `os_log_open()` creates `sdmc:/3ds/fnv/saves/` at boot; if
+the directory is missing, `fopen` fails and every write reports
+`SAVE_IO_ERROR`.
 
 ## 2. CES1 format
+
+Current writer: **format version 2**. The reader accepts version 1 files as a
+documented legacy format: version 1 predates imported gameplay state, so a
+missing `GAMEPLAY` section there means "no stored quest/dialogue progress",
+not corruption. A version-2 file without that section is rejected as a bad
+section.
 
 Little-endian header (44 bytes):
 
 | offset | type | field |
 |---:|---|---|
 | 0 | `char[4]` | `CES1` |
-| 4 | `u32` | format version (1) |
+| 4 | `u32` | format version (2) |
 | 8 | `u32` | header size (44) |
 | 12 | `u32` | flags (reserved) |
 | 16 | `u32` | game id (`FNV` + 0) |
@@ -54,6 +62,7 @@ condition is stored in the equipped entry's `condition` field.
 | `NPCS` | 1 | placed-actor state (FormID, cell, flags including dead, health, position, yaw) |
 | `TIME` | 1 | absolute game seconds and day |
 | `METADATA` | 1 | level, XP, caps, SPECIAL, play time, location |
+| `GAMEPLAY` | 1 | opaque payload owned by `gameplay.c`; see §10 |
 
 The `WORLD` record is 16 bytes for state-only references.  Movable or
 physics-driven references set `SAVE_REF_FLAG_HAS_TRANSFORM` and add 28 bytes
@@ -78,6 +87,11 @@ so a corrupted file cannot cause an overrun or unbounded allocation.
 
 Any failure keeps the previous valid save, removes the temporary file and
 returns a detailed `SaveResult`.  Success is reported only after verification.
+If the publication rename fails, the previous slot is renamed back from
+`slotN.bak`.  If even that rollback fails, the old bytes still exist as
+`slotN.bak` and a load reports `SAVE_IO_ERROR` instead of accepting a partial
+file.  `save_game_set_io_fault()` lets the host suite fail each step
+deterministically; the runtime leaves the callback unset.
 
 ## 4. Load
 
@@ -122,9 +136,19 @@ typedef struct SaveGameHooks {
     void (*apply_inventory)(void* user, int count);
     void (*apply_world)(void* user, int count);
     void (*restore_dynamic)(void* user, const PersistentObjectState* object);
+    bool (*collect_gameplay)(void* user, u8* out, u32 cap, u32* out_size);
+    bool (*prepare_gameplay)(void* user, const u8* data, u32 size,
+                             char* message, u32 message_size);
+    void (*apply_gameplay)(void* user, const u8* data, u32 size);
     void (*notify)(void* user, const char* text, bool error);
 } SaveGameHooks;
 ```
+
+`collect_gameplay(out = NULL)` reports the payload size without writing.
+`prepare_gameplay` validates it against the loaded pack before
+`game_state_commit()`; a failure aborts the whole load with
+`SAVE_BAD_SECTION`. `apply_gameplay` commits the already validated state and
+runs no scripts.
 
 ## 6. GameState and events
 
@@ -202,10 +226,50 @@ make -C platform/fnvload/tests run
 They cover header/section round trips, player/inventory/quest/world/dynamic
 and NPC round trips, CRC and truncation failures, unknown sections, unsupported
 versions, unreasonable section sizes, missing references, missing worlds,
-corrupt files leaving the live state intact, atomic replacement failure,
+corrupt files leaving the live state intact, atomic replacement failure at
+every step (write, verify, backup remove, backup rename, publish, rollback),
 no-space, multiple slots, autosave, the save hooks and the dynamic-object
-interface.  The malformed `pipboy.cfg` case verifies that settings persistence
-and save persistence stay independent.
+interface.  The backup-blocker case uses a *non-empty directory*: an empty one
+is not portable because POSIX `remove()` deletes it, which would silently stop
+injecting the failure.  The malformed `pipboy.cfg` case verifies that settings
+persistence and save persistence stay independent.
 
 Hardware validation still has to cover a 30-minute New 3DS session,
 interior/exterior transitions, cell unload/reload and memory growth.
+
+## 10. Imported gameplay state (`GAMEPLAY`)
+
+`gameplay.c` is the canonical owner of this state and the only writer of its
+payload. The save layer treats the payload as opaque bytes and only checks its
+size (`SAVE_MAX_GAMEPLAY`, 32 KiB).
+
+| Field | Stored | Notes |
+|---|---|---|
+| Quest running/completed/failed, stage, done-stage mask | yes | keyed by QUST FormID |
+| Objective displayed/completed/failed masks | yes | one u32 each |
+| Quest variables | yes | type + 32-bit value, `var_count` per quest |
+| Said-once INFO flags | yes | list of INFO **FormIDs**, not pack indices |
+| Reputation, XP, `GetGameHour` clock | yes | |
+| Periodic quest-script timers, RNG | no | transient; timers restart at 0 |
+| Inventory, refs, NPC health, physics bodies | no | existing section owners |
+
+The payload begins with a version, `SCRIPT_IR_VERSION`, the pack fingerprint
+(FNV-1a over the whole `.g6m`), the pack size and the topic/INFO counts. A
+payload from another pack is rejected with
+`save belongs to a different gameplay pack`; a truncated one fails before any
+live state is touched. Parsing is bounded and staged; `gameplay_state_apply()`
+is the only commit point. Applying never calls a stage, quest or INFO script,
+so rewards cannot be granted twice on load.
+
+**Mid-dialogue saves are refused.** `game.c` checks `dialogue_active()` /
+`gameplay_dialogue_active()` before the write, writes
+`event=save_refused reason=dialogue`, and shows
+`SAVE UNAVAILABLE DURING A CONVERSATION`. The conversation result is saved
+normally after leaving. Reopening a conversation from a save is never simulated
+by calling `dialogue_begin()`.
+
+Legacy version-1 saves load with no imported gameplay state and log
+`legacy save: no imported gameplay state`; the pack then starts from a clean
+stage/objective/said-once state instead of inventing progress. A version-2 save
+written by a build without a pack carries an empty `GAMEPLAY` payload and is
+treated the same way; it is not rejected as corruption.

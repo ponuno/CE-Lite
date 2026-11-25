@@ -24,6 +24,7 @@
 #include "save_debug.h"
 #include "save_format.h"
 #include "save_game.h"
+#include "save_gameplay.h"
 #include "save_inventory.h"
 #include "save_metadata.h"
 #include "save_physics.h"
@@ -593,6 +594,37 @@ static void test_corrupt_file_keeps_state(void)
     CHECK(game_state()->hp == hp);
 }
 
+static bool path_exists(const char* path)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
+}
+
+/* A non-empty directory cannot be removed by remove() and cannot be replaced
+ * by rename() on either POSIX or Windows, so it blocks the backup step
+ * portably.  An *empty* directory is not portable: POSIX remove() deletes it,
+ * so the rename would succeed and the test would silently stop injecting a
+ * failure. */
+static bool block_path_with_dir(const char* path)
+{
+    char inner[320];
+    if (TEST_MKDIR(path) != 0)
+        return false;
+    snprintf(inner, sizeof inner, "%s/keep", path);
+    return write_all(inner, (const u8*)"x", 1);
+}
+
+static void unblock_path_with_dir(const char* path)
+{
+    char inner[320];
+    snprintf(inner, sizeof inner, "%s/keep", path);
+    remove(inner);
+    TEST_RMDIR(path);
+}
+
 static void test_atomic_failure_keeps_previous(void)
 {
     char bak[256];
@@ -602,16 +634,129 @@ static void test_atomic_failure_keeps_previous(void)
     CHECK(save_game_write(0) == true);
     hp = game_state()->hp;
 
-    /* A directory at the backup path makes the backup rename fail.  The old
-     * slot must stay intact and the temporary file must not become visible. */
+    /* A non-empty directory at the backup path makes the backup rename fail.
+     * The old slot must stay intact and the temporary file must not become
+     * visible. */
     CHECK(save_game_slot_path(0, SAVE_BAK_EXT, bak, sizeof bak) == true);
     remove(bak);
-    CHECK(TEST_MKDIR(bak) == 0);
+    CHECK(block_path_with_dir(bak));
     game_state()->hp = 11;
     CHECK(save_game_write(0) == false);
     CHECK(save_game_load(0) == true);
     CHECK(game_state()->hp == hp);
-    CHECK(TEST_RMDIR(bak) == 0);
+    unblock_path_with_dir(bak);
+}
+
+/* ---- controlled atomic-replace fault injection --------------------------- */
+
+static struct
+{
+    SaveIoStep fail_step;
+    SaveIoStep fail_step2;
+    int slot;
+    int calls;
+    bool seen[6];
+} s_fault;
+
+static bool fault_cb(SaveIoStep step, int slot, const char* path)
+{
+    (void)path;
+    ++s_fault.calls;
+    if (step >= 0 && step < 6)
+        s_fault.seen[step] = true;
+    if (slot != s_fault.slot)
+        return false;
+    return step == s_fault.fail_step || step == s_fault.fail_step2;
+}
+
+static void fault_begin(SaveIoStep step, SaveIoStep step2)
+{
+    memset(&s_fault, 0, sizeof s_fault);
+    s_fault.fail_step = step;
+    s_fault.fail_step2 = step2;
+    s_fault.slot = 0;
+    save_game_set_io_fault(fault_cb);
+}
+
+static void fault_end(void)
+{
+    save_game_set_io_fault(NULL);
+}
+
+static void check_no_tmp_left(void)
+{
+    char tmp[256];
+    CHECK(save_game_slot_path(0, SAVE_TMP_EXT, tmp, sizeof tmp) == true);
+    CHECK(!path_exists(tmp));
+}
+
+/* Each injected step must return failure, leave the previous slot readable and
+ * leave no temporary file behind.  A later write must still succeed, proving
+ * the failure did not poison the slot. */
+static void test_atomic_fault_injection(void)
+{
+    static const SaveIoStep steps[] = {
+        SAVE_IO_WRITE_TMP, SAVE_IO_VERIFY_TMP, SAVE_IO_REMOVE_BAK,
+        SAVE_IO_RENAME_BAK, SAVE_IO_RENAME_PUBLISH
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof steps / sizeof steps[0]; ++i)
+    {
+        int hp;
+        reset_state_for_save();
+        CHECK(save_game_write(0) == true);
+        hp = game_state()->hp;
+
+        fault_begin(steps[i], steps[i]);
+        game_state()->hp = 11;
+        CHECK(save_game_write(0) == false);
+        CHECK(s_fault.calls > 0);
+        CHECK(s_fault.seen[steps[i]]);
+        fault_end();
+
+        CHECK(save_game_load(0) == true);
+        CHECK(game_state()->hp == hp);
+        check_no_tmp_left();
+
+        game_state()->hp = 22;
+        CHECK(save_game_write(0) == true);
+        CHECK(save_game_load(0) == true);
+        CHECK(game_state()->hp == 22);
+    }
+
+    /* Publish and rollback both fail: the slot file is gone, but the old bytes
+     * survive as slotN.bak and loading reports failure instead of silently
+     * accepting a partial file. */
+    {
+        char bak[256], sav[256];
+        int hp;
+        reset_state_for_save();
+        CHECK(save_game_write(0) == true);
+        hp = game_state()->hp;
+
+        fault_begin(SAVE_IO_RENAME_PUBLISH, SAVE_IO_ROLLBACK);
+        game_state()->hp = 11;
+        CHECK(save_game_write(0) == false);
+        CHECK(s_fault.seen[SAVE_IO_RENAME_PUBLISH]);
+        CHECK(s_fault.seen[SAVE_IO_ROLLBACK]);
+        fault_end();
+
+        CHECK(!save_game_load(0));
+        /* The failed load must not commit anything: the live state is still
+         * the in-memory value the failed write never persisted. */
+        CHECK(game_state()->hp == 11);
+        CHECK(save_game_slot_path(0, SAVE_BAK_EXT, bak, sizeof bak) == true);
+        CHECK(save_game_slot_path(0, SAVE_EXT, sav, sizeof sav) == true);
+        CHECK(path_exists(bak));
+        check_no_tmp_left();
+
+        /* The backup is a complete, valid save: restoring it by hand brings
+         * the previous state back. */
+        CHECK(rename(bak, sav) == 0);
+        CHECK(save_game_load(0) == true);
+        CHECK(game_state()->hp == hp);
+    }
 }
 
 static void test_no_space_and_limits(void)
@@ -631,7 +776,6 @@ static bool hook_prepare_ok(void* user, u32 world_id, u32 cell_id)
     (void)cell_id;
     return true;
 }
-
 static bool hook_prepare_fail(void* user, u32 world_id, u32 cell_id)
 {
     (void)user;
@@ -705,8 +849,96 @@ static void test_hooks_and_missing_world(void)
     save_game_set_hooks(NULL);
 }
 
-static void test_dynamic_object_interface(void)
+static u8 s_gp_payload[8] = { 0x47, 0x50, 0x01, 0x00, 0xAA, 0xBB, 0xCC, 0xDD };
+static int s_gp_prepare;
+static int s_gp_apply;
+static bool s_gp_reject;
+
+static bool hook_collect_gameplay(void* user, u8* out, u32 capacity,
+                                  u32* out_size)
 {
+    (void)user;
+    if (!out_size) return false;
+    *out_size = sizeof s_gp_payload;
+    if (!out) return true;
+    if (capacity < sizeof s_gp_payload) return false;
+    memcpy(out, s_gp_payload, sizeof s_gp_payload);
+    return true;
+}
+
+static bool hook_prepare_gameplay(void* user, const u8* data, u32 size,
+                                  char* message, u32 message_size)
+{
+    (void)user;
+    ++s_gp_prepare;
+    if (s_gp_reject)
+    {
+        if (message && message_size)
+            snprintf(message, message_size, "GAMEPLAY PACK MISMATCH");
+        return false;
+    }
+    return data && size == sizeof s_gp_payload && data[0] == 0x47;
+}
+
+static void hook_apply_gameplay(void* user, const u8* data, u32 size)
+{
+    (void)user;
+    (void)data;
+    (void)size;
+    ++s_gp_apply;
+}
+
+static void test_gameplay_section(void)
+{
+    SaveGameHooks hooks;
+    int hp;
+    reset_state_for_save();
+    memset(&hooks, 0, sizeof hooks);
+    hooks.prepare_world = hook_prepare_ok;
+    hooks.collect_gameplay = hook_collect_gameplay;
+    hooks.prepare_gameplay = hook_prepare_gameplay;
+    hooks.apply_gameplay = hook_apply_gameplay;
+    save_game_set_hooks(&hooks);
+
+    CHECK(save_game_write(0) == true);
+    CHECK(save_game_exists(0));
+
+    s_gp_prepare = 0;
+    s_gp_apply = 0;
+    s_gp_reject = false;
+    CHECK(save_game_load(0) == true);
+    CHECK(s_gp_prepare == 1);
+    CHECK(s_gp_apply == 1);
+
+    /* A rejected payload aborts the load before the GameState commit. */
+    hp = game_state()->hp;
+    game_state()->hp = hp - 17.0f;
+    s_gp_prepare = 0;
+    s_gp_apply = 0;
+    s_gp_reject = true;
+    CHECK(save_game_load_result(0) == SAVE_BAD_SECTION);
+    CHECK(s_gp_prepare == 1);
+    CHECK(s_gp_apply == 0);
+    CHECK_NEAR(game_state()->hp, hp - 17.0f, 0.001f);
+    s_gp_reject = false;
+    save_game_set_hooks(NULL);
+
+    /* Framing bounds are rejected, not truncated. */
+    {
+        u8 buffer[64];
+        SaveWriter w;
+        SaveReader r;
+        u32 out_size = 0;
+        save_writer_init(&w, buffer, sizeof buffer);
+        CHECK(save_gameplay_write(&w, NULL, SAVE_MAX_GAMEPLAY + 1u) ==
+              SAVE_BAD_SECTION);
+        save_reader_init(&r, buffer, sizeof buffer);
+        CHECK(save_gameplay_read(&r, SAVE_GAMEPLAY_VERSION + 1u, 4, buffer,
+                                 sizeof buffer, &out_size) == SAVE_BAD_VERSION);
+    }
+}
+
+static void test_dynamic_object_interface(void){
     PersistentObjectState object;
     PersistentObjectState collected[4];
     int count;
@@ -770,8 +1002,10 @@ int main(void)
     test_slots_and_roundtrip();
     test_corrupt_file_keeps_state();
     test_atomic_failure_keeps_previous();
+    test_atomic_fault_injection();
     test_no_space_and_limits();
     test_hooks_and_missing_world();
+    test_gameplay_section();
     test_dynamic_object_interface();
     test_malformed_settings_does_not_affect_saves();
 

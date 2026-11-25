@@ -11,6 +11,8 @@ Implementation:
 - `tools/assets/` — game-data conversion and binary format writers.
 - `tools/niflod/` — NIF/texture optimization, metrics, validation, recipes.
 - `tools/niflod/recipe_schema.py` — shared portable recipe contract.
+- `tools/niflod/nif_adapter.py` — production bridge from converted material
+  batches to the attribute-aware optimizer; used by `convert_cell`.
 - `tools/converter/` — VFS resolver, recipe-pack selection, transactional build.
 - `tools/author/` — deterministic evidence, candidate gates, provider-neutral AI
   adapter, resumable sessions, review/approval and portable pack export.
@@ -113,6 +115,25 @@ scan ─► profile ─► generate-candidates ─► (agent/human chooses)
 - Never changes materials or texture references.
 - Skinned assets are read-only in v1 unless a future skin-aware operation is
   explicitly enabled.
+
+### 2.4.1 Skinned C3M conversion
+
+- `preserve` (default): convert bind-pose geometry, skeleton, weights and
+  materials without changing vertex or triangle counts.
+- `experimental-cluster`: explicit opt-in vertex clustering; not verified to
+  preserve deformation.
+- No silent fallback: preserve mode reports an error if the source exceeds the
+  runtime limits instead of clustering it.
+- Output validation covers index ranges, finite coordinates, valid bones,
+  normalised weights and runtime array limits, before and after writing.
+- `tools/assets/capabilities.py` reports that skinned inspection and C3M
+  conversion are supported, but verified deformation-preserving simplification
+  is not.
+- `tools/assets/character_hq.py` writes the dialogue tier: the same C3M body
+  keys and assembly at a larger texture budget (512 by default), a separate
+  asset root, and `characters_hq.idx` (`CHQ1`). It never edits the world set.
+  The runtime loads one body in chunks and falls back to the world body on any
+  failure; see `docs/formats/CHQ.md`.
 
 ### 2.5 Apply recipe
 
@@ -260,3 +281,48 @@ Before adding a deterministic operation:
 
 Do not add an operation that only the AI can use. Every operation must be
 reproducible by a user from a recipe.
+
+---
+
+## 6. Placed-reference transform contract (version 2)
+
+The converter has one versioned placement resolver,
+`tools/assets/ref_transform.py` (`ref-transform/2`):
+
+```text
+world = T * Rx(-x) * Ry(-y) * Rz(-z) * S     (column vectors, Z up)
+```
+
+A reference transform **replaces** its model's root node transform.  The
+converter reads placed models with `NifFile.scene(strip_root=True)`; nodes
+below the root still compose.  Static collision uses the same matrix.  A SCOL
+combined mesh is different: its part nodes were baked with
+`placement * part_root`, so the SCOL model itself is placed with the same
+reference rule and its parts are not "unbaked".
+
+Before changing this rule, run the read-only audit:
+
+```powershell
+py -3.13 -B tools/assets/transform_lab.py `
+  --game "D:/.../Fallout New Vegas enplczru" `
+  --world WastelandNV --region=-22,-4,-13,4 `
+  --seam-cell GSDocMitchellHouse `
+  --out build/audit/transform-lab.json
+```
+
+It scores all twelve Euler candidates against authored SCOL combined meshes
+and counts shared modular edges under root replaced/composed.  Do not accept a
+convention from a single screenshot or from a self-comparison of the converter.
+`tools/assets/parity.py` checks a published manifest against the accepted
+formula and keyed objects.
+
+Also part of the contract:
+
+- `REFR.XPRM` is an editor primitive; its base model is not drawn.  Only
+  `CollisionMarker` (`0x00000021`) primitives become collision (box/portal box;
+  sphere approximated by its AABB).
+- Loose ARMO uses `MOD2` and WEAP uses `MOD4` as the world model; actor
+  outfits still use `MODL`.
+- `deleted` (0x20) is never visible.  Without a parent, `0x800` decides; with
+  a parent, the parent state XOR opposite decides and the child's own `0x800`
+  does not.  Cycles/over-long chains are conservatively disabled and reported.

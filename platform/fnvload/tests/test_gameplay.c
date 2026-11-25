@@ -634,6 +634,56 @@ static void run_tests(const char* path)
     gameplay_dialogue_end();
     CHECK(!gameplay_dialogue_active());
 
+    /* --- persistent state round trip ------------------------------------ */
+    {
+        static uint8_t buffer[GMP_SAVE_MAX_BYTES];
+        static uint8_t bad[GMP_SAVE_MAX_BYTES];
+        uint32_t size = 0;
+        int32_t items_before = world.item_count[0];
+        int events_before = world.set_stage_events;
+
+        CHECK(gameplay_pack_fingerprint() != 0);
+        CHECK(gameplay_pack_size() > 0);
+        CHECK(gameplay_state_size() > 0);
+        CHECK(gameplay_state_write(buffer, sizeof buffer, &size));
+        CHECK(size == gameplay_state_size());
+
+        /* Applying the same state must not re-run stage or INFO scripts. */
+        CHECK(gameplay_state_read(buffer, size));
+        CHECK(world.item_count[0] == items_before);
+        CHECK(world.set_stage_events == events_before);
+
+        gameplay_reset_state();
+        CHECK(gameplay_get_stage(0x1000) == 0);
+        CHECK(!gameplay_quest_completed(0x1000));
+        CHECK(gameplay_state_read(buffer, size));
+        CHECK(gameplay_quest_completed(0x1000));
+        CHECK(gameplay_get_stage(0x1000) == 60);
+        CHECK(gameplay_objective_displayed(0x1000, 10));
+        CHECK(gameplay_objective_completed(0x1000, 10));
+        CHECK(world.item_count[0] == items_before);
+        CHECK(world.set_stage_events == events_before);
+
+        /* Said-once replies survive: the second topic is still unavailable. */
+        CHECK(gameplay_dialogue_begin(0x500, 0x900, 0x14));
+        CHECK(strcmp(gameplay_dialogue_line(), "Hello there.") == 0);
+        CHECK(!gameplay_dialogue_advance());
+        CHECK(gameplay_dialogue_choice_count() == 0);
+        CHECK(gameplay_dialogue_ended());
+
+        /* Truncated and foreign-pack payloads are rejected with a reason and
+         * leave the live state alone. */
+        CHECK(!gameplay_state_prepare(buffer, size - 1));
+        CHECK(gameplay_state_error()[0] != 0);
+        memcpy(bad, buffer, size);
+        bad[8] ^= 0x01;                 /* pack fingerprint */
+        CHECK(!gameplay_state_prepare(bad, size));
+        CHECK(strstr(gameplay_state_error(), "pack") != NULL);
+        CHECK(gameplay_get_stage(0x1000) == 60);
+        CHECK(gameplay_quest_completed(0x1000));
+        CHECK(!gameplay_state_apply());
+    }
+
     gameplay_unload();
     CHECK(!gameplay_loaded());
 }

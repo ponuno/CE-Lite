@@ -41,6 +41,10 @@ typedef struct GameState
     float pitch;
     bool crouched;
     bool running;
+    /* Set when the player's health reaches zero.  The runtime freezes input
+     * and respawns; the flag is not persisted, so a load always starts alive. */
+    bool dead;
+    u32 last_damage_source;
     int cell_gx, cell_gy;
     float distance;
     int doors_used;
@@ -135,6 +139,16 @@ void game_state_player_from_save(GameState* state, const SavePlayerState* in);
 void game_state_metadata_to_save(const GameState* state, SaveMetadata* out);
 void game_state_metadata_from_save(GameState* state, const SaveMetadata* in);
 
+/* ---- player vitals ------------------------------------------------------- */
+
+/* Applies damage to the player.  Returns true when this hit killed them.
+ * Damage is ignored once the player is already dead. */
+bool game_state_damage_player(int amount, u32 source_form_id);
+void game_state_heal_player(int amount);
+bool game_state_player_dead(void);
+/* Restores full health and clears the death flag. */
+void game_state_revive(void);
+
 /* ---- inventory ----------------------------------------------------------- */
 
 void game_state_inventory_clear(void);
@@ -174,6 +188,9 @@ const PersistentObjectState* game_state_dynamic_find(u32 form_id);
 void game_state_npc_clear(void);
 bool game_state_npc_set(const SaveNpcState* npc);
 const SaveNpcState* game_state_npc_find(u32 form_id);
+/* Mutable view of the same record, for runtime changes (a dialogue reply can
+ * turn an NPC hostile).  NULL when the actor has no state yet. */
+SaveNpcState* game_state_npc_mutable(u32 form_id);
 
 /* ---- events -------------------------------------------------------------- */
 

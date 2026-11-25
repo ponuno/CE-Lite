@@ -66,8 +66,9 @@ class RefMatrixTests(unittest.TestCase):
                                "rz": math.pi / 2, "scale": 1.0})
         m = convert_cell.ref_matrix(ref)
         x, y, z = nif.transform_point(m, (1.0, 0.0, 0.0))
+        # Engine convention: clockwise about z, (1,0) -> (0,-1).
         self.assertAlmostEqual(x, 0.0, places=6)
-        self.assertAlmostEqual(y, 1.0, places=6)
+        self.assertAlmostEqual(y, -1.0, places=6)
         self.assertAlmostEqual(z, 0.0, places=6)
 
     def test_rotation_x_and_scale(self):
@@ -78,7 +79,19 @@ class RefMatrixTests(unittest.TestCase):
         x, y, z = nif.transform_point(m, (1.0, 1.0, 0.0))
         self.assertAlmostEqual(x, 2.0, places=6)
         self.assertAlmostEqual(y, 0.0, places=6)
-        self.assertAlmostEqual(z, 2.0, places=6)
+        self.assertAlmostEqual(z, -2.0, places=6)
+
+    def test_rotation_order_is_not_commutative_zyx(self):
+        # x=90, y=90, z=0: Rx(-90) Ry(-90) (1,0,0) = (0,1,0).  The old
+        # Rz*Ry*Rx product gave (0,0,-1), so this separates the two.
+        ref = type("Ref", (), {"x": 0.0, "y": 0.0, "z": 0.0,
+                               "rx": math.pi / 2, "ry": math.pi / 2,
+                               "rz": 0.0, "scale": 1.0})
+        m = convert_cell.ref_matrix(ref)
+        x, y, z = nif.transform_point(m, (1.0, 0.0, 0.0))
+        self.assertAlmostEqual(x, 0.0, places=6)
+        self.assertAlmostEqual(y, 1.0, places=6)
+        self.assertAlmostEqual(z, 0.0, places=6)
 
     def test_normal_rotation_is_normalized(self):
         mesh = make_mesh()
@@ -89,7 +102,7 @@ class RefMatrixTests(unittest.TestCase):
         out = convert_cell.transform_mesh(mesh, convert_cell.ref_matrix(ref))
         for nx, ny, nz in out.normals:
             self.assertAlmostEqual(nx, 0.0, places=6)
-            self.assertAlmostEqual(ny, 1.0, places=6)
+            self.assertAlmostEqual(ny, -1.0, places=6)
             self.assertAlmostEqual(nz, 0.0, places=6)
 
 
@@ -180,7 +193,7 @@ class GroupTests(unittest.TestCase):
 
     def test_decimate_reduces_triangles_and_keeps_attributes(self):
         if not convert_cell.HAVE_DECIMATOR:
-            self.skipTest("fast_simplification/scipy not installed")
+            self.skipTest("numpy/niflod not installed")
         n = 12
         mesh = make_mesh("grid", vertices=1)
         mesh.vertices = [(float(x), float(y), 0.0)
@@ -194,12 +207,33 @@ class GroupTests(unittest.TestCase):
                 i = y * n + x
                 idx += [i, i + 1, i + n, i + 1, i + n + 1, i + n]
         mesh.indices = idx
-        out = convert_cell.decimate_batches([mesh], 0.5)
+        stats: dict = {}
+        out = convert_cell.decimate_batches([mesh], 0.5, stats=stats)
         self.assertEqual(len(out), 1)
         self.assertLess(len(out[0].indices), len(idx))
         self.assertEqual(len(out[0].vertices), len(out[0].uvs))
         self.assertEqual(len(out[0].vertices), len(out[0].normals))
         self.assertLessEqual(max(out[0].indices), len(out[0].vertices) - 1)
+        self.assertEqual(stats["decimator"], "niflod-attribute-aware-qem")
+        self.assertEqual(stats["decimated"], 1)
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(out[0].texture, mesh.texture)
+        self.assertEqual(out[0].material_color, mesh.material_color)
+
+    def test_decimate_skips_terrain_and_water(self):
+        if not convert_cell.HAVE_DECIMATOR:
+            self.skipTest("numpy/niflod not installed")
+        terrain = make_mesh("land", vertices=1)
+        terrain.terrain = True
+        terrain.indices = [0, 1, 2] * 100
+        terrain.vertices = [(float(i), 0.0, 0.0) for i in range(3)]
+        terrain.normals = [(0.0, 0.0, 1.0)] * 3
+        terrain.uvs = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+        stats: dict = {}
+        out = convert_cell.decimate_batches([terrain], 0.5, stats=stats)
+        self.assertIs(out[0], terrain)
+        self.assertEqual(stats["decimated"], 0)
+        self.assertEqual(stats["skipped"], 1)
 
     def test_stats(self):
         out = convert_cell.group_meshes([make_mesh("a"), make_mesh("b")])

@@ -127,10 +127,27 @@ The Baumgarte bias was tried and rejected: it injected energy and prevented
 sleep. With full position correction the end-of-step position is stable and the
 post-solve velocity is exactly 0, so bodies sleep.
 
+`penetration_slop` is 0.05, not 0.5: the larger value left a visible
+half-unit sink/lift cycle on a resting bottle. `integrate()` also applies a
+small angular damping (0.97/step) because the centre terrain contact has no
+lever arm, so friction alone cannot stop a slow spin.
+
+Boxes use a diagonal principal inertia tensor in body-local axes
+(`I = m/3 * (a^2 + b^2)` for the other two half extents), not the old scalar
+sphere approximation. A bottle therefore spins quickly around its long axis
+and resists end-over-end tumbling; the solver's effective mass and friction
+use the same tensor.
+
 One contact per body-pair and per static shape, with contact points chosen to
 avoid spurious torque:
 
-- terrain: centroid of the penetrating corners;
+- terrain: body-centre XY at the highest ground under the box corners.  The
+  contact is deliberately under the centre, not under the deepest corner: a
+  single corner contact applies torque, makes a tilted bottle rock, and can
+  keep it from sleeping.  This is the stable approximation the one-contact
+  solver can afford.  `lowest_points()` samples all eight box corners and
+  keeps the four with the lowest world Z; sampling only the local `-Z` face
+  misses the ground under an upside-down or tumbling box;
 - box vs box: closest point on B to A's centre;
 - box vs mesh: corner contacts merged into one averaged contact.
 
@@ -169,11 +186,11 @@ restitution come from a material class table:
 
 | Material | Density | Friction | Restitution |
 |---|---|---|---|
-| default | 0.010 | 0.60 | 0.10 |
+| default | 0.003 | 0.60 | 0.10 |
 | metal | 0.020 | 0.45 | 0.35 |
 | wood | 0.008 | 0.60 | 0.15 |
 | plastic | 0.006 | 0.50 | 0.40 |
-| glass | 0.015 | 0.35 | 0.25 |
+| glass | 0.005 | 0.35 | 0.25 |
 | stone | 0.030 | 0.75 | 0.05 |
 | fabric | 0.003 | 0.85 | 0.02 |
 | organic | 0.005 | 0.70 | 0.05 |
@@ -225,6 +242,25 @@ malformed section returns -1 and leaves the world untouched. `HELD` and
 
 ## 11. Known limitations (v1)
 
+- **Visible prop instances require `--dynamic-visuals`.** `prop_models.py`
+  writes `props/<base>.f3m` in body-local space and the converter removes the
+  static visual/collision copy; `prop_render.c` draws one instance per body.
+  A build converted without the flag still has the old behaviour: the visible
+  mesh is baked into the static batch and a shot hits the static copy first.
+  See `docs/PH-0-physics-diagnosis.md`.
+- **`world_run.c` physics is v1.** It now owns a `PhysicsWorld`, adds bodies
+  from resident cells, steps them, applies a hit impulse and removes a picked
+  body. `collision_set_cell_source(world_find_cell)` must be called before the
+  first step, otherwise terrain/static queries fall back to the area singleton
+  and props fall through the ground. `world_physics_publish()` copies the
+  simulated transform back into `G5mDynamic` so the shot/prompt raycasts follow
+  a moved body. The terrain contact is centred under the body (see §6), which
+  stops the rocking/jumping that a corner contact caused. It does not yet
+  save/restore that state, remove bodies when a cell streams out, or share the
+  area path's interaction code.
+- **Metrics were a zero snapshot.** `physics_world_refresh_metrics()` was not
+  called from `game.c`, so the 300-frame log printed `bodies 0` for a scene
+  with 51 bodies. It is now called after the fixed step.
 - **One save file.** `physics.sav` holds the last world's dynamic state. Bodies
   are matched by form ID, so a section written for another world applies
   nothing, but the previous world's state is not preserved across a round trip.

@@ -133,7 +133,7 @@ def _model_info_from_scene(data: bytes) -> dict:
         # reader; a box hull is 12 triangles.  The number is an estimate and is
         # labelled as such in the report.
         info["collision_triangles"] = sum(
-            12 if shape.type_.endswith("BoxShape") else 20
+            12 if str(getattr(shape, "type", "")).endswith("BoxShape") else 20
             for shape in shapes)
     except Exception as exc:  # noqa: BLE001 - missing/broken models are data
         info["error"] = f"{type(exc).__name__}: {exc}"

@@ -74,7 +74,8 @@ def _settings_from_operation(op: dict, profile: dict,
 
 def settings_from_profile(profile: dict, ratio: float,
                           weight_scale: float = 1.0,
-                          protect_regions=None) -> SimplifySettings:
+                          protect_regions=None,
+                          protect_boxes=None) -> SimplifySettings:
     src = dict(profile)
     src["target_ratio"] = ratio
     src["target_triangles"] = None
@@ -86,6 +87,9 @@ def settings_from_profile(profile: dict, ratio: float,
         src["protect_regions"] = tuple(protect_regions)
     else:
         src["protect_regions"] = tuple(src.get("protect_regions") or ())
+    if protect_boxes is not None:
+        src["protect_boxes"] = tuple(
+            tuple(float(v) for v in box) for box in protect_boxes)
     return SimplifySettings.from_dict(src)
 
 

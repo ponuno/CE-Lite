@@ -299,6 +299,56 @@ class DoorBodyTests(unittest.TestCase):
         self.assertEqual(stats["doors"], 1)
 
 
+class ClassificationTests(unittest.TestCase):
+    def test_acti_is_not_automatically_movable(self):
+        self.assertFalse(dynamic_objects.is_dynamic_form(
+            FakeForm("ACTI"), [box_shape((2.0, 2.0, 2.0))]))
+        self.assertIsNone(dynamic_objects.build_dynamic(
+            FakeRef(), FakeForm("ACTI"), [box_shape((2.0, 2.0, 2.0))],
+            ref_matrix(FakeRef())))
+
+    def test_misc_with_box_is_movable(self):
+        self.assertTrue(dynamic_objects.is_dynamic_form(
+            FakeForm("MISC"), [box_shape((2.0, 2.0, 2.0))]))
+
+    def test_misc_without_box_is_not_movable(self):
+        self.assertFalse(dynamic_objects.is_dynamic_form(
+            FakeForm("MISC"), [mesh_shape()]))
+
+
+class PropModelTests(unittest.TestCase):
+    def test_body_local_matrix_identity(self):
+        import prop_models
+        inv = prop_models.body_local_matrix(nif_mod.identity())
+        for i in range(4):
+            for j in range(4):
+                self.assertAlmostEqual(inv[i][j],
+                                       1.0 if i == j else 0.0)
+
+    def test_body_local_matrix_removes_translation(self):
+        import prop_models
+        m = nif_mod.identity()
+        m[0][3], m[1][3], m[2][3] = 10.0, -4.0, 2.0
+        inv = prop_models.body_local_matrix(m)
+        # The box centre is the body origin, so it maps to (0, 0, 0).
+        p = nif_mod.transform_point(inv, (10.0, -4.0, 2.0))
+        self.assertAlmostEqual(p[0], 0.0)
+        self.assertAlmostEqual(p[1], 0.0)
+        self.assertAlmostEqual(p[2], 0.0)
+
+    def test_body_local_matrix_removes_rotation(self):
+        import prop_models
+        m = nif_mod.identity()
+        # 90 degrees about Z.
+        m[0][0] = m[1][1] = 0.0
+        m[0][1] = -1.0
+        m[1][0] = 1.0
+        inv = prop_models.body_local_matrix(m)
+        p = nif_mod.transform_point(inv, (0.0, 5.0, 0.0))
+        self.assertAlmostEqual(p[0], 5.0)
+        self.assertAlmostEqual(p[1], 0.0)
+
+
 class RoundTripTests(unittest.TestCase):
     def test_dynamic_survives_g5m(self):
         import tempfile

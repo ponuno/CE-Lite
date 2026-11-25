@@ -28,6 +28,7 @@
 #include "save_player.h"
 #include "save_physics_bridge.h"
 #include "pipboy.h"
+#include "pipboy_data.h"
 #include "pipboy_theme.h"
 #include "pipboy_settings.h"
 #include "top_ui.h"
@@ -36,10 +37,24 @@
 #include "physics_interaction.h"
 #include "physics_save.h"
 #include "physics_debug.h"
+#include "prop_render.h"
 #include "npc.h"
+#include "character_set.h"
+#include "character_detail.h"
+#include "dialogue_metrics.h"
+#include "dialogue.h"
+#include "dialogue_camera.h"
+#include "dialogue_voice.h"
 #include "item.h"
 #include "combat.h"
+#include "audio.h"
 #include "inventory_runtime.h"
+#include "loot.h"
+#include "item_catalog.h"
+#include "world.h"
+#include "quest.h"
+#include "gameplay.h"
+#include "effects.h"
 #include "event_log.h"
 #include "perf_report.h"
 
@@ -63,13 +78,114 @@ static bool s_physics_ready;
 /* Placed actors.  Rebuilt from the G5M cell on every world load; only the
  * logical state (flags, health, position) survives in the save file. */
 static NpcWorld s_npcs;
+static DialogueCamera s_dlg_cam;
+static int s_dlg_cam_npc = -1;
+static bool s_dlg_cam_blocked;
+static bool s_dlg_cam_logged;
 static void npc_collect_state(void);
+/* The actors' skinned bodies.  ``characters.idx`` maps a base FormID to a C3M
+ * asset; the set keeps a handful of them resident and poses them per frame. */
+static CharacterPool s_characters;
+static char s_character_dir[512];
+static C3D_Tex* s_character_tex[CHARACTER_SET_MAX][CHARACTER_MAX_MESHES];
+/* The key whose textures ``s_character_tex`` holds.  The pool evicts least
+ * recently used assets, so a slot can be handed to a different outfit; without
+ * this the new asset would be drawn with the old one's texture. */
+static char s_character_tex_key[CHARACTER_SET_MAX][CHARACTER_SET_KEY_MAX];
+/* Per-slot posed-vertex cache.  bob_phase advances with distance travelled and
+ * gait is cleared for an actor that stood still, so a standing actor's pose
+ * inputs are identical frame to frame and character_pose() would rebuild the
+ * same vertices.  Keeping the last result per slot turns an idle actor into a
+ * memcpy instead of a full CPU skin.  Each buffer is allocated lazily at the
+ * actor's real vertex count, so the whole visible set costs a few hundred KiB
+ * rather than CHARACTER_SET_MAX * CHARACTER_MAX_VERTICES. */
+static CharacterOutVertex* s_char_cache[CHARACTER_SET_MAX];
+static int s_char_cache_cap[CHARACTER_SET_MAX];
+static int s_char_cache_count[CHARACTER_SET_MAX];
+static char s_char_cache_key[CHARACTER_SET_MAX][CHARACTER_SET_KEY_MAX];
+static float s_char_cache_yaw[CHARACTER_SET_MAX];
+static float s_char_cache_phase[CHARACTER_SET_MAX];
+static float s_char_cache_speed[CHARACTER_SET_MAX];
+static bool s_char_cache_valid[CHARACTER_SET_MAX];
+static float s_char_cache_time[CHARACTER_SET_MAX];
+static CharacterDetail s_char_detail = { .slot = -1 };
+static u32 s_char_detail_form;
+static u32 s_char_detail_base;
+static u32 s_char_detail_budget = CHARACTER_DETAIL_BUDGET_DEFAULT;
+static bool s_char_detail_was_ready;
+static bool s_char_detail_failure_logged;
+static void detail_request(const Npc* npc);
+static void detail_end(void);
+static DialogueMetrics s_dlg_metrics;
+static DialogueVoice s_dialogue_voice;
+
+static void voice_bridge_play(void* user, u32 info_form, int response)
+{
+    (void)user;
+    dialogue_voice_line(&s_dialogue_voice, info_form, response);
+}
+
+static void voice_bridge_stop(void* user)
+{
+    (void)user;
+    dialogue_voice_stop(&s_dialogue_voice);
+}
+
+static bool voice_backend_play(void* user, const char* path, float volume)
+{
+    (void)user;
+    return audio_voice(path, volume);
+}
+
+static void voice_backend_stop(void* user)
+{
+    (void)user;
+    audio_voice_stop();
+}
+
+static void setup_dialogue_voice(const char* root)
+{
+    DialogueVoiceBackend backend;
+    char index[640];
+    char voice_root[640];
+    dialogue_voice_init(&s_dialogue_voice);
+    snprintf(index, sizeof index, "%s/voice.idx", root ? root : "");
+    snprintf(voice_root, sizeof voice_root, "%s/voice", root ? root : "");
+    if (!dialogue_voice_load(&s_dialogue_voice, index, voice_root))
+    {
+        plat_log("game: no voice.idx; dialogue stays silent\n");
+        return;
+    }
+    memset(&backend, 0, sizeof backend);
+    backend.user = NULL;
+    backend.play = voice_backend_play;
+    backend.stop = voice_backend_stop;
+    dialogue_voice_set_hooks(&s_dialogue_voice, &backend);
+    {
+        DialogueVoiceHooks dlg;
+        dlg.user = NULL;
+        dlg.play = voice_bridge_play;
+        dlg.stop = voice_bridge_stop;
+        dialogue_set_voice_hooks(&dlg);
+    }
+    plat_log("game: %d voiced dialogue lines indexed\n",
+             s_dialogue_voice.count);
+}
+/* Seconds of game time, advanced by dt.  The pose throttle is measured in
+ * seconds rather than frames so a slow frame does not also slow the animation
+ * down. */
+static float s_char_time;
+/* Landed melee strikes for the current frame.  Static because the 3DS main
+ * thread stack cannot hold NPC_MAX records. */
+static NpcAttackEvent s_attacks[NPC_MAX];
 /* Player weapon state.  The item catalog and inventory bridge keep clip,
  * reserve, condition and the equipped FormID in sync with GameState. */
 static CombatState s_combat;
 static const G5mScene* s_scene;
 #define FADE_FRAMES 12
 #define DOOR_COOLDOWN 30
+/* Frames the death overlay stays up before the automatic respawn. */
+#define DEATH_RESPAWN_FRAMES 180
 
 typedef struct SaveRuntime
 {
@@ -135,6 +251,69 @@ static bool autoplay_look(void)
     return v != 0;
 }
 
+/* "still" holds no keys at all, so the camera stays exactly where spawn.txt
+ * put it.  Screenshot A/Bs need that: every other mode moves the view, and a
+ * rotating camera makes two runs impossible to compare pixel for pixel. */
+static bool autoplay_still(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "still"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
+/* "combat" sweeps the view and pulls the trigger on a cadence.  The emulator
+ * has no controller, so this is the only way to exercise the weapon, the
+ * effects pool, corpse loot and the quest hooks in an automated run. */
+static bool autoplay_combat(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "combat"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
+/* "talk" walks up to the nearest living actor and holds a conversation, so an
+ * automated run reaches the dialogue tree, the reply actions and the lower
+ * screen renderer. */
+static bool autoplay_talk(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = 0;
+        FILE* f = fopen("sdmc:/3ds/fnv/autoplay.txt", "rb");
+        if (f)
+        {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof buf, f) && strstr(buf, "talk"))
+                v = 1;
+            fclose(f);
+        }
+    }
+    return v != 0;
+}
+
 /* Feed the Pip-Boy snapshot with the current world location and door markers. */
 static void update_pipboy_world(const G5mScene* scene, const Player* player,
                                 bool interior)
@@ -188,6 +367,19 @@ static bool file_exists(const char* path)
         return false;
     fclose(f);
     return true;
+}
+
+/* A one-line integer debug switch, or ``fallback`` when the file is absent. */
+static int read_int_file(const char* path, int fallback)
+{
+    FILE* f = fopen(path, "rb");
+    int value;
+    if (!f)
+        return fallback;
+    if (fscanf(f, "%d", &value) != 1)
+        value = fallback;
+    fclose(f);
+    return value;
 }
 
 /* Door and actor markers for the top screen.  The list is bounded and rebuilt
@@ -332,6 +524,10 @@ static void save_apply_world(void* user, int count)
                              game_state()->npc_count);
         update_top_markers(rt->scene, &s_npcs);
     }
+    /* The save loader restored GameState.quests; bring the engine and the
+     * DATA tab back in step before the next event calls quest_sync(). */
+    quest_apply_save();
+    pipboy_data_reset();
 }
 
 static void save_restore_dynamic(void* user, const PersistentObjectState* object)
@@ -344,6 +540,74 @@ static void save_restore_dynamic(void* user, const PersistentObjectState* object
                        (unsigned)object->form_id);
 }
 
+/* Gameplay owns the payload format; the save layer only asks for its size,
+ * validates it before the commit and applies it afterwards. */
+static bool save_collect_gameplay(void* user, u8* out, u32 capacity,
+                                  u32* out_size)
+{
+    u32 size;
+    (void)user;
+    if (!out_size)
+        return false;
+    if (!gameplay_loaded())
+    {
+        *out_size = 0;
+        return true;
+    }
+    size = gameplay_state_size();
+    *out_size = size;
+    if (!out)
+        return true;
+    if (capacity < size)
+        return false;
+    return gameplay_state_write(out, capacity, out_size);
+}
+
+static bool s_gameplay_empty;
+
+static bool save_prepare_gameplay(void* user, const u8* data, u32 size,
+                                  char* message, u32 message_size)
+{
+    (void)user;
+    s_gameplay_empty = size == 0;
+    if (!gameplay_loaded())
+    {
+        if (s_gameplay_empty)
+            return true;   /* this build has no gameplay pack */
+        if (message && message_size)
+            snprintf(message, message_size,
+                     "SAVE HAS GAMEPLAY STATE BUT NO PACK");
+        return false;
+    }
+    if (s_gameplay_empty)
+    {
+        /* The save was written by a build without the pack.  Start the
+         * imported state clean; the rest of the save is still valid. */
+        gameplay_state_discard();
+        return true;
+    }
+    if (!gameplay_state_prepare(data, size))
+    {
+        if (message && message_size)
+            snprintf(message, message_size, "%s", gameplay_state_error());
+        return false;
+    }
+    return true;
+}
+
+static void save_apply_gameplay(void* user, const u8* data, u32 size)
+{
+    (void)user;
+    (void)data;
+    (void)size;
+    if (!gameplay_loaded())
+        return;
+    if (s_gameplay_empty)
+        gameplay_reset_state();
+    else
+        gameplay_state_apply();
+}
+
 static void setup_save_runtime(void)
 {
     SaveGameHooks hooks;
@@ -354,6 +618,9 @@ static void setup_save_runtime(void)
     hooks.apply_inventory = save_apply_inventory;
     hooks.apply_world = save_apply_world;
     hooks.restore_dynamic = save_restore_dynamic;
+    hooks.collect_gameplay = save_collect_gameplay;
+    hooks.prepare_gameplay = save_prepare_gameplay;
+    hooks.apply_gameplay = save_apply_gameplay;
     hooks.notify = save_notify_cb;
     save_game_set_hooks(&hooks);
     save_debug_set_log(save_log_line);
@@ -387,6 +654,18 @@ static void process_save_command(void)
         slot = atoi(argument);
     if (!strcmp(action, "save"))
     {
+        /* First delivery: a save inside a conversation is refused explicitly.
+         * The whole result is persisted once the player leaves it; a
+         * mid-dialogue continuation would need a script-phase section. */
+        if (dialogue_active() || gameplay_dialogue_active())
+        {
+            event_log_write(EVT_SAVE,
+                            "event=save_refused slot=%d reason=dialogue",
+                            slot);
+            save_notify_cb(&s_save_runtime,
+                           "SAVE UNAVAILABLE DURING A CONVERSATION", true);
+            return;
+        }
         if (s_physics_ready)
             save_physics_export_world(&s_physics);
         npc_collect_state();
@@ -395,6 +674,12 @@ static void process_save_command(void)
     }
     else if (!strcmp(action, "load"))
     {
+        if (dialogue_active())
+        {
+            dialogue_close();
+            game_pop_pause(PIPBOY_PAUSE_DIALOGUE);
+            detail_end();
+        }
         event_log_write(EVT_SAVE, "event=load slot=%d begin", slot);
         save_game_load(slot);
     }
@@ -410,19 +695,22 @@ static void process_save_command(void)
     }
 }
 
-/* Debug override: sdmc:/3ds/fnv/spawn.txt = "x y z yaw_deg". */
-static bool read_spawn_override(float pos[3], float* yaw_rad)
+/* Debug override: sdmc:/3ds/fnv/spawn.txt = "x y z yaw_deg [pitch_deg]".
+ * The optional pitch matches the world viewer's format, so the same file can
+ * aim the camera at the sky or the ground to vary the visible set. */
+static bool read_spawn_override(float pos[3], float* yaw_rad, float* pitch_rad)
 {
     FILE* f = fopen("sdmc:/3ds/fnv/spawn.txt", "rb");
     if (!f) return false;
-    float x, y, z, yaw_deg;
-    int n = fscanf(f, "%f %f %f %f", &x, &y, &z, &yaw_deg);
+    float x, y, z, yaw_deg, pitch_deg = 0.0f;
+    int n = fscanf(f, "%f %f %f %f %f", &x, &y, &z, &yaw_deg, &pitch_deg);
     fclose(f);
-    if (n != 4) return false;
+    if (n < 4) return false;
     pos[0] = x; pos[1] = y; pos[2] = z;
     *yaw_rad = yaw_deg * (3.14159265f / 180.0f);
-    plat_log("game: spawn.txt override %.1f %.1f %.1f yaw %.1f\n",
-             x, y, z, yaw_deg);
+    *pitch_rad = pitch_deg * (3.14159265f / 180.0f);
+    plat_log("game: spawn.txt override %.1f %.1f %.1f yaw %.1f pitch %.1f\n",
+             x, y, z, yaw_deg, pitch_deg);
     return true;
 }
 
@@ -526,6 +814,38 @@ static void physics_load_scene(const G5mScene* scene)
             if (physics_world_add(&s_physics, &desc) < 0) ++skipped;
             else ++added;
         }
+        /* Loose items the converter could not give a collision box: a bottle
+         * on a shelf, a magazine on a table.  They get a small box body so the
+         * existing pickup path works unchanged. */
+        for (int ii = 0; ii < cell->item_count; ++ii)
+        {
+            const G5mItem* item = &cell->items[ii];
+            PhysicsBodyDesc desc;
+            if (game_state_world_has_flag(item->form_id, SAVE_REF_PICKED))
+            {
+                ++skipped;
+                continue;
+            }
+            memset(&desc, 0, sizeof desc);
+            desc.form_id = item->form_id;
+            desc.base_form_id = item->base_form_id;
+            desc.type = PHYSICS_DYNAMIC;
+            desc.shape.type = PHYSICS_SHAPE_BOX;
+            desc.shape.half_extents[0] = 3.0f;
+            desc.shape.half_extents[1] = 3.0f;
+            desc.shape.half_extents[2] = 3.0f;
+            memcpy(desc.position, item->pos, sizeof desc.position);
+            desc.rotation[3] = 1.0f;
+            desc.mass = 1.0f;
+            desc.friction = 0.6f;
+            desc.restitution = 0.1f;
+            desc.flags = G5M_FLAG_PICKUP | G5M_FLAG_THROW;
+            desc.material = 0;
+            desc.interaction_flags = G5M_ACTION_PICKUP | G5M_ACTION_THROW;
+            desc.cell_id = cell->form_id;
+            if (physics_world_add(&s_physics, &desc) < 0) ++skipped;
+            else ++added;
+        }
     }
     plat_log("physics: %d bodies from %d cells (%d skipped)\n", added,
              scene->cell_count, skipped);
@@ -606,6 +926,143 @@ static bool npc_ground_cb(float x, float y, float* out_z, void* user)
     return collision_terrain_height(x, y, out_z);
 }
 
+/* Upload every outfit texture the scene's actors need.  A texture imported
+ * while the frame is being recorded lands in a VRAM block the GPU is already
+ * reading, and the actor then samples whatever the transfer left behind, so
+ * the whole set has to be resident before C3D_FrameBegin. */
+static u32 read_hq_budget(void)
+{
+    FILE* f = fopen("sdmc:/3ds/fnv/hqbudget.txt", "rb");
+    unsigned value = 0;
+    if (!f)
+        return CHARACTER_DETAIL_BUDGET_DEFAULT;
+    if (fscanf(f, "%u", &value) != 1)
+        value = 0;
+    fclose(f);
+    if (value == 0)
+        return CHARACTER_STREAM_MAX_BYTES;
+    if (value > CHARACTER_STREAM_MAX_BYTES)
+        value = CHARACTER_STREAM_MAX_BYTES;
+    return value;
+}
+
+static void release_character_textures(int slot)
+{
+    int m;
+    if (slot < 0 || slot >= CHARACTER_SET_MAX)
+        return;
+    for (m = 0; m < CHARACTER_MAX_MESHES; ++m)
+        if (s_character_tex[slot][m])
+        {
+            f3m_texture_release(s_character_tex[slot][m]);
+            s_character_tex[slot][m] = NULL;
+        }
+    s_character_tex_key[slot][0] = '\0';
+}
+
+static const char* character_key_for_npc(const Npc* npc)
+{
+    const char* world;
+    if (!npc)
+        return NULL;
+    world = character_set_key_for(&s_characters, npc->base_form_id);
+    if (dialogue_active() && s_char_detail_form == npc->form_id)
+    {
+        const char* hq = character_detail_key(&s_char_detail);
+        if (hq)
+            return hq;
+    }
+    return world;
+}
+
+static void detail_request(const Npc* npc)
+{
+    char root[640];
+    const char* world_key;
+    if (!npc)
+        return;
+    s_char_detail_form = npc->form_id;
+    s_char_detail_base = npc->base_form_id;
+    s_char_detail_was_ready = false;
+    s_char_detail_failure_logged = false;
+    world_key = character_set_key_for(&s_characters, npc->base_form_id);
+    snprintf(root, sizeof root, "%s/characters_hq", s_character_dir);
+    if (!character_detail_request(&s_char_detail, &s_characters, root,
+                                  npc->base_form_id, world_key))
+    {
+        s_char_detail_failure_logged = true;
+        event_log_write(EVT_NPC,
+                        "event=dialogue_hq ready=0 reason=%s",
+                        character_detail_error(&s_char_detail)
+                            ? character_detail_error(&s_char_detail)
+                            : "unavailable");
+    }
+}
+
+static void detail_end(void)
+{
+    if (s_char_detail.slot >= 0)
+        release_character_textures(s_char_detail.slot);
+    character_detail_release(&s_char_detail, &s_characters);
+    s_char_detail_form = 0;
+    s_char_detail_base = 0;
+    s_char_detail_was_ready = false;
+    s_char_detail_failure_logged = false;
+}
+
+static void load_slot_textures(int slot, const char* key, Character* ch)
+{
+    int m;
+    if (slot < 0 || !key || !ch)
+        return;
+    if (strcmp(s_character_tex_key[slot], key) != 0)
+    {
+        release_character_textures(slot);
+        snprintf(s_character_tex_key[slot],
+                 sizeof s_character_tex_key[slot], "%s", key);
+    }
+    for (m = 0; m < ch->mesh_count; ++m)
+    {
+        const CharacterMesh* mesh = &ch->meshes[m];
+        char path[640];
+        const char* root;
+        if (s_character_tex[slot][m])
+            continue;
+        if (mesh->texture >= ch->texture_count)
+            continue;
+        if (!ch->textures[mesh->texture][0])
+            continue;
+        root = character_set_root(&s_characters, slot);
+        snprintf(path, sizeof path, "%s/%s", root ? root : s_character_dir,
+                 ch->textures[mesh->texture]);
+        s_character_tex[slot][m] = f3m_texture_acquire(path);
+    }
+}
+
+static void preload_character_textures(void)
+{
+    int i;
+    for (i = 0; i < npc_world_count(&s_npcs); ++i)
+    {
+        const Npc* npc = npc_world_at(&s_npcs, i);
+        const char* key;
+        Character* ch;
+        int slot;
+        if (!npc)
+            continue;
+        key = character_key_for_npc(npc);
+        if (!key)
+            continue;
+        slot = character_set_acquire(&s_characters, s_character_dir, key);
+        if (slot < 0)
+            continue;
+        ch = character_set_at_mut(&s_characters, slot);
+        if (!ch)
+            continue;
+        load_slot_textures(slot, key, ch);
+    }
+}
+
 /* Rebuild the actor pool from the loaded G5M scene, then re-apply the state
  * the session already knows (a killed actor stays dead when you come back). */
 static void npc_load_scene(const G5mScene* scene)
@@ -646,6 +1103,233 @@ static void npc_load_scene(const G5mScene* scene)
     plat_log("npc: %d actors from %d cells\n", added, scene->cell_count);
     event_log_write(EVT_NPC, "event=npc_scene actors=%d cells=%d",
                     added, scene->cell_count);
+    preload_character_textures();
+}
+
+/* ---- imported gameplay (docs/formats/G6M.md) ---------------------------- */
+
+#define GAMEPLAY_PACK "sdmc:/3ds/fnvviewer/gameplay.g6m"
+
+static GmpWorld s_gmp_world;
+
+static const Npc* gmp_find_npc(u32 form)
+{
+    for (int i = 0; i < s_npcs.count; ++i)
+        if (s_npcs.npcs[i].form_id == form)
+            return &s_npcs.npcs[i];
+    return NULL;
+}
+
+static bool gmp_ref_dead(void* user, u32 form, bool* out)
+{
+    (void)user;
+    const Npc* npc = gmp_find_npc(form);
+    if (!npc) return false;
+    *out = npc->dead;
+    return true;
+}
+
+static bool gmp_ref_base(void* user, u32 form, u32* out)
+{
+    (void)user;
+    if (form == 0x00000014u)
+    {
+        *out = 0x00000007u;   /* NPC_Player */
+        return true;
+    }
+    const Npc* npc = gmp_find_npc(form);
+    if (!npc) return false;
+    *out = npc->base_form_id;
+    return true;
+}
+
+static bool gmp_ref_enabled(void* user, u32 form, bool enabled)
+{
+    (void)user;
+    (void)enabled;
+    /* The actor pool has no disabled state; enabling an actor that is already
+     * spawned is a no-op.  References the pool does not know are refused. */
+    return gmp_find_npc(form) != NULL;
+}
+
+static bool gmp_ref_in_cell(void* user, u32 form, u32 cell)
+{
+    (void)user;
+    const Npc* npc = gmp_find_npc(form);
+    if (!npc) return false;
+    return npc->cell_id == cell;
+}
+
+static bool gmp_ref_move_to(void* user, u32 form, u32 target)
+{
+    (void)user;
+    const Npc* npc = gmp_find_npc(form);
+    const Npc* dst = gmp_find_npc(target);
+    if (!npc || !dst) return false;
+    for (int i = 0; i < s_npcs.count; ++i)
+    {
+        if (s_npcs.npcs[i].form_id != form) continue;
+        s_npcs.npcs[i].pos[0] = dst->pos[0];
+        s_npcs.npcs[i].pos[1] = dst->pos[1];
+        s_npcs.npcs[i].pos[2] = dst->pos[2];
+        return true;
+    }
+    return false;
+}
+
+static bool gmp_ref_start_combat(void* user, u32 form, u32 target)
+{
+    (void)user;
+    (void)target;
+    for (int i = 0; i < s_npcs.count; ++i)
+        if (s_npcs.npcs[i].form_id == form)
+            return npc_set_hostile(&s_npcs, i, true);
+    return false;
+}
+
+static bool gmp_ref_get_actor_value(void* user, u32 form, int32_t value,
+                                    float* out)
+{
+    (void)user;
+    if (value != 24) return false;   /* Health; other values are not modelled */
+    const Npc* npc = gmp_find_npc(form);
+    if (!npc) return false;
+    *out = npc->health;
+    return true;
+}
+
+static bool gmp_ref_set_actor_value(void* user, u32 form, int32_t value,
+                                    float amount)
+{
+    (void)user;
+    if (value != 24) return false;
+    for (int i = 0; i < s_npcs.count; ++i)
+    {
+        if (s_npcs.npcs[i].form_id != form) continue;
+        s_npcs.npcs[i].health += amount;
+        if (s_npcs.npcs[i].health < 0.0f) s_npcs.npcs[i].health = 0.0f;
+        if (s_npcs.npcs[i].health > s_npcs.npcs[i].max_health)
+            s_npcs.npcs[i].health = s_npcs.npcs[i].max_health;
+        if (s_npcs.npcs[i].health <= 0.0f)
+            npc_damage(&s_npcs, i, 0.0f);
+        return true;
+    }
+    return false;
+}
+
+static bool gmp_item_count(void* user, u32 owner, u32 item, int32_t* out)
+{
+    (void)user;
+    if (owner != 0x00000014u && owner != 0 && owner != 0x00000007u)
+        return false;
+    GameState* gs = game_state();
+    int32_t total = 0;
+    for (int i = 0; i < gs->inventory_count; ++i)
+        if (gs->inventory[i].base_form_id == item)
+            total += gs->inventory[i].count;
+    *out = total;
+    return true;
+}
+
+static bool gmp_item_add(void* user, u32 owner, u32 item, int32_t count)
+{
+    (void)user;
+    if (owner != 0x00000014u && owner != 0 && owner != 0x00000007u)
+        return false;
+    if (count <= 0) return count == 0;
+    const ItemDef* def = item_registry_find(item);
+    if (!def) return false;
+    return inventory_runtime_pickup(def, item, count) != NULL;
+}
+
+static bool gmp_item_remove(void* user, u32 owner, u32 item, int32_t count)
+{
+    (void)user;
+    if (owner != 0x00000014u && owner != 0 && owner != 0x00000007u)
+        return false;
+    GameState* gs = game_state();
+    int32_t removed = 0;
+    bool any = false;
+    for (int i = 0; i < gs->inventory_count; ++i)
+        if (gs->inventory[i].base_form_id == item) { any = true; break; }
+    if (!any) return false;
+    while (count < 0 || removed < count)
+    {
+        if (!game_state_inventory_remove(item)) break;
+        ++removed;
+    }
+    return true;
+}
+
+static bool gmp_item_equip(void* user, u32 owner, u32 item)
+{
+    (void)user;
+    if (owner != 0x00000014u && owner != 0 && owner != 0x00000007u)
+        return false;
+    return inventory_runtime_equip(item);
+}
+
+static const char* gmp_objective_text(u32 quest_form, u32 index)
+{
+    const GmpQuest* quest = gameplay_find(quest_form);
+    if (!quest) return "";
+    for (int i = 0; i < quest->objective_count; ++i)
+        if (quest->objectives[i].index == index)
+            return quest->objectives[i].text;
+    return "";
+}
+
+static void gmp_notify(void* user, const char* event, u32 a, u32 b,
+                       int32_t c)
+{
+    (void)user;
+    if (!event) return;
+    event_log_write(EVT_UI, "event=gmp_%s a=0x%08X b=0x%08X c=%d",
+                    event, (unsigned)a, (unsigned)b, (int)c);
+    if (strcmp(event, "ObjectiveDisplayed") == 0 && c)
+    {
+        const char* text = gmp_objective_text(a, b);
+        if (text && text[0])
+            top_ui_notify(text, top_ui_theme_current()->primary_bright, 180);
+    }
+    else if (strcmp(event, "RewardXP") == 0 && c > 0)
+    {
+        game_state()->xp += c;
+    }
+}
+
+static void gameplay_world_init(void)
+{
+    memset(&s_gmp_world, 0, sizeof s_gmp_world);
+    s_gmp_world.user = NULL;
+    s_gmp_world.ref_get_dead = gmp_ref_dead;
+    s_gmp_world.ref_set_enabled = gmp_ref_enabled;
+    s_gmp_world.ref_move_to = gmp_ref_move_to;
+    s_gmp_world.ref_in_cell = gmp_ref_in_cell;
+    s_gmp_world.ref_base_form = gmp_ref_base;
+    s_gmp_world.ref_start_combat = gmp_ref_start_combat;
+    s_gmp_world.ref_get_actor_value = gmp_ref_get_actor_value;
+    s_gmp_world.ref_set_actor_value = gmp_ref_set_actor_value;
+    s_gmp_world.item_count = gmp_item_count;
+    s_gmp_world.item_add = gmp_item_add;
+    s_gmp_world.item_remove = gmp_item_remove;
+    s_gmp_world.item_equip = gmp_item_equip;
+    s_gmp_world.notify = gmp_notify;
+    gameplay_set_world(&s_gmp_world);
+}
+
+static void gameplay_load_pack(void)
+{
+    if (!gameplay_load(GAMEPLAY_PACK))
+    {
+        plat_log("gameplay: no pack (%s): %s\n", GAMEPLAY_PACK,
+                 gameplay_error());
+        return;
+    }
+    gameplay_world_init();
+    plat_log("gameplay: %d quests loaded\n", gameplay_quest_count());
+    event_log_write(EVT_BOOT, "event=gameplay_pack quests=%d",
+                    gameplay_quest_count());
 }
 
 /* Register every pickable dynamic body in the catalog.  Known weapons and
@@ -671,9 +1355,21 @@ static void item_load_scene(const G5mScene* scene)
                                                 dyn->mass))
                 ++added;
         }
+        for (j = 0; j < cell->item_count; ++j)
+        {
+            const G5mItem* item = &cell->items[j];
+            if (item_registry_find(item->base_form_id))
+                continue;
+            if (item_registry_register_fallback(item->base_form_id,
+                                                item->form_id, 0, 1.0f))
+                ++added;
+        }
     }
     if (added)
         plat_log("item: %d new pickup definitions\n", added);
+    /* Catalog rows carry the real name, value and weight; a hand-written
+     * definition keeps its combat stats because it is registered first. */
+    item_catalog_apply();
 }
 
 static void grant_xp(int amount)
@@ -695,16 +1391,577 @@ static void grant_xp(int amount)
     }
 }
 
+/* Effect and actor billboards for the current frame.  Static because the 3DS
+ * main thread stack cannot hold the list. */
+static F3mBillboard s_billboards[F3M_BILLBOARD_MAX];
+static int s_billboard_count;
+
+/* Rebuilds the billboard list from the effect pool and the actor pool.  The
+ * actors have no mesh of their own, so this is what makes them visible. */
+static void build_billboards(void)
+{
+    int i;
+    s_billboard_count = 0;
+    for (i = 0; i < effects_count(); ++i)
+    {
+        const EffectParticle* p = effects_at(i);
+        F3mBillboard* b;
+        if (!p || s_billboard_count >= F3M_BILLBOARD_MAX)
+            break;
+        b = &s_billboards[s_billboard_count++];
+        b->pos[0] = p->pos[0];
+        b->pos[1] = p->pos[1];
+        b->pos[2] = p->pos[2];
+        b->size = p->size;
+        b->color = p->color;
+    }
+    for (i = 0; i < npc_world_count(&s_npcs); ++i)
+    {
+        const Npc* npc = npc_world_at(&s_npcs, i);
+        F3mBillboard* b;
+        u32 color;
+        if (!npc || s_billboard_count >= F3M_BILLBOARD_MAX)
+            break;
+        /* An actor with a skinned body is drawn by prepare_characters(); the
+         * billboard is only the fallback for a world without C3M assets. */
+        if (character_set_key_for(&s_characters, npc->base_form_id))
+            continue;
+        if (npc->dead)
+            color = 0x4A4A4AFFu;
+        else if (npc->flags & NPC_FLAG_HOSTILE)
+            color = 0xB03A2AFFu;
+        else
+            color = 0x6E8C5AFFu;
+        b = &s_billboards[s_billboard_count++];
+        b->pos[0] = npc->pos[0];
+        b->pos[1] = npc->pos[1];
+        /* Torso height plus the walk bob, so a moving actor reads as walking
+         * rather than sliding. */
+        b->pos[2] = npc->pos[2] + npc->height * 0.55f +
+                    sinf(npc->bob_phase) * 2.0f;
+        b->size = npc->radius * 1.6f;
+        b->color = color;
+    }
+}
+
+/* Draw every actor that has a skinned body.  The pose is generated on the CPU
+ * (character_pose) and uploaded once per actor, then each mesh is drawn with
+ * its own texture.  An actor whose base FormID is not in characters.idx keeps
+ * its billboard, so a world converted without --characters still works. */
+static bool s_dbg_chardebug;
+/* charmesh.txt: draw only this mesh index of every actor, so a body that reads
+ * as one solid mass can be split into the meshes that actually make it up.
+ * -1 draws every mesh. */
+static int s_dbg_charmesh = -1;
+/* physdebug.txt: log one line per resolved shot with the candidate distances,
+ * the selected body and its state/shape/mass, and the impulse/velocity change.
+ * Off by default; a performance run must not pay for it. */
+static bool s_dbg_phys;
+
+/* chardebug.txt: log the posed bounds and the first UV of every actor once, so
+ * a body that renders as a flat blob can be told from a broken asset. */
+static void log_character_pose(const char* key, const Npc* npc, int count,
+                               const Character* ch,
+                               const CharacterOutVertex* verts)
+{
+    static char logged[CHARACTER_SET_MAX][CHARACTER_SET_KEY_MAX];
+    float lo[3] = { 1e30f, 1e30f, 1e30f };
+    float hi[3] = { -1e30f, -1e30f, -1e30f };
+    int i, k;
+    for (i = 0; i < CHARACTER_SET_MAX; ++i)
+        if (strcmp(logged[i], key) == 0)
+            return;
+    for (i = 0; i < CHARACTER_SET_MAX; ++i)
+        if (!logged[i][0])
+        {
+            snprintf(logged[i], CHARACTER_SET_KEY_MAX, "%s", key);
+            break;
+        }
+    for (i = 0; i < count; ++i)
+        for (k = 0; k < 3; ++k)
+        {
+            float v = (float)verts[i].pos[k];
+            if (v < lo[k]) lo[k] = v;
+            if (v > hi[k]) hi[k] = v;
+        }
+    plat_log("char: %s %d verts, posed x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f,"
+             " uv0 %.3f,%.3f at %s pos %.0f,%.0f,%.0f yaw %.2f\n", key, count,
+             lo[0], hi[0], lo[1], hi[1], lo[2], hi[2],
+             verts[0].uv[0], verts[0].uv[1], npc->name,
+             (double)npc->pos[0], (double)npc->pos[1], (double)npc->pos[2],
+             (double)npc->yaw);
+    /* Per-mesh bounds: a mesh that lands outside the actor's own box is either
+     * mis-bound or drawn with the wrong texture, which is invisible in the
+     * combined bounds above. */
+    for (i = 0; i < ch->mesh_count; ++i)
+    {
+        const CharacterMesh* mesh = &ch->meshes[i];
+        float mlo[3] = { 1e30f, 1e30f, 1e30f };
+        float mhi[3] = { -1e30f, -1e30f, -1e30f };
+        int v;
+        for (v = mesh->first_vertex;
+             v < mesh->first_vertex + mesh->vertex_count && v < count; ++v)
+            for (k = 0; k < 3; ++k)
+            {
+                float p = (float)verts[v].pos[k];
+                if (p < mlo[k]) mlo[k] = p;
+                if (p > mhi[k]) mhi[k] = p;
+            }
+        plat_log("char:   mesh %d tex %d %d tris %d verts, x %.1f..%.1f "
+                 "y %.1f..%.1f z %.1f..%.1f flags 0x%x\n", i,
+                 (int)mesh->texture, (int)mesh->index_count / 3,
+                 (int)mesh->vertex_count, mlo[0], mhi[0], mlo[1], mhi[1],
+                 mlo[2], mhi[2], (unsigned)mesh->flags);
+    }
+}
+
+/* Actors are the most expensive thing in the frame: each one is skinned on the
+ * CPU before it can be drawn, so an actor that cannot reach a pixel is rejected
+ * before the pose is built.  The body is a 128-unit tall capsule, which a
+ * 96-unit sphere covers with room for the arms. */
+#define CHARACTER_CULL_RADIUS 96.0f
+#define CHARACTER_DRAW_RANGE  12000.0f
+
+/* What the actor pass actually cost this frame: how many actors were posed and
+ * how many vertices went through the CPU skinning loop.  The pair turns
+ * cpu_actors_ms into a per-vertex price instead of a black box. */
+static int s_char_drawn;
+static int s_char_verts;
+static int s_char_skinned;
+
+/* Pose rate by view depth, in Hz.  An actor 6,000 units away covers a handful
+ * of pixels, so re-skinning it every frame is work nobody can see.  The rate
+ * is in seconds, not frames: a frame-based interval degrades with the frame
+ * rate, so a slow frame would make distant actors stutter as well as the
+ * near ones.  Near actors track the 30 fps target. */
+static float pose_rate_hz(float depth)
+{
+    if (depth < 2500.0f) return 30.0f;
+    if (depth < 6000.0f) return 15.0f;
+    return 7.5f;
+}
+
+/* Influence budget by view depth.  The four-bone blend is the entire cost of
+ * the skinning loop; at 4,000 units an actor is a few pixels tall, so the two
+ * dominant bones are indistinguishable from four.  The loader sorts each
+ * vertex's influences by weight, so the first two are the ones that matter. */
+static int pose_influences(float depth)
+{
+    return depth < 4000.0f ? CHARACTER_INFLUENCES : 2;
+}
+
+/* One actor that has been culled, posed and uploaded, waiting for its draws.
+ * prepare_characters() fills this before C3D_FrameBegin so the CPU work hides
+ * behind the previous frame's GPU; submit_characters() only issues commands.
+ * The split is safe because the character arena is double buffered. */
+typedef struct PreparedChar
+{
+    int vertex_base;
+    const float* pos;
+    const Character* ch;
+    const char* key;
+    int slot;
+} PreparedChar;
+
+static PreparedChar s_prepared[CHARACTER_SET_MAX];
+static int s_prepared_count;
+
+static void prepare_characters(const float eye[3], float yaw, float pitch,
+                               float dt, u32 now_ms)
+{
+    int i;
+    float fwd[3], right[3], up[3];
+    float tan_v, tan_h;
+    s_char_drawn = 0;
+    s_char_verts = 0;
+    s_char_skinned = 0;
+    s_prepared_count = 0;
+    if (dt > 0.0f)
+        s_char_time += dt;
+    if (s_characters.link_count == 0)
+        return;
+    if (s_char_detail_form && dialogue_active())
+    {
+        int state = character_detail_step(
+            &s_char_detail, &s_characters, s_char_detail_budget, now_ms);
+        if (state == 1 && !s_char_detail_was_ready)
+        {
+            s_char_detail_was_ready = true;
+            s_dlg_cam_npc = -1;   /* rebind the camera head anchor */
+            dialogue_metrics_hq(&s_dlg_metrics, now_ms,
+                                s_char_detail.bytes_total,
+                                s_char_detail.indices / 3u,
+                                s_char_detail.steps);
+            event_log_write(EVT_NPC,
+                            "event=dialogue_hq ready=1 key=%s bytes=%u "
+                            "steps=%u tris=%u",
+                            character_detail_key(&s_char_detail),
+                            (unsigned)s_char_detail.bytes_total,
+                            (unsigned)s_char_detail.steps,
+                            (unsigned)(s_char_detail.indices / 3u));
+        }
+        else if (state < 0 && !s_char_detail_failure_logged)
+        {
+            s_char_detail_failure_logged = true;
+            event_log_write(EVT_NPC,
+                            "event=dialogue_hq ready=0 reason=%s",
+                            character_detail_error(&s_char_detail)
+                                ? character_detail_error(&s_char_detail)
+                                : "unavailable");
+        }
+    }
+    /* Same frustum the world meshes are culled against: 55 degrees vertically
+     * with the top screen's 5:3 aspect. */
+    view_dir(yaw, pitch, fwd);
+    right[0] = -sinf(yaw);
+    right[1] = cosf(yaw);
+    right[2] = 0.0f;
+    up[0] = -sinf(pitch) * cosf(yaw);
+    up[1] = -sinf(pitch) * sinf(yaw);
+    up[2] = cosf(pitch);
+    tan_v = tanf(0.47996554f);          /* 27.5 degrees, half of the 55 deg FOV */
+    tan_h = tan_v * (400.0f / 240.0f);
+    /* Pin every body acquired below until the pass ends.  Otherwise a town
+     * with more distinct outfits than cache slots would evict a slot that an
+     * earlier actor in this same pass already points at, and submit would draw
+     * the new body's meshes with the old actor's vertices. */
+    character_set_begin_frame(&s_characters);
+    for (i = 0; i < npc_world_count(&s_npcs); ++i)
+    {
+        const Npc* npc = npc_world_at(&s_npcs, i);
+        const char* key;
+        Character* ch;
+        int slot, written, vertex_base;
+        float speed;
+        float depth = 0.0f;
+        bool repose;
+
+        if (!npc)
+            continue;
+        {
+            float dx = npc->pos[0] - eye[0];
+            float dy = npc->pos[1] - eye[1];
+            float dz = npc->pos[2] + 64.0f - eye[2];
+            float h, v;
+            depth = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+            if (dx * dx + dy * dy + dz * dz >
+                CHARACTER_DRAW_RANGE * CHARACTER_DRAW_RANGE)
+                continue;
+            if (depth + CHARACTER_CULL_RADIUS < 0.0f)
+                continue;
+            h = fabsf(dx * right[0] + dy * right[1] + dz * right[2]);
+            if (h > depth * tan_h + CHARACTER_CULL_RADIUS)
+                continue;
+            v = fabsf(dx * up[0] + dy * up[1] + dz * up[2]);
+            if (v > depth * tan_v + CHARACTER_CULL_RADIUS)
+                continue;
+        }
+        key = character_key_for_npc(npc);
+        if (!key)
+            continue;
+        slot = character_set_acquire(&s_characters, s_character_dir, key);
+        if (slot < 0)
+            continue;
+        ch = character_set_at_mut(&s_characters, slot);
+        if (!ch || ch->vertex_count > CHARACTER_MAX_VERTICES)
+            continue;
+        load_slot_textures(slot, key, ch);
+
+        /* The converter can only guess how tall an actor is -- one number for
+         * every person, another for every creature -- but the mesh knows.  The
+         * body-part hitboxes are scaled from the height, so correcting it here
+         * is what puts the head capsule on the head. */
+        if (ch->bounds_max[2] > 1.0f)
+            npc_set_height(&s_npcs, i, ch->bounds_max[2]);
+
+        /* The walk cycle is driven by distance travelled: npc->bob_phase
+         * advances by NPC_BOB_STRIDE units per stride, so one full cycle is
+         * 2*pi of that phase.  npc->gait is zero for an actor that stood still
+         * this frame, which switches the pose to the breathing idle. */
+        speed = npc->dead ? 0.0f : npc->gait;
+        /* Re-skin only when a pose input actually changed.  A standing actor
+         * keeps its bob_phase and has gait cleared, so its pose is bit-for-bit
+         * the previous frame's. */
+        {
+            bool changed = !s_char_cache_valid[slot] ||
+                           s_char_cache_count[slot] != ch->vertex_count ||
+                           strcmp(s_char_cache_key[slot], key) != 0 ||
+                           s_char_cache_yaw[slot] != npc->yaw ||
+                           s_char_cache_phase[slot] != npc->bob_phase ||
+                           s_char_cache_speed[slot] != speed;
+            bool due = !s_char_cache_valid[slot] ||
+                       (s_char_time - s_char_cache_time[slot]) >=
+                           1.0f / pose_rate_hz(depth);
+            repose = changed && due;
+        }
+        if (repose)
+        {
+            if (s_char_cache_cap[slot] < ch->vertex_count)
+            {
+                CharacterOutVertex* grown = (CharacterOutVertex*)realloc(
+                    s_char_cache[slot],
+                    (size_t)ch->vertex_count * sizeof(CharacterOutVertex));
+                if (!grown)
+                {
+                    s_char_cache_valid[slot] = false;
+                    continue;
+                }
+                s_char_cache[slot] = grown;
+                s_char_cache_cap[slot] = ch->vertex_count;
+            }
+            written = character_pose(ch, npc->yaw, npc->bob_phase, speed,
+                                     speed > 0.01f, s_char_cache[slot],
+                                     pose_influences(depth));
+            if (written <= 0)
+            {
+                s_char_cache_valid[slot] = false;
+                continue;
+            }
+            s_char_cache_count[slot] = written;
+            snprintf(s_char_cache_key[slot], sizeof s_char_cache_key[slot],
+                     "%s", key);
+            s_char_cache_yaw[slot] = npc->yaw;
+            s_char_cache_phase[slot] = npc->bob_phase;
+            s_char_cache_speed[slot] = speed;
+            s_char_cache_valid[slot] = true;
+            s_char_cache_time[slot] = s_char_time;
+            s_char_skinned += written;
+            if (s_dbg_chardebug)
+                log_character_pose(key, npc, written, ch, s_char_cache[slot]);
+        }
+        vertex_base = f3m_character_upload(s_char_cache[slot],
+                                           s_char_cache_count[slot]);
+        if (vertex_base < 0)
+            continue;
+        ++s_char_drawn;
+        s_char_verts += s_char_cache_count[slot];
+        if (s_prepared_count < CHARACTER_SET_MAX)
+        {
+            PreparedChar* pc = &s_prepared[s_prepared_count++];
+            pc->vertex_base = vertex_base;
+            pc->pos = npc->pos;
+            pc->ch = ch;
+            pc->key = key;
+            pc->slot = slot;
+        }
+    }
+}
+
+/* Issue the draws recorded by prepare_characters().  Nothing here touches the
+ * CPU-side pose or the arena, so it is the only part that has to run inside
+ * the frame. */
+static void submit_characters(void)
+{
+    int i, m;
+    for (i = 0; i < s_prepared_count; ++i)
+    {
+        const PreparedChar* pc = &s_prepared[i];
+        const Character* ch = pc->ch;
+        /* Defensive: a slot must still hold the asset this entry was posed
+         * for.  Pinning makes that true, this keeps a future cache change from
+         * turning a stale entry into a draw with the wrong meshes. */
+        if (character_set_find(&s_characters, pc->key) != pc->slot)
+            continue;
+        for (m = 0; m < ch->mesh_count; ++m)
+        {
+            const CharacterMesh* mesh = &ch->meshes[m];
+            u32 flags = mesh->flags;
+            C3D_Tex* tex = NULL;
+            if (mesh->index_count == 0)
+                continue;
+            if (s_dbg_charmesh >= 0 && m != s_dbg_charmesh)
+                continue;
+            if (mesh->texture < ch->texture_count &&
+                ch->textures[mesh->texture][0])
+            {
+                /* preload_character_textures() resolves every outfit before
+                 * the frame starts.  Importing one here would upload into a
+                 * VRAM block the GPU is already reading, so a mesh whose
+                 * texture is still missing is skipped rather than drawn with
+                 * whatever the transfer left behind. */
+                tex = s_character_tex[pc->slot][m];
+                if (!tex)
+                {
+                    static int s_missing_logged;
+                    if (s_missing_logged < 8)
+                    {
+                        plat_log("char: texture not resident, skipping %s/%s\n",
+                                 pc->key, ch->textures[mesh->texture]);
+                        ++s_missing_logged;
+                    }
+                    continue;
+                }
+            }
+            if (s_dbg_chardebug)
+            {
+                static int s_idx_logged;
+                if (s_idx_logged < 12)
+                {
+                    u32 lo = 0xffffu, hi = 0;
+                    int q;
+                    for (q = 0; q < (int)mesh->index_count; ++q)
+                    {
+                        u32 v = ch->indices[mesh->first_index + q];
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                    }
+                    plat_log("char: draw %s mesh %d fi=%u ni=%u idx %u..%u "
+                             "vc=%d\n", pc->key, m, (unsigned)mesh->first_index,
+                             (unsigned)mesh->index_count, lo, hi,
+                             (int)ch->vertex_count);
+                    ++s_idx_logged;
+                }
+            }
+            f3m_draw_character_mesh(pc->vertex_base,
+                                    ch->indices + mesh->first_index,
+                                    (int)mesh->index_count, pc->pos, tex,
+                                    flags);
+        }
+    }
+}
+
+/* Authored loot: the container's real CNTO stacks, or the corpse's carried
+ * inventory, straight out of the G5M v5 records.  Returns false when the
+ * reference has no record, which lets loot.c fall back to its tables.
+ *
+ * The current scene is searched first because an interior is loaded into the
+ * game_data singleton and is not part of the streamed resident ring. */
+static const G5mContainer* find_container_record(u32 form_id)
+{
+    if (s_scene)
+    {
+        for (int ci = 0; ci < s_scene->cell_count; ++ci)
+        {
+            const G5mCell* cell = &s_scene->cells[ci];
+            for (int bi = 0; bi < cell->container_count; ++bi)
+                if (cell->containers[bi].form_id == form_id)
+                    return &cell->containers[bi];
+        }
+    }
+    return world_find_container(form_id);
+}
+
+static const G5mNpc* find_npc_record(u32 form_id)
+{
+    if (s_scene)
+    {
+        for (int ci = 0; ci < s_scene->cell_count; ++ci)
+        {
+            const G5mCell* cell = &s_scene->cells[ci];
+            for (int ni = 0; ni < cell->npc_count; ++ni)
+                if (cell->npcs[ni].form_id == form_id)
+                    return &cell->npcs[ni];
+        }
+    }
+    return world_find_npc(form_id);
+}
+
+static bool game_loot_provider(u32 form_id, u32 base_form_id, u32 flags,
+                               LootItem* out, int* out_count, int* out_caps)
+{
+    int i;
+    (void)base_form_id;
+    *out_count = 0;
+    *out_caps = 0;
+    if (flags & LOOT_FLAG_CORPSE)
+    {
+        const G5mNpc* npc = find_npc_record(form_id);
+        if (!npc)
+            return false;
+        for (i = 0; i < npc->item_count && i < LOOT_MAX_ITEMS; ++i)
+        {
+            out[i].base_form_id = npc->items[i].base_form_id;
+            out[i].count = npc->items[i].count;
+        }
+        *out_count = i;
+        return true;
+    }
+    {
+        const G5mContainer* cont = find_container_record(form_id);
+        if (!cont)
+            return false;
+        for (i = 0; i < cont->item_count && i < LOOT_MAX_ITEMS; ++i)
+        {
+            out[i].base_form_id = cont->items[i].base_form_id;
+            out[i].count = cont->items[i].count;
+        }
+        *out_count = i;
+        return true;
+    }
+}
+
+/* Moves every stack and the caps out of a loot container into the inventory.
+ * Returns the number of stacks taken. */
+static int loot_take_all(LootContainer* container)
+{
+    int taken = 0;
+    int caps;
+    if (!container)
+        return 0;
+    while (container->count > 0)
+    {
+        u32 base = container->items[0].base_form_id;
+        int count = loot_take(container, 0);
+        const ItemDef* def = item_registry_find(base);
+        if (!def)
+            def = item_registry_register_fallback(base, base, 0, 1.0f);
+        if (!def || count <= 0)
+            continue;
+        if (item_is_ammo(def))
+            inventory_runtime_add_ammo(base, count);
+        else
+        {
+            /* A weapon is its own instance; aid and misc stack by base. */
+            u32 instance = item_is_weapon(def) ? container->form_id : base;
+            inventory_runtime_pickup(def, instance, count);
+        }
+        ++taken;
+    }
+    caps = loot_take_caps(container);
+    if (caps > 0)
+    {
+        game_state()->caps += caps;
+        ++taken;
+    }
+    return taken;
+}
+
+/* A container or corpse the player has already emptied is recorded in the
+ * world references, so a save/load (or a cell reload) does not refill it.
+ * loot_mark_empty() also clears the in-memory copy, which covers a container
+ * that was refilled by loot_create() after loot_init(). */
+static bool loot_already_taken(u32 form_id)
+{
+    if (!game_state_world_has_flag(form_id, SAVE_REF_PICKED))
+        return false;
+    loot_mark_empty(form_id);
+    return true;
+}
+
+static void loot_mark_taken(u32 form_id, u32 cell_id)
+{
+    SaveWorldReference ref;
+    const SaveWorldReference* old = game_state_world_find(form_id);
+    memset(&ref, 0, sizeof ref);
+    ref.form_id = form_id;
+    ref.cell_id = cell_id;
+    ref.flags = SAVE_REF_PICKED | (old ? old->flags : 0);
+    game_state_world_set(&ref);
+}
+
 /* Resolve one hitscan/melee ray against the nearest actor or dynamic body. */
 static bool resolve_shot(const CombatShot* shot, const char* source)
 {
-    float npc_dist = 0.0f, body_dist = 0.0f;
+    float npc_dist = 0.0f, body_dist = 0.0f, world_dist = 0.0f;
     int npc = -1, body = -1;
+    u8 npc_part = HITBOX_PART_NONE;
+    bool world_hit;
+    int world_kind = 0;
     if (!shot)
         return false;
 
-    npc = npc_raycast_dir(&s_npcs, shot->origin, shot->direction,
-                          shot->range, &npc_dist);
+    npc = npc_raycast_hit(&s_npcs, shot->origin, shot->direction,
+                          shot->range, &npc_dist, &npc_part);
     if (s_physics_ready)
     {
         body = physics_world_raycast(&s_physics, shot->origin,
@@ -721,30 +1978,92 @@ static bool resolve_shot(const CombatShot* shot, const char* source)
             body = -1;
     }
 
+    /* Static world geometry (walls, floors, building shells) blocks the shot
+     * before an actor or prop behind it.  Terrain is not part of this query. */
+    world_hit = collision_raycast_kind(shot->origin, shot->direction,
+                                       shot->range, &world_dist, &world_kind);
+    if (world_hit)
+    {
+        if (npc >= 0 && world_dist < npc_dist)
+            npc = -1;
+        if (body >= 0 && world_dist < body_dist)
+            body = -1;
+    }
+
+    if (s_dbg_phys)
+    {
+        const PhysicsBody* dbg = body >= 0
+            ? physics_world_body(&s_physics, body) : NULL;
+        plat_log("physshot source=%s origin=%.1f,%.1f,%.1f "
+                 "dir=%.3f,%.3f,%.3f range=%.1f "
+                 "npc=%d@%.1f body=%d@%.1f id=0x%08X base=0x%08X "
+                 "world=%d@%.1f kind=%d selected=%s\n",
+                 source ? source : "?",
+                 (double)shot->origin[0], (double)shot->origin[1],
+                 (double)shot->origin[2], (double)shot->direction[0],
+                 (double)shot->direction[1], (double)shot->direction[2],
+                 (double)shot->range, npc, (double)npc_dist, body,
+                 (double)body_dist, (unsigned)(dbg ? dbg->form_id : 0u),
+                 (unsigned)(dbg ? dbg->base_form_id : 0u), world_hit ? 1 : 0,
+                 (double)world_dist, world_kind,
+                 npc >= 0 ? "npc" : (body >= 0 ? "body" :
+                 (world_hit ? "world" : "none")));
+    }
+
     if (npc >= 0)
     {
         NpcInfo info;
-        bool killed = npc_damage(&s_npcs, npc, shot->damage);
+        const Npc* target = npc_world_at(&s_npcs, npc);
+        float hit[3];
+        float damage = shot->damage * hitbox_damage_multiplier(npc_part);
+        bool killed = npc_damage_part(&s_npcs, npc, shot->damage, npc_part);
         combat_register_hit(&s_combat, killed);
         top_ui_hitmarker(killed);
+        hit[0] = shot->origin[0] + shot->direction[0] * npc_dist;
+        hit[1] = shot->origin[1] + shot->direction[1] * npc_dist;
+        hit[2] = shot->origin[2] + shot->direction[2] * npc_dist;
+        effects_tracer(shot->origin, hit);
+        effects_blood(hit, shot->direction);
         if (npc_describe(&s_npcs, npc, &info))
         {
             char text[96];
-            snprintf(text, sizeof text, "%s%s", info.name,
-                     killed ? " DOWN" : " HIT");
+            if (killed)
+                snprintf(text, sizeof text, "%s DOWN", info.name);
+            else if (npc_part == HITBOX_PART_HEAD)
+                snprintf(text, sizeof text, "%s HEADSHOT", info.name);
+            else
+                snprintf(text, sizeof text, "%s HIT", info.name);
             top_ui_notify(text, killed ? top_ui_theme_current()->warning
                                        : top_ui_theme_current()->primary_bright,
                           killed ? 150 : 60);
             event_log_write(EVT_NPC,
                             "event=shot_hit target=npc source=%s id=0x%08X "
-                            "name=%s damage=%.1f killed=%d health=%.1f",
+                            "name=%s part=%s damage=%.1f killed=%d health=%.1f",
                             source ? source : "?", (unsigned)info.form_id,
-                            info.name, (double)shot->damage,
-                            killed ? 1 : 0, (double)info.health);
+                            info.name, hitbox_part_name(npc_part),
+                            (double)damage, killed ? 1 : 0,
+                            (double)info.health);
         }
         if (killed)
         {
+            u32 base = target ? target->base_form_id : 0;
+            /* The body becomes a lootable corpse.  The contents come from the
+             * G5M record (or the deterministic fallback); an emptied corpse
+             * is recorded in the world refs so a reload does not refill it. */
+            loot_create(info.form_id, base, LOOT_FLAG_CORPSE);
             grant_xp(10);
+            /* "Kill 3 creatures" must not complete on three townsfolk.  The
+             * humanoid bit is a property of the base record and survives a
+             * load, so it is the discriminator here. */
+            if ((target && (target->flags & NPC_FLAG_HUMANOID)
+                     ? quest_note_kill(base)
+                     : quest_note_kill_creature(base)) > 0)
+            {
+                audio_play_named("ui_popup", AUDIO_BUS_UI, 0.8f);
+                top_ui_notify("OBJECTIVE COMPLETE",
+                              top_ui_theme_current()->primary_bright, 150);
+            }
+            quest_sync();
             update_top_markers(s_scene, &s_npcs);
         }
         return true;
@@ -753,13 +2072,61 @@ static bool resolve_shot(const CombatShot* shot, const char* source)
     if (body >= 0)
     {
         PhysicsBody* pb = physics_world_body(&s_physics, body);
+        PhysicsBodyRuntime* prt = physics_world_runtime(&s_physics, body);
         float impulse[3];
+        float hit[3];
+        float before[3] = { 0.0f, 0.0f, 0.0f };
+        float before_ang[3] = { 0.0f, 0.0f, 0.0f };
+        if (pb)
+        {
+            memcpy(before, pb->linear_velocity, sizeof before);
+            memcpy(before_ang, pb->angular_velocity, sizeof before_ang);
+        }
+        /* The hit point is what makes an off-centre shot spin the prop.  The
+         * old call passed NULL, so every bullet became a pure translation. */
+        hit[0] = shot->origin[0] + shot->direction[0] * body_dist;
+        hit[1] = shot->origin[1] + shot->direction[1] * body_dist;
+        hit[2] = shot->origin[2] + shot->direction[2] * body_dist;
         physics_interaction_damage(&s_physics, body, shot->damage * 40.0f,
                                    game_state()->player_form_id);
-        impulse[0] = shot->direction[0] * shot->damage * 8.0f;
-        impulse[1] = shot->direction[1] * shot->damage * 8.0f;
-        impulse[2] = shot->direction[2] * shot->damage * 8.0f;
-        physics_world_apply_impulse(&s_physics, body, impulse, NULL);
+        {
+            float magnitude = shot->damage * 48.0f;
+            /* Cap the velocity change: a light prop reacts, a heavy one does
+             * not, and neither is launched. */
+            if (prt && prt->inv_mass > 0.0f &&
+                magnitude * prt->inv_mass > 260.0f)
+                magnitude = 260.0f / prt->inv_mass;
+            impulse[0] = shot->direction[0] * magnitude;
+            impulse[1] = shot->direction[1] * magnitude;
+            impulse[2] = shot->direction[2] * magnitude;
+        }
+        physics_world_apply_impulse(&s_physics, body, impulse, hit);
+        if (s_dbg_phys && pb)
+        {
+            plat_log("physbody id=0x%08X base=0x%08X state=%s type=%s "
+                     "shape=%d mass=%.2f awake=%d pos=%.1f,%.1f,%.1f "
+                     "hit=%.1f,%.1f,%.1f impulse=%.1f,%.1f,%.1f "
+                     "vel %.2f,%.2f,%.2f -> %.2f,%.2f,%.2f "
+                     "ang %.2f,%.2f,%.2f -> %.2f,%.2f,%.2f visual=%s\n",
+                     (unsigned)pb->form_id, (unsigned)pb->base_form_id,
+                     prt ? physics_state_name(prt->state) : "?",
+                     physics_body_type_name(pb->type), (int)pb->shape_type,
+                     (double)pb->mass, pb->awake ? 1 : 0,
+                     (double)pb->position[0], (double)pb->position[1],
+                     (double)pb->position[2], (double)hit[0], (double)hit[1],
+                     (double)hit[2], (double)impulse[0], (double)impulse[1],
+                     (double)impulse[2], (double)before[0], (double)before[1],
+                     (double)before[2], (double)pb->linear_velocity[0],
+                     (double)pb->linear_velocity[1],
+                     (double)pb->linear_velocity[2], (double)before_ang[0],
+                     (double)before_ang[1], (double)before_ang[2],
+                     (double)pb->angular_velocity[0],
+                     (double)pb->angular_velocity[1],
+                     (double)pb->angular_velocity[2],
+                     "none (body has no mesh instance)");
+        }
+        effects_tracer(shot->origin, hit);
+        effects_spark(hit, shot->direction);
         combat_register_hit(&s_combat, false);
         top_ui_hitmarker(false);
         event_log_write(EVT_PHYSICS,
@@ -769,6 +2136,32 @@ static bool resolve_shot(const CombatShot* shot, const char* source)
                         (unsigned)(pb ? pb->form_id : 0),
                         (double)shot->damage);
         return true;
+    }
+
+    if (world_hit)
+    {
+        float hit[3];
+        hit[0] = shot->origin[0] + shot->direction[0] * world_dist;
+        hit[1] = shot->origin[1] + shot->direction[1] * world_dist;
+        hit[2] = shot->origin[2] + shot->direction[2] * world_dist;
+        effects_tracer(shot->origin, hit);
+        effects_spark(hit, shot->direction);
+        event_log_write(EVT_PHYSICS,
+                        "event=shot_hit target=world source=%s dist=%.1f "
+                        "kind=%s",
+                        source ? source : "?", (double)world_dist,
+                        world_kind ? "terrain" : "shape");
+        return true;
+    }
+
+    {
+        /* Nothing was hit: the tracer still runs to the weapon's range so a
+         * miss reads as a shot rather than as nothing happening. */
+        float far[3];
+        far[0] = shot->origin[0] + shot->direction[0] * shot->range;
+        far[1] = shot->origin[1] + shot->direction[1] * shot->range;
+        far[2] = shot->origin[2] + shot->direction[2] * shot->range;
+        effects_tracer(shot->origin, far);
     }
     return false;
 }
@@ -793,11 +2186,171 @@ static void physics_debug_box(void* user, const float centre[3],
     f3m_draw_debug_box(centre, half, rotation, rgba);
 }
 
-static bool load_world(const char* scene_path, const char* game_path,
-                       const char* asset_root, bool interior,
-                       bool use_spawn_file, const float* override_pos,
-                       float override_yaw, Player* player,
-                       const G5mScene** out_scene)
+/* Perform the reply the player just confirmed.  Trade and heal keep the
+ * conversation open and append the result to the speaker's line; drawing a
+ * weapon ends it. */
+static void apply_dialogue_action(DialogueAction action, int npc)
+{
+    char text[96];
+    switch (action)
+    {
+    case DIALOGUE_ACTION_TRADE:
+        snprintf(text, sizeof text, "You are carrying %d caps.",
+                 game_state()->caps);
+        dialogue_append(text);
+        event_log_write(EVT_NPC, "event=dialogue_trade npc=%d caps=%d",
+                        npc, game_state()->caps);
+        break;
+    case DIALOGUE_ACTION_HEAL:
+    {
+        float healed = npc_heal(&s_npcs, npc, 40.0f);
+        if (healed > 0.0f)
+            snprintf(text, sizeof text, "You patch them up (+%d HP).",
+                     (int)(healed + 0.5f));
+        else
+            snprintf(text, sizeof text, "They wave you off.");
+        dialogue_append(text);
+        event_log_write(EVT_NPC, "event=dialogue_heal npc=%d healed=%.1f",
+                        npc, healed);
+        break;
+    }
+    case DIALOGUE_ACTION_ATTACK:
+        npc_set_hostile(&s_npcs, npc, true);
+        dialogue_close();
+        event_log_write(EVT_NPC, "event=dialogue_attack npc=%d", npc);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Dialogue camera for the area path.  Only the render pose is changed; the
+ * player capsule, its saved transform and the collision state are untouched.
+ * The shot is validated once when the conversation starts. */
+static void area_dialogue_camera(float eye[3], float* yaw, float* pitch,
+                                 int npc_index, float dt)
+{
+    const Npc* npc;
+    float pivot[3];
+    float dir[3];
+    float distance, t;
+    float head_distance;
+    float ground;
+    float cam_eye[3];
+    float cam_yaw = *yaw;
+    float cam_pitch = *pitch;
+
+    if (npc_index < 0 || !dialogue_active())
+    {
+        if (s_dlg_cam.active)
+            dialogue_camera_end(&s_dlg_cam);
+        s_dlg_cam_npc = -1;
+        s_dlg_cam_blocked = false;
+        s_dlg_cam_logged = false;
+        return;
+    }
+    if (s_dlg_cam_npc != npc_index)
+    {
+        dialogue_camera_end(&s_dlg_cam);
+        s_dlg_cam_npc = npc_index;
+        s_dlg_cam_blocked = false;
+        s_dlg_cam_logged = false;
+        npc = npc_world_at(&s_npcs, npc_index);
+        if (!npc ||
+            !dialogue_camera_begin(&s_dlg_cam, eye, *yaw, *pitch, npc->pos,
+                                   (s_char_detail_form == npc->form_id &&
+                                    character_detail_ready(&s_char_detail))
+                                       ? character_detail_head_height(
+                                             &s_char_detail)
+                                       : npc->height))
+        {
+            s_dlg_cam_blocked = true;
+        }
+        else
+        {
+            pivot[0] = eye[0];
+            pivot[1] = eye[1];
+            pivot[2] = eye[2];
+            dir[0] = s_dlg_cam.target_eye[0] - pivot[0];
+            dir[1] = s_dlg_cam.target_eye[1] - pivot[1];
+            dir[2] = s_dlg_cam.target_eye[2] - pivot[2];
+            distance = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] +
+                             dir[2] * dir[2]);
+            if (distance < 1.0f)
+                s_dlg_cam_blocked = true;
+            else if (collision_raycast(pivot, dir, distance, &t) &&
+                     t < distance - 0.5f)
+                s_dlg_cam_blocked = true;
+            head_distance = sqrtf(
+                (s_dlg_cam.head[0] - s_dlg_cam.target_eye[0]) *
+                    (s_dlg_cam.head[0] - s_dlg_cam.target_eye[0]) +
+                (s_dlg_cam.head[1] - s_dlg_cam.target_eye[1]) *
+                    (s_dlg_cam.head[1] - s_dlg_cam.target_eye[1]) +
+                (s_dlg_cam.head[2] - s_dlg_cam.target_eye[2]) *
+                    (s_dlg_cam.head[2] - s_dlg_cam.target_eye[2]));
+            if (head_distance < 24.0f)
+                s_dlg_cam_blocked = true;
+            if (!s_dlg_cam_blocked)
+            {
+                dir[0] = s_dlg_cam.head[0] - s_dlg_cam.target_eye[0];
+                dir[1] = s_dlg_cam.head[1] - s_dlg_cam.target_eye[1];
+                dir[2] = s_dlg_cam.head[2] - s_dlg_cam.target_eye[2];
+                if (collision_raycast(s_dlg_cam.target_eye, dir, head_distance,
+                                      &t) &&
+                    t < head_distance - 8.0f)
+                    s_dlg_cam_blocked = true;
+            }
+            if (!s_dlg_cam_blocked &&
+                collision_terrain_height(s_dlg_cam.target_eye[0],
+                                         s_dlg_cam.target_eye[1], &ground) &&
+                s_dlg_cam.target_eye[2] < ground + 8.0f)
+                s_dlg_cam_blocked = true;
+            if (s_dlg_cam_blocked)
+                dialogue_camera_set_blocked(&s_dlg_cam);
+        }
+        if (!s_dlg_cam_logged)
+        {
+            event_log_write(EVT_NPC,
+                            "event=dialogue_camera active=%d npc=%d "
+                            "blocked=%d",
+                            s_dlg_cam_blocked ? 0 : 1, npc_index,
+                            s_dlg_cam_blocked ? 1 : 0);
+            s_dlg_cam_logged = true;
+        }
+    }
+    if (s_dlg_cam_blocked)
+        return;
+    if (npc_world_at(&s_npcs, npc_index) == NULL)
+    {
+        dialogue_camera_set_blocked(&s_dlg_cam);
+        s_dlg_cam_blocked = true;
+        return;
+    }
+    if (dialogue_camera_update(&s_dlg_cam, dt, cam_eye, &cam_yaw, &cam_pitch))
+    {
+        eye[0] = cam_eye[0];
+        eye[1] = cam_eye[1];
+        eye[2] = cam_eye[2];
+        *yaw = cam_yaw;
+        *pitch = cam_pitch;
+    }
+}
+
+static void draw_loading(C3D_RenderTarget* target, const char* title,
+                         const char* status, float progress, u32 frame)
+{
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(target);
+    top_ui_draw_loading(title, status, progress, frame);
+    C3D_FrameEnd(0);
+}
+
+static bool load_world(C3D_RenderTarget* target, const char* scene_path,
+                       const char* game_path, const char* asset_root,
+                       bool interior, bool use_spawn_file,
+                       const float* override_pos, float override_yaw,
+                       Player* player, const G5mScene** out_scene)
 {
     (void)interior;
     stream_free();
@@ -809,6 +2362,49 @@ static bool load_world(const char* scene_path, const char* game_path,
     C3D_FrameSync();
     f3m_texture_cache_flush();
     game_data_free();
+    /* The item catalog sits next to the world data.  Loading it here covers
+     * both the area path and the interiors, which never call world_load(). */
+    {
+        char catalog[512];
+        const char* slash = strrchr(game_path, '/');
+        if (!slash)
+            slash = strrchr(game_path, '\\');
+        if (slash)
+        {
+            size_t dir_len = (size_t)(slash - game_path);
+            if (dir_len < sizeof catalog - 16)
+            {
+                memcpy(catalog, game_path, dir_len);
+                catalog[dir_len] = '\0';
+                snprintf(catalog + dir_len, sizeof catalog - dir_len,
+                         "/items.idx");
+                item_catalog_load(catalog);
+                /* The actors' bodies live next to the world data too.  A
+                 * missing index is not an error: the actors then keep their
+                 * billboards. */
+                memcpy(s_character_dir, game_path, dir_len);
+                s_character_dir[dir_len] = 0;
+                detail_end();
+                character_set_free(&s_characters);
+                for (int s = 0; s < CHARACTER_SET_MAX; ++s)
+                    release_character_textures(s);
+                memset(s_character_tex, 0, sizeof s_character_tex);
+                memset(s_character_tex_key, 0, sizeof s_character_tex_key);
+                character_detail_init(&s_char_detail);
+                snprintf(catalog + dir_len, sizeof catalog - dir_len,
+                         "/characters.idx");
+                if (character_set_load_index(&s_characters, catalog))
+                    plat_log("game: %d actor bodies indexed\n",
+                             s_characters.link_count);
+                snprintf(catalog + dir_len, sizeof catalog - dir_len,
+                         "/characters_hq/characters_hq.idx");
+                if (character_detail_load_index(&s_char_detail, catalog))
+                    plat_log("game: %d HQ dialogue bodies indexed\n",
+                             s_char_detail.index.count);
+                s_char_detail_budget = read_hq_budget();
+            }
+        }
+    }
     if (!game_data_load(game_path))
         return false;
     if (game_data_scene_count() == 0)
@@ -828,6 +2424,7 @@ static bool load_world(const char* scene_path, const char* game_path,
     s_scene = scene;
     float spawn[3] = { scene->spawn[0], scene->spawn[1], scene->spawn[2] };
     float yaw = scene->spawn_yaw;
+    float pitch = 0.0f;
     if (override_pos)
     {
         spawn[0] = override_pos[0];
@@ -836,21 +2433,53 @@ static bool load_world(const char* scene_path, const char* game_path,
         yaw = override_yaw;
     }
     else if (use_spawn_file)
-        read_spawn_override(spawn, &yaw);
+        read_spawn_override(spawn, &yaw, &pitch);
     if (spawn[2] <= 0.0f)
         snap_to_ground(spawn);
     player_init(player, spawn, yaw);
+    player->pitch = pitch;
     physics_load_scene(scene);
     physics_restore_state();
     npc_load_scene(scene);
     item_load_scene(scene);
     float eye[3];
     player_eye(player, eye);
-    /* The ring loads incrementally now, so drive it until the spawn cell is
-     * resident.  This is the loading screen, so spinning here is fine; the
-     * bound stops a broken scene from hanging the boot. */
-    for (int i = 0; i < 600 && stream_resident_count() == 0; ++i)
-        stream_update(eye);
+    /* The ring loads incrementally, so drive it here and draw a real progress
+     * screen while it fills: the game does not start until every cell the
+     * spawn point needs is resident.  The stall guard stops a broken scene
+     * from hanging the boot forever. */
+    {
+        int wanted = 0, ready = 0, best = 0, stalled = 0;
+        char status[96];
+        u32 lframe = 0;
+        for (int i = 0; i < 6000; ++i)
+        {
+            stream_update(eye);
+            stream_progress(eye, &wanted, &ready);
+            if (wanted > 0 && ready >= wanted)
+                break;
+            if (ready > best)
+            {
+                best = ready;
+                stalled = 0;
+            }
+            else if (++stalled > 900)
+            {
+                plat_log("game: loading stalled at %d/%d cells\n", ready,
+                         wanted);
+                break;
+            }
+            snprintf(status, sizeof status, "%d / %d CELLS", ready, wanted);
+            draw_loading(target, "LOADING", status,
+                         wanted > 0 ? (float)ready / (float)wanted : 0.0f,
+                         lframe++);
+        }
+        plat_log("game: loading screen %d/%d cells, %u frames\n", ready,
+                 wanted, lframe);
+        event_log_write(EVT_STREAM,
+                        "event=loading_screen cells=%d/%d frames=%u",
+                        ready, wanted, lframe);
+    }
     if (stream_resident_count() == 0)
     {
         plat_log("game: no resident cells in %s\n", scene_path);
@@ -905,6 +2534,8 @@ int game_run(const char* scene_path, const char* game_path,
     ui_textures_init();
     top_ui_init();
     top_ui_set_debug(pipboy_debug_hud());
+    if (!audio_init())
+        plat_log("game: audio unavailable; continuing silent\n");
 
     {
         PhysicsConfig pcfg;
@@ -913,13 +2544,25 @@ int game_run(const char* scene_path, const char* game_path,
         physics_world_init(&s_physics, &pcfg, &pquery);
         s_physics_ready = true;
     }
+    prop_render_init(asset_root);
     npc_world_init(&s_npcs);
+    loot_init();
+    /* Real container and corpse contents come from the G5M v5 records; the
+     * deterministic tables in loot.c stay as the fallback for references the
+     * converter did not carry. */
+    loot_set_provider(game_loot_provider);
+    quest_init();
+    gameplay_load_pack();
+    effects_init();
+    /* pipboy_init() ran before quest_init(), so the DATA tab has to be
+     * rebuilt now that the quest engine exists. */
+    pipboy_data_reset();
 
     Player player;
     const G5mScene* scene = NULL;
     bool interior = false;
-    if (!load_world(scene_path, game_path, asset_root, false, true, NULL, 0.0f,
-                    &player, &scene))
+    if (!load_world(target, scene_path, game_path, asset_root, false, true,
+                    NULL, 0.0f, &player, &scene))
     {
         pipboy_shutdown();
         f3m_gpu_shutdown(target);
@@ -927,6 +2570,9 @@ int game_run(const char* scene_path, const char* game_path,
     }
     update_pipboy_world(scene, &player, interior);
     update_top_markers(scene, &s_npcs);
+    quest_note_visit();
+    quest_sync();
+    setup_dialogue_voice(s_character_dir);
     pipboy_notify("PIP-BOY ONLINE", pipboy_theme_current()->primary_bright, 150);
     top_ui_notify("GOODSPRINGS", top_ui_theme_current()->primary_bright, 150);
     /* Opt-in test hooks: a demo dialogue and periodic damage feedback. */
@@ -935,13 +2581,21 @@ int game_run(const char* scene_path, const char* game_path,
     bool damage_test = file_exists("sdmc:/3ds/fnv/damage.txt");
     bool skip_topui = file_exists("sdmc:/3ds/fnv/notopui.txt");
     bool skip_pipboy = file_exists("sdmc:/3ds/fnv/nopipboy.txt");
+    s_dbg_chardebug = file_exists("sdmc:/3ds/fnv/chardebug.txt");
+    s_dbg_charmesh = read_int_file("sdmc:/3ds/fnv/charmesh.txt", -1);
+    s_dbg_phys = file_exists("sdmc:/3ds/fnv/physdebug.txt");
 
     int frames = 0;
+    /* NPC the open conversation belongs to; -1 when nobody is talking. */
+    int dialogue_npc = -1;
     bool is_new3ds = false;
     APT_CheckNew3DS(&is_new3ds);
     bool auto_play = autoplay();
     bool auto_turn = autoplay_turn();
     bool auto_look = autoplay_look();
+    bool auto_combat = autoplay_combat();
+    bool auto_talk = autoplay_talk();
+    bool auto_still = autoplay_still();
     if (auto_play && max_frames <= 0) max_frames = 1800;
     if (auto_play) plat_log("game: autoplay.txt found: walking forward (max %d frames)\n", max_frames);
     unsigned long long freq = os_tick_freq();
@@ -957,8 +2611,8 @@ int game_run(const char* scene_path, const char* game_path,
         char console[PERF_REPORT_ID_MAX];
         char cpu[PERF_REPORT_ID_MAX];
         snprintf(region, sizeof region, "game-%s",
-                 auto_turn ? "turn" : auto_look ? "look"
-                 : auto_play ? "forward" : "manual");
+                 auto_combat ? "combat" : auto_turn ? "turn"
+                 : auto_look ? "look" : auto_play ? "forward" : "manual");
         snprintf(console, sizeof console, "%s", is_new3ds ? "new3ds" : "3ds");
         snprintf(cpu, sizeof cpu, "%s", is_new3ds ? "804mhz" : "268mhz");
         perf_report_init(&perf, fnvload_build_id, NULL, region, console, cpu,
@@ -971,6 +2625,7 @@ int game_run(const char* scene_path, const char* game_path,
     float pending_pos[3] = { 0.0f, 0.0f, 0.0f };
     float pending_yaw = 0.0f;
     bool was_paused = false;
+    int death_frames = 0;
 
     while (aptMainLoop())
     {
@@ -980,6 +2635,209 @@ int game_run(const char* scene_path, const char* game_path,
         event_log_set_frame((uint32_t)frames);
         if (down & KEY_SELECT)
             break;
+        /* Autoplay has to inject its keys before the dialogue consumes them,
+         * otherwise a scripted conversation never advances. */
+        if (auto_play)
+        {
+            if (auto_combat)
+            {
+                /* Aim at the nearest live actor so the run exercises the NPC
+                 * hit, death, corpse-loot and quest paths instead of shooting
+                 * scenery.  A still interacts, so a corpse in front of the
+                 * player gets looted on the next pass. */
+                int target = -1;
+                int corpse_target = -1;
+                float best = 2500.0f * 2500.0f;
+                float best_corpse = 300.0f * 300.0f;
+                int i;
+                for (i = 0; i < npc_world_count(&s_npcs); ++i)
+                {
+                    const Npc* n = npc_world_at(&s_npcs, i);
+                    float dx, dy, d2;
+                    if (!n)
+                        continue;
+                    dx = n->pos[0] - player.pos[0];
+                    dy = n->pos[1] - player.pos[1];
+                    d2 = dx * dx + dy * dy;
+                    if (n->dead)
+                    {
+                        if (d2 < best_corpse)
+                        {
+                            best_corpse = d2;
+                            corpse_target = i;
+                        }
+                        continue;
+                    }
+                    if (d2 < best)
+                    {
+                        best = d2;
+                        target = i;
+                    }
+                }
+                /* Alternate between fighting and looting so the run reaches
+                 * both the NPC hit path and the corpse-loot path. */
+                if (corpse_target >= 0 && (frames % 120) < 60)
+                    target = corpse_target;
+                if (target >= 0)
+                {
+                    const Npc* n = npc_world_at(&s_npcs, target);
+                    float dx, dy, dz, flat;
+                    /* Verification aid: the nearest actor sits far outside the
+                     * weapon range and scenery blocks the line, so the scripted
+                     * run would never reach the NPC hit path.  Drop the player
+                     * beside the target once, then aim normally. */
+                    if (frames == 1)
+                    {
+                        player.pos[0] = n->pos[0] + 200.0f;
+                        player.pos[1] = n->pos[1];
+                        player.pos[2] = n->pos[2] + 4.0f;
+                        player.vel[0] = 0.0f;
+                        player.vel[1] = 0.0f;
+                        player.vel[2] = 0.0f;
+                        event_log_write(EVT_NPC,
+                                        "event=autoplay_teleport target=%d "
+                                        "to=%.1f,%.1f,%.1f",
+                                        target, player.pos[0], player.pos[1],
+                                        player.pos[2]);
+                    }
+                    dx = n->pos[0] - player.pos[0];
+                    dy = n->pos[1] - player.pos[1];
+                    /* The loot prompt uses NPC_REACH, so a corpse further out
+                     * than that can never be opened.  Step up to it. */
+                    if (n->dead && (dx * dx + dy * dy) > 100.0f * 100.0f)
+                    {
+                        player.pos[0] = n->pos[0] + 80.0f;
+                        player.pos[1] = n->pos[1];
+                        player.pos[2] = n->pos[2] + 4.0f;
+                        player.vel[0] = 0.0f;
+                        player.vel[1] = 0.0f;
+                        player.vel[2] = 0.0f;
+                        dx = n->pos[0] - player.pos[0];
+                        dy = n->pos[1] - player.pos[1];
+                    }
+                    /* Aim from the eye, not from the feet: the eye sits above
+                     * the actor's head, so a feet-relative pitch sends the ray
+                     * over the capsule.  The height cycles head / chest / legs
+                     * on the same 45-frame cadence as the trigger, so one run
+                     * exercises every body part and the log shows which one
+                     * each shot struck. */
+                    {
+                        /* Humanoid and creature hitboxes put the head at
+                         * different fractions of the height; aiming a human
+                         * fraction at a raven sends the ray over its head. */
+                        static const float human_aim[3] =
+                            { 0.91f, 0.72f, 0.28f };
+                        static const float creature_aim[3] =
+                            { 0.70f, 0.50f, 0.30f };
+                        const float* aim = (n->flags & NPC_FLAG_HUMANOID)
+                            ? human_aim : creature_aim;
+                        float frac = aim[(frames / 45) % 3];
+                        dz = (n->pos[2] + n->height * frac) -
+                             (player.pos[2] + player_eye_height(&player));
+                    }
+                    flat = sqrtf(dx * dx + dy * dy);
+                    player.yaw = atan2f(dy, dx);
+                    player.pitch = atan2f(dz, flat > 1.0f ? flat : 1.0f);
+                    /* Press the interact key on the corpse half of the cycle so
+                     * the run also exercises the loot prompt and the
+                     * "already looted" persistence path. */
+                    if (n->dead && (frames % 120) == 30)
+                        down |= KEY_A;
+                    if ((frames % 60) == 0)
+                        event_log_write(EVT_NPC,
+                                        "event=autoplay_aim target=%d "
+                                        "dist=%.1f dead=%d npcs=%d",
+                                        target, flat, n->dead ? 1 : 0,
+                                        npc_world_count(&s_npcs));
+                }
+                else if ((frames % 60) == 0)
+                    event_log_write(EVT_NPC,
+                                    "event=autoplay_aim target=-1 npcs=%d",
+                                    npc_world_count(&s_npcs));
+                if ((frames % 45) == 0)
+                    down |= KEY_R;
+                else if ((frames % 45) < 6)
+                    held |= KEY_R;
+            }
+            else if (auto_talk)
+            {
+                /* Stand beside the nearest living actor, face it, and press A
+                 * on a cadence.  Once the conversation is open the D-pad walks
+                 * the replies and A confirms, which exercises every branch. */
+                int target = -1;
+                float best = 4000.0f * 4000.0f;
+                int i;
+                for (i = 0; i < npc_world_count(&s_npcs); ++i)
+                {
+                    const Npc* n = npc_world_at(&s_npcs, i);
+                    float dx, dy, d2;
+                    if (!n || n->dead)
+                        continue;
+                    dx = n->pos[0] - player.pos[0];
+                    dy = n->pos[1] - player.pos[1];
+                    d2 = dx * dx + dy * dy;
+                    if (d2 < best)
+                    {
+                        best = d2;
+                        target = i;
+                    }
+                }
+                if (target >= 0)
+                {
+                    const Npc* n = npc_world_at(&s_npcs, target);
+                    float dx = n->pos[0] - player.pos[0];
+                    float dy = n->pos[1] - player.pos[1];
+                    if (frames == 1)
+                    {
+                        player.pos[0] = n->pos[0] + 90.0f;
+                        player.pos[1] = n->pos[1];
+                        player.pos[2] = n->pos[2] + 4.0f;
+                        player.vel[0] = 0.0f;
+                        player.vel[1] = 0.0f;
+                        player.vel[2] = 0.0f;
+                        dx = n->pos[0] - player.pos[0];
+                        dy = n->pos[1] - player.pos[1];
+                        event_log_write(EVT_NPC,
+                                        "event=autoplay_talk_teleport "
+                                        "target=%d to=%.1f,%.1f,%.1f",
+                                        target, player.pos[0], player.pos[1],
+                                        player.pos[2]);
+                    }
+                    player.yaw = atan2f(dy, dx);
+                    player.pitch = 0.0f;
+                    if (!dialogue_active())
+                    {
+                        if ((frames % 30) == 0)
+                            down |= KEY_A;
+                    }
+                    else
+                    {
+                        /* Walk the reply list, then confirm. */
+                        if ((frames % 40) == 10)
+                            down |= KEY_DDOWN;
+                        else if ((frames % 40) == 30)
+                            down |= KEY_A;
+                    }
+                }
+            }
+            else if (auto_look)
+                held |= KEY_CSTICK_RIGHT;
+            else if (auto_still)
+            {
+                /* No input at all: the camera stays where spawn.txt put it. */
+            }
+            else
+            {
+                held |= KEY_CPAD_UP;
+                if (auto_turn && (frames % 240) < 120)
+                    held |= KEY_CSTICK_RIGHT;
+                /* Only the plain walk mode pokes A.  In combat mode A opens a
+                 * conversation with whatever actor is in reach, which pauses
+                 * the world and stops the trigger from ever firing again. */
+                if ((frames % 120) == 0)
+                    down |= KEY_A;
+            }
+        }
         bool modal_before = game_is_paused();
         {
             bool dialogue_was_active = top_ui_dialogue_active();
@@ -1001,6 +2859,40 @@ int game_run(const char* scene_path, const char* game_path,
                 pipboy_update_input(pip_down, pip_held);
         }
 
+        /* An NPC conversation owns the D-pad and A/B while it is open and
+         * pauses the world, as in the original. */
+        if (dialogue_active())
+        {
+            DialogueAction action = dialogue_input(down);
+            down = 0;
+            held = 0;
+            if (action != DIALOGUE_ACTION_NONE)
+                apply_dialogue_action(action, dialogue_npc);
+            if (!dialogue_active())
+            {
+                game_pop_pause(PIPBOY_PAUSE_DIALOGUE);
+                detail_end();
+                dialogue_npc = -1;
+            }
+        }
+        /* Death or removal of the speaker closes the modal conversation; the
+         * pause reason is released with it. */
+        if (dialogue_active() && dialogue_npc >= 0)
+        {
+            const Npc* speaker = npc_world_at(&s_npcs, dialogue_npc);
+            if (!speaker || speaker->dead)
+            {
+                event_log_write(EVT_NPC,
+                                "event=dialogue_interrupt npc=%d reason=%s",
+                                dialogue_npc,
+                                speaker ? "dead" : "missing");
+                dialogue_close();
+                game_pop_pause(PIPBOY_PAUSE_DIALOGUE);
+                detail_end();
+                dialogue_npc = -1;
+            }
+        }
+
         bool paused = game_is_paused();
         /* The key that closes a modal must not leak into gameplay (B would
          * otherwise jump on the same frame the dialogue/Pip-Boy closes). */
@@ -1017,7 +2909,47 @@ int game_run(const char* scene_path, const char* game_path,
             event_log_write(EVT_INPUT, "event=pause active=%d reason=%d",
                             paused ? 1 : 0, (int)game_pause_reason());
         }
+
+        /* Death: freeze the player, keep the overlay up and respawn at the
+         * scene spawn.  A skips the wait. */
+        if (game_state_player_dead())
+        {
+            bool respawn_now = (down & KEY_A) != 0;
+            down = 0;
+            held = 0;
+            ++death_frames;
+            if (death_frames == 1)
+            {
+                top_ui_notify("YOU DIED", top_ui_theme_current()->warning, 180);
+                event_log_write(EVT_NPC, "event=player_death source=0x%08X",
+                                (unsigned)game_state()->last_damage_source);
+            }
+            if (death_frames >= DEATH_RESPAWN_FRAMES || respawn_now)
+            {
+                game_state_revive();
+                death_frames = 0;
+                player.pos[0] = scene->spawn[0];
+                player.pos[1] = scene->spawn[1];
+                player.pos[2] = scene->spawn[2];
+                player.vel[0] = 0.0f;
+                player.vel[1] = 0.0f;
+                player.vel[2] = 0.0f;
+                player.yaw = scene->spawn_yaw;
+                player.pitch = 0.0f;
+                settle_frames = 30;
+                top_ui_notify("RESPAWNED",
+                              top_ui_theme_current()->primary_bright, 120);
+                event_log_write(EVT_NPC, "event=player_respawn");
+            }
+        }
+        else
+        {
+            death_frames = 0;
+        }
         if (max_frames > 0 && frames >= max_frames) break;
+
+        /* Scripted input.  This has to run before the controller map below,
+         * otherwise the synthesised presses are never seen. */
 
         /* Context-sensitive controller map.  L/R are aim/fire; on the New 3DS
          * the C-stick looks and the D-pad becomes quick actions. */
@@ -1042,7 +2974,11 @@ int game_run(const char* scene_path, const char* game_path,
                 switch_dir = 1;
         }
 
-        if (!paused && (frames % 60) == 0)
+        /* The save command must be able to report a refusal while a
+         * conversation owns the pause; it no longer waits for unpause.
+         * Other modals keep the old behaviour and do not process save/load. */
+        if ((!paused || dialogue_active() || gameplay_dialogue_active()) &&
+            (frames % 60) == 0)
             process_save_command();
 
         if (damage_test && !paused && (frames % 180) == 0)
@@ -1054,30 +2990,60 @@ int game_run(const char* scene_path, const char* game_path,
                 top_ui_damage(10, angle, (frames % 360) == 0, false);
         }
 
-        if (auto_play)
-        {
-            if (auto_look)
-                held |= KEY_CSTICK_RIGHT;
-            else
-            {
-                held |= KEY_CPAD_UP;
-                if (auto_turn && (frames % 240) < 120)
-                    held |= KEY_CSTICK_RIGHT;
-            }
-            if ((frames % 120) == 0)
-                down |= KEY_A;
-        }
-
         unsigned long long now = os_ticks();
-        float dt = freq ? (float)((double)(now - last) / (double)freq) : 0.0f;
+        float dt_raw = freq ? (float)((double)(now - last) / (double)freq) : 0.0f;
         last = now;
-        if (dt > 0.25f) dt = 0.25f;
+        /* The clamp keeps the fixed-step accumulator and the per-frame updates
+         * sane after a stall.  It must not reach the perf sample: with it,
+         * every frame slower than 250 ms reported exactly 250.00 ms and
+         * 4.0 fps, which is 1/0.25 and not a measurement. */
+        float dt = dt_raw > 0.25f ? 0.25f : dt_raw;
+        /* World clock and periodic quest scripts stop while a modal reason is
+         * active.  Dialogue result scripts are driven by the confirmed reply,
+         * not by this tick, so they still run while the world is frozen. */
+        if (!paused)
+            gameplay_tick(dt);
+        u32 now_ms = freq ? (u32)((double)now * 1000.0 / (double)freq)
+                          : (u32)frames * 16u;
+        {
+            bool dlg_now = dialogue_active();
+            if (dlg_now && !s_dlg_metrics.active)
+                dialogue_metrics_begin(&s_dlg_metrics, now_ms);
+            if (dlg_now)
+            {
+                dialogue_metrics_frame(&s_dlg_metrics, dt_raw * 1000.0f);
+                dialogue_metrics_first_line(&s_dlg_metrics, now_ms);
+            }
+            else if (s_dlg_metrics.active)
+            {
+                DialogueMetricsReport report;
+                if (dialogue_metrics_end(&s_dlg_metrics, now_ms, &report))
+                {
+                    event_log_write(
+                        EVT_PERF,
+                        "event=dialogue_perf frames=%d avg_ms=%.2f "
+                        "p95_ms=%.2f p99_ms=%.2f worst_ms=%.2f "
+                        "open_to_first=%u open_to_hq=%u total_ms=%u "
+                        "hq_kb=%u hq_tris=%u hq_steps=%u",
+                        report.frames, report.avg_ms, report.p95_ms,
+                        report.p99_ms, report.worst_ms,
+                        report.first_line_ms ? report.first_line_ms -
+                                                    report.open_ms
+                                              : 0,
+                        report.hq_ms ? report.hq_ms - report.open_ms : 0,
+                        report.total_ms, report.hq_bytes / 1024u,
+                        report.hq_triangles, report.hq_steps);
+                }
+                event_log_memory("dialogue_end");
+            }
+        }
 
         float eye[3];
         char prompt[64] = {0};
         const G5mDoor* current_door = NULL;
         int current_body = -1;
         int current_npc = -1;
+        int current_corpse = -1;
 
         if (!paused)
         {
@@ -1114,14 +3080,19 @@ int game_run(const char* scene_path, const char* game_path,
                     const G5mScene* next_scene_data = NULL;
                     physics_save_state();
                     npc_collect_state();
-                    if (load_world(next_scene, next_game, asset_root, to_interior,
-                                   false, pending_pos, pending_yaw, &player,
-                                   &next_scene_data))
+                    if (load_world(target, next_scene, next_game, asset_root,
+                                   to_interior, false, pending_pos, pending_yaw,
+                                   &player, &next_scene_data))
                     {
                         scene = next_scene_data;
                         interior = to_interior;
                         door_cooldown = DOOR_COOLDOWN;
                         settle_frames = 30;
+                        if (quest_note_visit() > 0)
+                            top_ui_notify("OBJECTIVE COMPLETE",
+                                          top_ui_theme_current()->
+                                          primary_bright, 150);
+                        quest_sync();
                         plat_log("game: transition complete, resident %d\n",
                                  stream_resident_count());
                     }
@@ -1132,9 +3103,9 @@ int game_run(const char* scene_path, const char* game_path,
                                         "event=door_enter_failed target=%s",
                                         next_scene);
                         const G5mScene* prev_data = NULL;
-                        if (!load_world(prev_scene, prev_game, asset_root, interior,
-                                        false, prev_pos, prev_yaw, &player,
-                                        &prev_data))
+                        if (!load_world(target, prev_scene, prev_game,
+                                        asset_root, interior, false, prev_pos,
+                                        prev_yaw, &player, &prev_data))
                         {
                             plat_log("game: could not reload previous world\n");
                             break;
@@ -1210,6 +3181,11 @@ int game_run(const char* scene_path, const char* game_path,
                 physics_world_record_timing(&s_physics,
                                             (u32)(physics_ms * 1000.0f));
                 physics_world_record_projectiles(&s_physics, 0);
+                /* The metrics struct is a snapshot, not a live view: without
+                 * this the 300-frame log printed "bodies 0" for a world with
+                 * 51 bodies because only physics_world_add() updated the
+                 * created counter. */
+                physics_world_refresh_metrics(&s_physics);
             }
             if (steps == 4 && accum >= FIXED_DT)
                 accum = 0.0f;
@@ -1220,7 +3196,30 @@ int game_run(const char* scene_path, const char* game_path,
             }
             if (door_cooldown > 0) --door_cooldown;
 
-            npc_world_update(&s_npcs, dt, player.pos, player.yaw, false);
+            effects_update(dt);
+            audio_update(dt);
+            {
+                int attack_count = npc_world_update(&s_npcs, dt, player.pos,
+                                                    player.yaw, false, s_attacks,
+                                                    NPC_MAX);
+                int ai;
+                for (ai = 0; ai < attack_count; ++ai)
+                {
+                    const NpcAttackEvent* ev = &s_attacks[ai];
+                    int dmg = (int)(ev->damage + 0.5f);
+                    bool killed = game_state_damage_player(dmg, ev->form_id);
+                    float angle = atan2f(ev->from[1] - player.pos[1],
+                                         ev->from[0] - player.pos[0]);
+                    top_ui_damage(dmg, angle, false, false);
+                    event_log_write(EVT_NPC,
+                                    "event=npc_attack id=0x%08X name=%s "
+                                    "damage=%d hp=%d killed=%d",
+                                    (unsigned)ev->form_id, ev->name, dmg,
+                                    game_state()->hp, killed ? 1 : 0);
+                    if (killed)
+                        break;
+                }
+            }
 
             if (switch_dir != 0)
             {
@@ -1236,12 +3235,40 @@ int game_run(const char* scene_path, const char* game_path,
             {
                 combat_toggle_drawn(&s_combat);
                 inventory_runtime_sync_combat();
+                audio_play_named(combat_is_drawn(&s_combat) ? "pistol_equip"
+                                                            : "pistol_unequip",
+                                 AUDIO_BUS_SFX, 0.7f);
                 top_ui_notify(combat_is_drawn(&s_combat) ? "WEAPON READY"
                                                          : "WEAPON HOLSTERED",
                               top_ui_theme_current()->primary_bright, 90);
             }
 
             player_eye(&player, eye);
+            audio_set_listener(eye, player.yaw);
+            /* Footsteps: one per stride of horizontal travel while grounded.
+             * The stride is shorter when walking than when sprinting, so the
+             * cadence follows the movement instead of a fixed timer. */
+            {
+                static float step_accum;
+                static float step_last[2];
+                float sdx = player.pos[0] - step_last[0];
+                float sdy = player.pos[1] - step_last[1];
+                float moved = sqrtf(sdx * sdx + sdy * sdy);
+                step_last[0] = player.pos[0];
+                step_last[1] = player.pos[1];
+                if (player.grounded && moved > 0.01f && moved < 200.0f)
+                {
+                    step_accum += moved;
+                    if (step_accum >= (player.sprinting ? 56.0f : 40.0f))
+                    {
+                        step_accum = 0.0f;
+                        audio_play_named_3d("step_dirt", AUDIO_BUS_SFX,
+                                            player.pos, 0.55f);
+                    }
+                }
+                else if (!player.grounded)
+                    step_accum = 0.0f;
+            }
             float door_dist = 0.0f;
             const G5mDoor* door = NULL;
             if (door_cooldown == 0)
@@ -1269,9 +3296,28 @@ int game_run(const char* scene_path, const char* game_path,
                 door = NULL;
                 body = -1;
             }
+            /* A corpse is a separate target: the live ray skips dead actors,
+             * so a body on the ground would otherwise be unreachable. */
+            float corpse_dist = 0.0f;
+            int corpse = npc_raycast_corpse(&s_npcs, eye, player.yaw,
+                                            player.pitch, NPC_REACH,
+                                            &corpse_dist);
+            if (corpse >= 0 && door && corpse_dist >= door_dist)
+                corpse = -1;
+            if (corpse >= 0 && body >= 0 && corpse_dist >= body_dist)
+                corpse = -1;
+            if (corpse >= 0 && npc >= 0 && corpse_dist >= npc_dist)
+                corpse = -1;
+            if (corpse >= 0)
+            {
+                door = NULL;
+                body = -1;
+                npc = -1;
+            }
             current_npc = npc;
             current_body = body;
             current_door = door;
+            current_corpse = corpse;
 
             /* Physics grab/drop: a dedicated trigger so the interact key can
              * take items without silently latching them to the eye. */
@@ -1347,6 +3393,9 @@ int game_run(const char* scene_path, const char* game_path,
                         resolve_shot(&shots[i], "weapon");
                     if (count > 0)
                     {
+                        effects_muzzle(eye, shots[0].direction);
+                        audio_play_named_3d("pistol_fire", AUDIO_BUS_SFX, eye,
+                                            1.0f);
                         player.pitch += shots[0].recoil;
                         if (player.pitch > 1.4835f) player.pitch = 1.4835f;
                         inventory_runtime_sync_combat();
@@ -1359,8 +3408,11 @@ int game_run(const char* scene_path, const char* game_path,
                     if (trigger_pressed && count == 0 &&
                         !combat_is_reloading(&s_combat) &&
                         s_combat.clip == 0 && s_combat.reserve > 0)
+                    {
+                        audio_play_named("pistol_dry", AUDIO_BUS_SFX, 0.8f);
                         top_ui_notify("RELOAD", top_ui_theme_current()->warning,
                                       60);
+                    }
                 }
                 if (melee_pressed && !melee_attack)
                 {
@@ -1399,6 +3451,11 @@ int game_run(const char* scene_path, const char* game_path,
                     game_state_world_set(&ref);
                     update_top_markers(scene, &s_npcs);
                     game_state_note_door();
+                    if (quest_note_door() > 0)
+                        top_ui_notify("OBJECTIVE COMPLETE",
+                                      top_ui_theme_current()->primary_bright,
+                                      150);
+                    quest_sync();
                     plat_log("game: activate door 0x%08X -> %.1f %.1f %.1f yaw %.3f\n",
                              (unsigned)door->form_id, pending_pos[0],
                              pending_pos[1], pending_pos[2], pending_yaw);
@@ -1469,12 +3526,50 @@ int game_run(const char* scene_path, const char* game_path,
                                                 (unsigned)def->base_form_id,
                                                 def->name,
                                                 (unsigned)def->category);
+                                if (quest_note_items(1) > 0)
+                                    top_ui_notify("OBJECTIVE COMPLETE",
+                                                  top_ui_theme_current()->
+                                                  primary_bright, 150);
+                                quest_sync();
                                 current_body = -1;
                                 body = -1;
                             }
                         }
-                        else if (pi.can_activate)
-                            physics_interaction_activate(&s_physics, body);
+                        else if (pi.can_activate && pb)
+                        {
+                            /* An activator that cannot be carried is a
+                             * container: loot it instead of only poking it. */
+                            LootContainer* lc = loot_create(pb->form_id,
+                                                            pb->base_form_id,
+                                                            0);
+                            bool taken = loot_already_taken(pb->form_id);
+                            if (lc && !taken && !loot_empty(lc))
+                            {
+                                int n = loot_take_all(lc);
+                                char text[96];
+                                snprintf(text, sizeof text, "LOOTED %d", n);
+                                top_ui_notify(text,
+                                              top_ui_theme_current()->
+                                              primary_bright, 120);
+                                pipboy_notify(text,
+                                              pipboy_theme_current()->
+                                              primary_bright, 120);
+                                loot_mark_taken(pb->form_id,
+                                                game_state()->cell_id);
+                                event_log_write(EVT_PHYSICS,
+                                                "event=loot_container "
+                                                "id=0x%08X stacks=%d",
+                                                (unsigned)pb->form_id, n);
+                                inventory_runtime_sync_combat();
+                                if (quest_note_items(n) > 0)
+                                    top_ui_notify("OBJECTIVE COMPLETE",
+                                                  top_ui_theme_current()->
+                                                  primary_bright, 150);
+                                quest_sync();
+                            }
+                            else
+                                physics_interaction_activate(&s_physics, body);
+                        }
                         else if (pi.can_push)
                             physics_interaction_push(&s_physics, body, dir,
                                                      PHYSICS_PUSH_IMPULSE);
@@ -1482,6 +3577,45 @@ int game_run(const char* scene_path, const char* game_path,
                     if (def)
                         snprintf(prompt, sizeof prompt, "%s",
                                  pi.can_pickup ? def->name : pi.label);
+                }
+            }
+
+            if (corpse >= 0)
+            {
+                const Npc* body_npc = npc_world_at(&s_npcs, corpse);
+                if (body_npc)
+                {
+                    LootContainer* lc = loot_create(body_npc->form_id,
+                                                    body_npc->base_form_id,
+                                                    LOOT_FLAG_CORPSE);
+                    bool taken = loot_already_taken(body_npc->form_id);
+                    bool has_loot = !taken && lc && !loot_empty(lc);
+                    snprintf(prompt, sizeof prompt, "%s",
+                             has_loot ? "A: loot" : "EMPTY");
+                    if (has_loot && (down & KEY_A))
+                    {
+                        int n = loot_take_all(lc);
+                        char text[96];
+                        snprintf(text, sizeof text, "LOOTED %d", n);
+                        top_ui_notify(text,
+                                      top_ui_theme_current()->primary_bright,
+                                      120);
+                        pipboy_notify(text,
+                                      pipboy_theme_current()->primary_bright,
+                                      120);
+                        loot_mark_taken(body_npc->form_id,
+                                        game_state()->cell_id);
+                        event_log_write(EVT_NPC,
+                                        "event=loot_corpse id=0x%08X "
+                                        "stacks=%d",
+                                        (unsigned)body_npc->form_id, n);
+                        inventory_runtime_sync_combat();
+                        if (quest_note_items(n) > 0)
+                            top_ui_notify("OBJECTIVE COMPLETE",
+                                          top_ui_theme_current()->
+                                          primary_bright, 150);
+                        quest_sync();
+                    }
                 }
             }
 
@@ -1494,19 +3628,46 @@ int game_run(const char* scene_path, const char* game_path,
                              "A: talk  R/ZR: attack");
                     if (down & KEY_A)
                     {
-                        char line[64];
-                        char text[96];
-                        if (npc_talk(&s_npcs, npc, line, sizeof line))
+                        DialogueActor actor;
+                        memset(&actor, 0, sizeof actor);
+                        actor.name = info.name;
+                        actor.form_id = info.form_id;
                         {
-                            snprintf(text, sizeof text, "%s: %s", info.name,
-                                     line);
-                            top_ui_notify(text,
-                                          top_ui_theme_current()->primary_bright,
-                                          150);
+                            const Npc* talker = npc_world_at(&s_npcs, npc);
+                            actor.base_form_id = talker ? talker->base_form_id
+                                                        : 0;
+                        }
+                        actor.hostile = info.hostile;
+                        actor.dead = info.dead;
+                        actor.trader = info.trader;
+                        actor.guard = info.guard;
+                        actor.friendly = info.friendly;
+                        actor.health = (int)(info.health + 0.5f);
+                        actor.max_health = (int)(info.max_health + 0.5f);
+                        actor.caps = game_state()->caps;
+                        if (dialogue_open(&actor))
+                        {
+                            dialogue_npc = npc;
+                            detail_request(npc_world_at(&s_npcs, npc));
+                            game_push_pause(PIPBOY_PAUSE_DIALOGUE);
                             event_log_write(EVT_NPC,
-                                            "event=npc_talk id=0x%08X name=%s",
+                                            "event=dialogue_open id=0x%08X "
+                                            "name=%s hostile=%d trader=%d "
+                                            "guard=%d",
                                             (unsigned)info.form_id,
-                                            info.name);
+                                            info.name, info.hostile ? 1 : 0,
+                                            info.trader ? 1 : 0,
+                                            info.guard ? 1 : 0);
+                            {
+                                const Npc* talker = npc_world_at(&s_npcs, npc);
+                                if (quest_note_talk(talker
+                                                    ? talker->base_form_id
+                                                    : 0) > 0)
+                                    top_ui_notify("OBJECTIVE COMPLETE",
+                                                  top_ui_theme_current()->
+                                                  primary_bright, 150);
+                                quest_sync();
+                            }
                         }
                     }
                 }
@@ -1555,6 +3716,21 @@ int game_run(const char* scene_path, const char* game_path,
                                                SAVE_REF_UNLOCKED);
                 snprintf(interaction.label, sizeof interaction.label, "DOOR");
                 snprintf(interaction.action, sizeof interaction.action, "OPEN");
+            }
+            else if (current_corpse >= 0)
+            {
+                const Npc* body_npc = npc_world_at(&s_npcs, current_corpse);
+                if (body_npc)
+                {
+                    const LootContainer* lc = loot_find(body_npc->form_id);
+                    interaction.kind = TOP_INTERACT_CONTAINER;
+                    interaction.reference_id = body_npc->form_id;
+                    interaction.available = true;
+                    snprintf(interaction.label, sizeof interaction.label, "%s",
+                             body_npc->name);
+                    snprintf(interaction.action, sizeof interaction.action,
+                             "%s", (lc && !loot_empty(lc)) ? "LOOT" : "EMPTY");
+                }
             }
             else if (current_npc >= 0)
             {
@@ -1632,13 +3808,47 @@ int game_run(const char* scene_path, const char* game_path,
         top_ui_set_debug(pipboy_debug_hud());
         game_state_check_warnings((u32)frames);
 
-        float yaw_deg = player.yaw * (180.0f / 3.14159265f);
-        float pitch_deg = player.pitch * (180.0f / 3.14159265f);
+        float cam_yaw = player.yaw;
+        float cam_pitch = player.pitch;
+        /* The conversation camera changes the render pose only; physics and
+         * the player's saved transform keep their values. */
+        area_dialogue_camera(eye, &cam_yaw, &cam_pitch, dialogue_npc, dt);
+        float yaw_deg = cam_yaw * (180.0f / 3.14159265f);
+        float pitch_deg = cam_pitch * (180.0f / 3.14159265f);
+        /* Everything the frame needs from the CPU -- character culling, posing,
+         * skinning and vertex upload, then the world camera, occlusion pass and
+         * per-mesh cull/sort -- runs here, before the frame opens, so it
+         * overlaps the previous frame's GPU work instead of extending this one.
+         * Only the draw commands are left for inside the frame. */
+        unsigned long long prepare_start = os_ticks();
+        f3m_frame_buffers_begin();
+        prepare_characters(eye, cam_yaw, cam_pitch, dt, now_ms);
+        if (s_physics_ready)
+            prop_render_prepare(&s_physics);
+        stream_prepare(eye, yaw_deg, pitch_deg);
+        float prepare_ms = freq
+            ? (float)((double)(os_ticks() - prepare_start) * 1000.0 /
+                      (double)freq)
+            : -1.0f;
         unsigned long long draw_start = os_ticks();
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        unsigned long long submit_start = 0;
+        unsigned long long submit_end = 0;
+        /* Flags 0, not SYNCDRAW: SYNCDRAW calls C3D_FrameSync() first, which
+         * waits for the GPU to finish *rendering* the previous frame, so the
+         * whole cpu_submit_ms is paid on top of gpu_ms.  Without it citro3d
+         * only waits for a command buffer to come free, which lets the CPU
+         * build this frame while the previous one is still on the GPU.  Safe
+         * because every buffer the CPU rewrites per frame is double buffered
+         * (render_f3m.c select_frame_buffers).  C3D_FRAME_NONBLOCK is not the
+         * flag for this: it returns false instead of waiting, and the caller
+         * would have to skip the frame.  The loading and transition screens
+         * stay on SYNCDRAW -- they are not frame-rate critical. */
+        C3D_FrameBegin(0);
         C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x1A1A24FF, 0);
         C3D_FrameDrawOn(target);
+        submit_start = os_ticks();
         f3m_gpu_begin_frame();
+        f3m_lighting_interior(interior);
         if (!interior)
         {
             f3m_draw_sky(eye, yaw_deg, pitch_deg, 60000.0f);
@@ -1646,16 +3856,53 @@ int game_run(const char* scene_path, const char* game_path,
         }
         else
             f3m_fog_end();
-        stream_draw(target, eye, yaw_deg, pitch_deg);
+        unsigned long long world_start = os_ticks();
+        stream_submit(eye, yaw_deg, pitch_deg);
+        if (s_physics_ready)
+            prop_render_draw(&s_physics, eye, 20000.0f);
+        unsigned long long world_end = os_ticks();
         if (!interior) f3m_fog_end();
+        /* Effects and actors share one batched billboard pass. */
+        build_billboards();
+        if (s_billboard_count > 0)
+            f3m_draw_billboards(s_billboards, s_billboard_count);
+        unsigned long long actors_start = os_ticks();
+        submit_characters();
+        unsigned long long actors_end = os_ticks();
+        /* Death vignette: a translucent red wash over the world, under the
+         * HUD so the "YOU DIED" notification stays readable. */
+        if (game_state_player_dead())
+        {
+            f3m_ui_begin();
+            f3m_ui_quad(-1.0f, -1.0f, 1.0f, 1.0f, 0x8B000060u);
+            f3m_ui_end();
+        }
         /* Debug overlay: awake bodies only, so a settled cell costs nothing. */
         if (s_physics_ready && pipboy_debug_hud())
             physics_debug_draw(&s_physics, physics_debug_box, NULL, true);
+        unsigned long long hud_start = os_ticks();
         if (!skip_topui)
             top_ui_draw();
+        unsigned long long hud_end = os_ticks();
+        submit_end = os_ticks();
         C3D_FrameEnd(0);
         if (!skip_pipboy)
-            pipboy_draw();
+        {
+            if (dialogue_active())
+            {
+                u8* fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+                if (fb)
+                {
+                    dialogue_draw(fb);
+                    gfxFlushBuffers();
+                    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+                }
+                /* The Pip-Boy is not on screen, so its cached key is stale. */
+                pipboy_invalidate();
+            }
+            else
+                pipboy_draw();
+        }
         ++frames;
         {
             /* One sample per frame for the unified report. */
@@ -1664,12 +3911,32 @@ int game_run(const char* scene_path, const char* game_path,
             const PipBoyMetrics* pm = pipboy_metrics();
             const TopUiMetrics* tm = top_ui_metrics();
             memset(&sample, 0, sizeof sample);
-            sample.frame_ms = dt * 1000.0f;
+            sample.frame_ms = dt_raw * 1000.0f;
             sample.update_ms = -1.0f;
             sample.draw_ms = freq
                 ? (float)((double)(os_ticks() - draw_start) * 1000.0 /
                           (double)freq)
                 : -1.0f;
+            sample.submit_ms = (freq && submit_end >= submit_start)
+                ? (float)((double)(submit_end - submit_start) * 1000.0 /
+                          (double)freq)
+                : -1.0f;
+            sample.world_ms = (freq && world_end >= world_start)
+                ? (float)((double)(world_end - world_start) * 1000.0 /
+                          (double)freq)
+                : -1.0f;
+            sample.actors_ms = (freq && actors_end >= actors_start)
+                ? (float)((double)(actors_end - actors_start) * 1000.0 /
+                          (double)freq)
+                : -1.0f;
+            sample.hud_ms = (freq && hud_end >= hud_start)
+                ? (float)((double)(hud_end - hud_start) * 1000.0 /
+                          (double)freq)
+                : -1.0f;
+            sample.prepare_ms = prepare_ms;
+            sample.characters = s_char_drawn;
+            sample.char_verts = s_char_verts;
+            sample.char_skinned = s_char_skinned;
             sample.gpu_ms = C3D_GetDrawingTime();
             sample.gpu_proc_ms = C3D_GetProcessingTime();
             sample.physics_ms = physics_ms;
@@ -1679,8 +3946,12 @@ int game_run(const char* scene_path, const char* game_path,
                                         1000.0);
             sample.draws = fs->draws;
             sample.triangles = fs->triangles;
+            sample.world_triangles = fs->world_triangles;
+            sample.fallback = fs->fallback;
             sample.meshes = fs->meshes;
             sample.culled = fs->culled;
+            sample.occl_culled = fs->occl_culled;
+            sample.occl_tris = fs->occl_tris;
             sample.state_changes = fs->state_changes;
             sample.state_changes_unsorted = fs->state_changes_unsorted;
             sample.tev_updates = fs->tev_updates;
@@ -1691,8 +3962,8 @@ int game_run(const char* scene_path, const char* game_path,
             perf_report_frame(&perf, &sample);
         }
 
-        if (dt > 0.0f)
-            fps = fps * 0.9f + (1.0f / dt) * 0.1f;
+        if (dt_raw > 0.0f)
+            fps = fps * 0.9f + (1.0f / dt_raw) * 0.1f;
         if ((frames % 60) == 0)
         {
             EventFrameStats st;
@@ -1703,13 +3974,15 @@ int game_run(const char* scene_path, const char* game_path,
             size_t tex_vram = 0, tex_linear = 0;
             memset(&st, 0, sizeof st);
             st.fps = fps;
-            st.update_ms = dt * 1000.0f;
+            st.update_ms = dt_raw * 1000.0f;
             st.draw_ms = -1.0f;
             st.gpu_ms = -1.0f;
             st.draws = fs->draws;
             st.triangles = fs->triangles;
             st.meshes = fs->meshes;
             st.culled = fs->culled;
+            st.occl_culled = fs->occl_culled;
+            st.occl_tris = fs->occl_tris;
             st.resident_cells = stream_resident_count();
             st.resident_lod = 0;
             st.textures = f3m_texture_cache_count();
@@ -1725,6 +3998,18 @@ int game_run(const char* scene_path, const char* game_path,
                             f3m_texture_cache_count(),
                             (unsigned)tex_vram, (unsigned)tex_linear,
                             f3m_deferred_free_count());
+            {
+                AudioStats as;
+                audio_stats(&as);
+                event_log_write(EVT_MEM,
+                                "event=audio voices=%u peak=%u clips=%u "
+                                "clip_bytes=%u streams=%u dsp_load=%.3f "
+                                "dsp_max=%.3f late=%u underruns=%u caps=0x%08X",
+                                as.voices_used, as.voices_peak, as.clips,
+                                as.clip_bytes, as.streams,
+                                (double)as.dsp_load, (double)as.dsp_load_max,
+                                as.late_frames, as.underruns, as.caps);
+            }
         }
         if ((frames % 60) == 0)
             hud_update(player.pos, player.yaw * (180.0f / 3.14159265f),
@@ -1748,11 +4033,20 @@ int game_run(const char* scene_path, const char* game_path,
                 plat_log("physics: %s\n", line);
             }
             plat_log("pipboy: tab %d mode %d paused %d update %lu us draw %lu us "
-                     "glyphs %lu rects %lu notify %lu\n",
+                     "glyphs %lu rects %lu notify %lu redraws %lu "
+                     "last_redraw %lu us raster %lu us last_raster %lu us "
+                     "forced %lu key %lu due %lu\n",
                      m->tab, m->mode, game_is_paused() ? 1 : 0,
                      (unsigned long)m->update_us, (unsigned long)m->draw_us,
                      (unsigned long)m->text_glyphs, (unsigned long)m->draw_rects,
-                     (unsigned long)m->notifications);
+                     (unsigned long)m->notifications,
+                     (unsigned long)m->redraws,
+                     (unsigned long)m->last_redraw_us,
+                     (unsigned long)m->raster_us,
+                     (unsigned long)m->last_raster_us,
+                     (unsigned long)m->redraw_forced,
+                     (unsigned long)m->redraw_key,
+                     (unsigned long)m->redraw_due);
             {
                 const TopUiMetrics* tm = top_ui_metrics();
                 plat_log("topui: overlay %d update %lu us draw %lu us "
@@ -1806,7 +4100,7 @@ int game_run(const char* scene_path, const char* game_path,
                 perf_report_memory(&perf, &mem);
                 if (perf_report_window(&perf, &win))
                 {
-                    char line[768];
+                    char line[PERF_REPORT_LINE_MAX];
                     if (perf_report_format(&perf, &win, line, sizeof line) > 0)
                     {
                         plat_log("%s\n", line);
@@ -1828,9 +4122,11 @@ int game_run(const char* scene_path, const char* game_path,
             event_log_write(EVT_PERF, "%s", line);
         }
     }
+    audio_exit();
     top_ui_shutdown();
     pipboy_shutdown();
     physics_save_state();
+    prop_render_shutdown();
     physics_world_shutdown(&s_physics);
     s_physics_ready = false;
     stream_free();

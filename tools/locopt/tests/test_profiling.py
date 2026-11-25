@@ -15,9 +15,37 @@ class SnapshotTests(unittest.TestCase):
         snapshot = profiling_mod.synthetic_snapshot()
         result = profiling_mod.validate_snapshot(snapshot)
         self.assertEqual(result["status"], "passed", result["errors"])
-        self.assertEqual(snapshot["identity"]["source"], "hardware-offline")
-        self.assertTrue(profiling_mod.acceptance_eligible(snapshot)["eligible"])
+        self.assertEqual(snapshot["identity"]["source"], "fixture")
+        self.assertTrue(snapshot["identity"]["synthetic"])
+        self.assertFalse(profiling_mod.acceptance_eligible(snapshot)["eligible"])
         self.assertEqual(len(snapshot["snapshot_sha256"]), 64)
+
+    def test_synthetic_marker_blocks_hardware_labelled_fixture(self):
+        snapshot = profiling_mod.synthetic_snapshot(
+            source="hardware-offline")
+        result = profiling_mod.acceptance_eligible(snapshot)
+        self.assertFalse(result["eligible"])
+        self.assertTrue(any("synthetic" in reason for reason in result["reasons"]))
+
+    def test_zero_free_memory_blocks_acceptance(self):
+        snapshot = profiling_mod.synthetic_snapshot()
+        snapshot["identity"].pop("synthetic", None)
+        snapshot["measured"]["linear_free"] = 0
+        snapshot["measured"]["vram_free"] = 0
+        result = profiling_mod.acceptance_eligible(snapshot)
+        self.assertFalse(result["eligible"])
+        self.assertTrue(any("linear_free" in reason for reason in result["reasons"]))
+        self.assertTrue(any("vram_free" in reason for reason in result["reasons"]))
+
+    def test_missing_free_memory_blocks_acceptance(self):
+        snapshot = profiling_mod.synthetic_snapshot()
+        snapshot["identity"].pop("synthetic", None)
+        snapshot["measured"].pop("linear_free")
+        snapshot["measured"].pop("vram_free")
+        result = profiling_mod.acceptance_eligible(snapshot)
+        self.assertFalse(result["eligible"])
+        self.assertTrue(any("not measured" in reason
+                            for reason in result["reasons"]))
 
     def test_missing_identity_rejected(self):
         snapshot = profiling_mod.synthetic_snapshot()
@@ -127,7 +155,7 @@ class StoreTests(unittest.TestCase):
 
     def test_snapshot_lookup(self):
         result = self.store.import_snapshot(
-            profiling_mod.synthetic_snapshot())
+            profiling_mod.synthetic_snapshot(source="hardware-offline"))
         loaded = self.store.snapshot(result["sha256"])
         self.assertEqual(loaded["identity"]["source"], "hardware-offline")
 

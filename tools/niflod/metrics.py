@@ -69,6 +69,98 @@ def mesh_metrics(mesh) -> dict:
     }
 
 
+def _triangle_areas(positions, triangles):
+    tri = np.asarray(triangles, dtype=np.int64)
+    if tri.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    p = np.asarray(positions, dtype=np.float64)[tri]
+    cross = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    return 0.5 * np.linalg.norm(cross, axis=1)
+
+
+def _uv_areas(uvs, triangles):
+    tri = np.asarray(triangles, dtype=np.int64)
+    if tri.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    uv = np.asarray(uvs, dtype=np.float64)[tri][:, :, :2]
+    a = uv[:, 1] - uv[:, 0]
+    b = uv[:, 2] - uv[:, 0]
+    return 0.5 * np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+
+
+def _mesh_uv_density(mesh) -> float | None:
+    """UV area per world-space area for one mesh, or None when unmeasurable."""
+    if mesh.uvs is None or mesh.triangles.size == 0:
+        return None
+    world = _triangle_areas(mesh.positions, mesh.triangles)
+    uv = _uv_areas(mesh.uvs, mesh.triangles)
+    world_area = float(world.sum())
+    if world_area <= 1e-12:
+        return None
+    return float(uv.sum()) / world_area
+
+
+def uv_distortion(original: Model, optimized: Model) -> dict:
+    """Compare UV texel density before and after simplification.
+
+    A UV seam count is not a texture-mapping error.  The previous ``uv_error``
+    metric only counted new seams, so uniformly scaling every UV by 100 still
+    reported zero error.  Density (UV area / world area) is invariant under
+    translation, rotation and mirroring, but changes immediately when a UV
+    mapping is stretched or scaled.  The value is the absolute log ratio so
+    both compression and expansion are errors; the allowed limit is small.
+    """
+    before_meshes = {}
+    for index, mesh in enumerate(original.meshes):
+        density = _mesh_uv_density(mesh)
+        if density is not None:
+            before_meshes[f"{index}:{mesh.name or mesh.node_path}"] = density
+    after_meshes = {}
+    for index, mesh in enumerate(optimized.meshes):
+        density = _mesh_uv_density(mesh)
+        if density is not None:
+            after_meshes[f"{index}:{mesh.name or mesh.node_path}"] = density
+
+    if not before_meshes and not after_meshes:
+        return {"uv_error": 0.0, "uv_measured": False,
+                "uv_density_before": None, "uv_density_after": None,
+                "uv_error_max": 0.0}
+    if not before_meshes or not after_meshes:
+        # UVs existed on one side only: this is a real mapping regression.
+        return {"uv_error": 1.0, "uv_measured": True,
+                "uv_density_before": sum(before_meshes.values()) or None,
+                "uv_density_after": sum(after_meshes.values()) or None,
+                "uv_error_max": 1.0}
+
+    def aggregate(values: dict[str, float]) -> float:
+        return float(sum(values.values()))
+
+    before = aggregate(before_meshes)
+    after = aggregate(after_meshes)
+    if before <= 1e-12:
+        return {"uv_error": 0.0, "uv_measured": False,
+                "uv_density_before": before, "uv_density_after": after,
+                "uv_error_max": 0.0}
+    if after <= 1e-12:
+        return {"uv_error": 1.0, "uv_measured": True,
+                "uv_density_before": before, "uv_density_after": after,
+                "uv_error_max": 1.0}
+    error = abs(math.log(after / before))
+    per_mesh = []
+    for name in sorted(set(before_meshes) & set(after_meshes)):
+        old = before_meshes[name]
+        new = after_meshes[name]
+        if old > 1e-12 and new > 1e-12:
+            per_mesh.append(abs(math.log(new / old)))
+    return {
+        "uv_error": float(error),
+        "uv_measured": True,
+        "uv_density_before": before,
+        "uv_density_after": after,
+        "uv_error_max": float(max(per_mesh) if per_mesh else error),
+    }
+
+
 def bbox_error(original: Model, optimized: Model) -> float:
     alo, ahi = original.bounds()
     blo, bhi = optimized.bounds()
@@ -173,6 +265,7 @@ def metrics_report(original: Model, optimized: Model,
     optimized_seams = sum(x["uv_seam_edges"] for x in mesh_metrics_list["after"])
     new_seams = max(0, optimized_seams - original_seams)
     mats = material_report(original, optimized)
+    uv = uv_distortion(original, optimized)
     return {
         "triangles_before": before,
         "triangles_after": after,
@@ -190,7 +283,9 @@ def metrics_report(original: Model, optimized: Model,
         "uv_seams_before": original_seams,
         "uv_seams_after": optimized_seams,
         "new_uv_seams": new_seams,
-        "uv_error": float(new_seams / max(original_seams, 1)),
+        # UV distortion is measured from texel density; new seam count is kept
+        # as a separate diagnostic and is not called an error.
+        **uv,
         "bounding_box_error": bbox_error(original, optimized),
         "draw_calls_estimate": estimate_draw_calls(optimized),
         "material_report": mats,

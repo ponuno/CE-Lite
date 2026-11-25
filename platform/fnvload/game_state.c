@@ -192,6 +192,47 @@ void game_state_tick(float dt)
     }
 }
 
+/* ---- player vitals ------------------------------------------------------- */
+
+bool game_state_damage_player(int amount, u32 source_form_id)
+{
+    if (amount <= 0 || s_state.dead)
+        return false;
+    s_state.last_damage_source = source_form_id;
+    s_state.hp -= amount;
+    if (s_state.hp > 0)
+    {
+        game_state_emit(GAME_STATE_EVENT_PLAYER, NULL);
+        return false;
+    }
+    s_state.hp = 0;
+    s_state.dead = true;
+    game_state_emit(GAME_STATE_EVENT_PLAYER, NULL);
+    return true;
+}
+
+void game_state_heal_player(int amount)
+{
+    if (amount <= 0 || s_state.dead)
+        return;
+    s_state.hp += amount;
+    if (s_state.hp > s_state.max_hp)
+        s_state.hp = s_state.max_hp;
+    game_state_emit(GAME_STATE_EVENT_PLAYER, NULL);
+}
+
+bool game_state_player_dead(void)
+{
+    return s_state.dead;
+}
+
+void game_state_revive(void)
+{
+    s_state.dead = false;
+    s_state.hp = s_state.max_hp;
+    game_state_emit(GAME_STATE_EVENT_PLAYER, NULL);
+}
+
 u64 game_state_seconds(void)
 {
     u64 seconds = (u64)s_state.game_day * 86400u;
@@ -444,6 +485,11 @@ void game_state_player_from_save(GameState* state, const SavePlayerState* in)
     state->placeholder = (in->flags & SAVE_PLAYER_FLAG_PLACEHOLDER) != 0;
     state->crouched = (in->flags & SAVE_PLAYER_FLAG_CROUCHED) != 0;
     state->running = (in->flags & SAVE_PLAYER_FLAG_RUNNING) != 0;
+    /* Death is not persisted: a load always starts alive, and a save written
+     * at 0 HP comes back at 1 so the player is not stuck in a death loop. */
+    state->dead = false;
+    if (state->hp <= 0)
+        state->hp = 1;
     state->player_flags = in->flags;
     state->status_effect_count = in->effect_count > SAVE_MAX_STATUS_EFFECTS ?
                                  SAVE_MAX_STATUS_EFFECTS : (int)in->effect_count;
@@ -814,6 +860,15 @@ bool game_state_npc_set(const SaveNpcState* npc)
 }
 
 const SaveNpcState* game_state_npc_find(u32 form_id)
+{
+    int i;
+    for (i = 0; i < s_state.npc_count; ++i)
+        if (s_state.npcs[i].form_id == form_id)
+            return &s_state.npcs[i];
+    return NULL;
+}
+
+SaveNpcState* game_state_npc_mutable(u32 form_id)
 {
     int i;
     for (i = 0; i < s_state.npc_count; ++i)

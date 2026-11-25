@@ -32,7 +32,7 @@
   "validation": {
     "max_silhouette_error": 0.04,
     "max_normal_error": 0.1,
-    "max_uv_error": 0.001,
+    "max_uv_error": 0.05,
     "max_material_changes": 0,
     "max_bbox_error": 0.008,
     "max_hole_edges": 0

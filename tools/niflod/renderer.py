@@ -198,13 +198,28 @@ def _tri_shade(mesh, ti, bary, uvs, normals, colors, material, texture):
                           axis=1)
 
 
-def render(model: Model, view: str = "three_quarter", size: int = 512,
-           mode: str = "shaded", textures: TextureProvider | None = None,
-           background=(0.10, 0.11, 0.13, 1.0), view_spec: dict | None = None):
-    """Render one view. Returns dict with rgba/depth/coverage/normals."""
+def camera_for(model: Model, view: str = "three_quarter", size: int = 512,
+               view_spec: dict | None = None) -> dict:
+    """Build a camera for ``model`` so a caller can reuse it for comparisons."""
     if view not in VIEWS and view_spec is None:
         raise ValueError(f"unknown view {view!r}")
-    camera = _camera(model, view, size, spec=view_spec)
+    return _camera(model, view, size, spec=view_spec)
+
+
+def render(model: Model, view: str = "three_quarter", size: int = 512,
+           mode: str = "shaded", textures: TextureProvider | None = None,
+           background=(0.10, 0.11, 0.13, 1.0), view_spec: dict | None = None,
+           camera: dict | None = None):
+    """Render one view. Returns dict with rgba/depth/coverage/normals.
+
+    ``camera`` pins the exact camera of another render.  Before/after previews
+    must pass the same camera; auto-fitting each variant independently moves
+    the frame and invalidates visual comparison.
+    """
+    if view not in VIEWS and view_spec is None:
+        raise ValueError(f"unknown view {view!r}")
+    if camera is None:
+        camera = _camera(model, view, size, spec=view_spec)
     image = np.empty((size, size, 4), dtype=np.float32)
     image[:] = np.asarray(background, dtype=np.float32)
     depth = np.full((size, size), np.inf, dtype=np.float32)
@@ -459,11 +474,13 @@ def contact_sheet(paths: list[str], labels: list[str], out_path: str,
 
 def render_views(model: Model, out_dir: str, views=DEFAULT_VIEWS,
                  size: int = 384, mode: str = "shaded",
-                 textures: TextureProvider | None = None) -> dict:
+                 textures: TextureProvider | None = None,
+                 cameras: dict | None = None) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     result = {}
     for view in views:
-        res = render(model, view, size=size, mode=mode, textures=textures)
+        res = render(model, view, size=size, mode=mode, textures=textures,
+                     camera=(cameras or {}).get(view))
         path = os.path.join(out_dir, f"{view}_{mode}.png")
         save_png(res, path)
         result[view] = {"path": path, "coverage": res["coverage"],

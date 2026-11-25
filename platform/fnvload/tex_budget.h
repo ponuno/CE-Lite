@@ -24,7 +24,10 @@
 extern "C" {
 #endif
 
-#define TEX_BUDGET_MAX_ENTRIES 256
+/* Matches F3M_TEX_CACHE_MAX in render_f3m.c.  The cache can hold more entries
+ * than the old 256-entry ceiling; keeping the budget table smaller silently
+ * dropped accounting for entries past it (budget_id == -1). */
+#define TEX_BUDGET_MAX_ENTRIES 768
 
 /* Priority classes.  Higher survives longer. */
 #define TEX_PRIORITY_LOW      0

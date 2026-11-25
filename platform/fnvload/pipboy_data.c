@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "pipboy_data.h"
+#include "quest.h"
 
 static PipBoyQuest s_quests[PIPBOY_QUEST_MAX];
 static int s_quest_count;
@@ -21,41 +22,9 @@ static int s_visited_count;
 static int s_doors;
 static float s_distance;
 
-static void add_quest(u32 id, const char* title, const char* location,
-                      const char* const* objectives, const bool* done, int n)
-{
-    PipBoyQuest* q;
-    int i;
-    if (s_quest_count >= PIPBOY_QUEST_MAX)
-        return;
-    q = &s_quests[s_quest_count++];
-    memset(q, 0, sizeof *q);
-    q->id = id;
-    q->title = title;
-    q->location = location;
-    q->active = true;
-    q->objective_count = n > PIPBOY_OBJECTIVE_MAX ? PIPBOY_OBJECTIVE_MAX : n;
-    for (i = 0; i < q->objective_count; ++i)
-    {
-        q->objectives[i].text = objectives[i];
-        q->objectives[i].done = done[i];
-    }
-}
-
 void pipboy_data_reset(void)
 {
-    static const char* const q1[] = {
-        "REACH THE MARKER", "RECOVER THE PACKAGE", "RETURN TO CAMP"
-    };
-    static const bool q1_done[] = { true, false, false };
-    static const char* const q2[] = {
-        "FIND THE SUPPLY CACHE", "CLEAR THE ROAD"
-    };
-    static const bool q2_done[] = { false, false };
-    static const char* const q3[] = {
-        "TALK TO THE TRADER"
-    };
-    static const bool q3_done[] = { false };
+    int i, j;
     memset(s_quests, 0, sizeof s_quests);
     s_quest_count = 0;
     memset(s_logs, 0, sizeof s_logs);
@@ -66,9 +35,28 @@ void pipboy_data_reset(void)
     s_visited_count = 0;
     s_doors = 0;
     s_distance = 0.0f;
-    add_quest(1, "SIGNAL LOST", "GOODSPRINGS", q1, q1_done, 3);
-    add_quest(2, "SUPPLY RUN", "HIGHWAY 95", q2, q2_done, 2);
-    add_quest(3, "FIRST STEPS", "GOODSPRINGS", q3, q3_done, 1);
+    /* The quest engine owns the state; this tab only renders it.  The strings
+     * point into the engine's static storage, so they stay valid. */
+    for (i = 0; i < quest_count() && s_quest_count < PIPBOY_QUEST_MAX; ++i)
+    {
+        const Quest* q = quest_at(i);
+        PipBoyQuest* out;
+        if (!q)
+            continue;
+        out = &s_quests[s_quest_count++];
+        memset(out, 0, sizeof *out);
+        out->id = q->form_id;
+        out->title = q->title;
+        out->location = q->location;
+        out->active = !q->complete;
+        out->objective_count = q->objective_count > PIPBOY_OBJECTIVE_MAX
+                             ? PIPBOY_OBJECTIVE_MAX : q->objective_count;
+        for (j = 0; j < out->objective_count; ++j)
+        {
+            out->objectives[j].text = q->objectives[j].text;
+            out->objectives[j].done = q->objectives[j].done;
+        }
+    }
 }
 
 void pipboy_data_log(const char* text, u32 frame)
@@ -116,7 +104,8 @@ void pipboy_data_select(int index)
 
 bool pipboy_data_placeholder(void)
 {
-    return true;
+    /* The DATA tab now renders the live quest engine, not a mock-up. */
+    return false;
 }
 
 void pipboy_data_visit(const char* name, int gx, int gy)

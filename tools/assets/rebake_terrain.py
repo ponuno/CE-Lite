@@ -55,8 +55,9 @@ def main(argv: list[str]) -> int:
                     help="worldspace EDID (default WastelandNV).  Grid "
                          "coordinates are only unique inside one worldspace, "
                          "so this must match the world that was converted")
-    ap.add_argument("--size", type=int, default=256,
-                    help="baked terrain texture side in pixels (default 256)")
+    ap.add_argument("--size", type=int, default=128,
+                    help="baked terrain texture side in pixels (default 128, "
+                         "matching the converter default)")
     ap.add_argument("--tiling", type=float, default=terrain_bake.DEFAULT_TILING)
     ap.add_argument("--texture-size", type=int,
                     default=terrain_bake.DEFAULT_TEXTURE_SIZE)

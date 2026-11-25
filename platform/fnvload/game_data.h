@@ -33,9 +33,10 @@ extern "C" {
 #define G5M_DOOR_INTERIOR 2
 
 /* Version 3 added the per-cell dynamic-object section.  Version 4 added the
- * per-cell NPC section.  Readers accept 2, 3 and 4. */
+ * per-cell NPC section.  Version 5 added loose items, container contents and
+ * per-NPC inventories.  Readers accept 2 through 5. */
 #define G5M_VERSION_MIN 2
-#define G5M_VERSION_MAX 4
+#define G5M_VERSION_MAX 5
 
 /* On-disk body types.  Must match PhysicsBodyType in physics_objects.h. */
 #define G5M_BODY_STATIC 0
@@ -78,9 +79,20 @@ extern "C" {
 #define G5M_NPC_TRADER 0x0010u
 #define G5M_NPC_GUARD 0x0020u
 #define G5M_NPC_PERSISTENT 0x0040u
+/* A biped: the runtime lays out the humanoid hitbox rather than the quadruped
+ * one.  Set for every NPC_ record. */
+#define G5M_NPC_HUMANOID 0x0080u
 
 #define G5M_NPC_NAME_MAX 32
 #define G5M_NPC_RECORD_SIZE 72
+
+/* G5M v5 item sections.  The converter caps a container at 8 stacks, which is
+ * also LOOT_MAX_ITEMS in loot.h, so a record always fits the runtime pool. */
+#define G5M_ITEM_RECORD_SIZE 44
+#define G5M_CONTAINER_HEADER_SIZE 12
+#define G5M_NPC_ITEMS_HEADER_SIZE 8
+#define G5M_ITEM_ENTRY_SIZE 8
+#define G5M_MAX_STACKS 8
 
 typedef struct
 {
@@ -128,6 +140,12 @@ typedef struct
 
 typedef struct
 {
+    u32 base_form_id;
+    int count;
+} G5mItemStack;
+
+typedef struct
+{
     u32 form_id;
     u32 base_form_id;
     u32 flags;
@@ -137,7 +155,32 @@ typedef struct
     float radius;
     float height;
     char name[G5M_NPC_NAME_MAX];
+    /* CNTO of the base object: what the corpse drops. */
+    int item_count;
+    G5mItemStack items[G5M_MAX_STACKS];
 } G5mNpc;
+
+/* One loose placed item the player can pick up off the ground. */
+typedef struct
+{
+    u32 form_id;
+    u32 base_form_id;
+    u32 flags;
+    float pos[3];
+    float rot[3];
+    int count;
+    int value;
+    float weight;
+} G5mItem;
+
+/* Contents of one CONT reference, straight from its CNTO subrecords. */
+typedef struct
+{
+    u32 form_id;
+    u32 base_form_id;
+    int item_count;
+    G5mItemStack items[G5M_MAX_STACKS];
+} G5mContainer;
 
 typedef struct
 {
@@ -153,6 +196,10 @@ typedef struct
     G5mDynamic* dynamics;
     int npc_count;
     G5mNpc* npcs;
+    int item_count;
+    G5mItem* items;
+    int container_count;
+    G5mContainer* containers;
 } G5mCell;
 
 typedef struct

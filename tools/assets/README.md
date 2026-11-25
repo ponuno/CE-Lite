@@ -353,10 +353,13 @@ py -3 tools/assets/convert_world.py \
 runtime почти ничего не отбрасывает. Terrain и water не делятся (земля
 нужна везде, а кромки terrain сшиваются между ячейками).
 
-`--decimate K` — офлайн-упрощение каждого батча до доли K треугольников
-(quadric edge collapse, `fast_simplification`); **не используется по
-умолчанию**: QEM без учёта UV-швов рвёт атласы, для статики лучше авторский
-LOD. Оставлено как экспериментальный путь.
+`--decimate K` — офлайн-упрощение каждого батча до доли K треугольников через
+attribute-aware QEM из `tools/niflod` (`niflod/nif_adapter.py`). UV-швы,
+hard edges и material boundaries входят в ошибку; geometry-only
+`fast_simplification`-путь удалён. Terrain/water и батчи меньше 64
+треугольников не упрощаются. Backend и triangle before/after пишутся в
+`cell.json` (`decimation`). Опция остаётся opt-in: конкретный K всё ещё требует
+визуальной проверки и `perf_report`.
 
 **Авторский LOD.** По умолчанию `convert_world` пишет рядом с полной
 ячейкой `cells/<gx>_<gy>.lod.f3m`: те же объекты, но для моделей с
@@ -576,6 +579,30 @@ python tools/assets/bsa.py extract "Data/Fallout - Textures.bsa" \
 `смещение_имени + суммарная_длина_имён`; таблица имён файлов — отдельный блок
 после папок; у Fallout 3/NV (флаг `0x100`) блок данных начинается с bzstring
 полного пути; пустые строки в конце таблицы имён отбрасываются.
+
+## C3M и skinned-персонажи
+
+`convert_area.py`/`convert_world.py` собирают актёров через `character.py`, а
+формат пишет `c3m.py`. Есть два явных режима:
+
+- `--character-mode preserve` (по умолчанию) — геометрия и скининг
+  конвертируются без изменения числа вершин/треугольников. Если исходник не
+  влезает в runtime-лимиты, это ошибка; молчаливого clustering нет.
+- `--character-mode experimental-cluster` — opt-in vertex clustering. Это
+  экспериментальный режим; сохранение деформаций не проверено. Выход проходит
+  ту же валидацию и те же runtime-лимиты.
+
+Перед записью и после чтения готового C3M проверяются индексы, конечность
+координат/UV/нормалей, корректность индексов костей, сумма весов ровно 255 и
+лимиты `platform/fnvload/character.h`. Машиночитаемый отчёт:
+
+```bash
+py -3.13 tools/assets/capabilities.py
+```
+
+Он честно указывает: skinned inspection — поддерживается; C3M conversion —
+поддерживается в заявленном scope; проверенное упрощение с сохранением
+деформаций — пока нет.
 
 ## Тесты
 

@@ -79,6 +79,21 @@ static const char* s_response_pool[GMP_MAX_RESPONSES];
 static uint32_t s_link_pool[GMP_MAX_LINKS];
 static uint32_t s_next_pool[GMP_MAX_NEXT];
 static uint32_t s_info_said[(GMP_MAX_INFOS + 31) / 32];
+static uint32_t s_pack_fingerprint;
+static char s_dialogue_error[96];
+static char s_state_error[96];
+
+/* Staged save payload.  gameplay_state_prepare() fills it after full
+ * validation; gameplay_state_apply() is the only commit point. */
+static GmpQuestState s_save_states[GMP_MAX_QUESTS];
+static uint32_t s_save_said[(GMP_MAX_INFOS + 31) / 32];
+static GmpReputation s_save_reputation[GMP_MAX_REPUTATION];
+static int s_save_reputation_count;
+static int s_save_quest_count;
+static uint32_t s_save_xp;
+static float s_save_seconds;
+static float s_save_hours;
+static bool s_save_ready;
 
 static int s_string_count;
 static int s_form_count;
@@ -171,6 +186,19 @@ static bool fail(const char* message)
 {
     snprintf(s_error, sizeof(s_error), "%s", message);
     return false;
+}
+
+/* FNV-1a 32.  Used only to tie a save to the pack it was written with; it is
+ * not a security hash. */
+static uint32_t pack_hash(const uint8_t* data, size_t size)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < size; ++i)
+    {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
 }
 
 static GmpUnit* find_unit(uint32_t uid)
@@ -453,6 +481,8 @@ static void reset_state(void)
     memset(s_quest_timer, 0, sizeof(s_quest_timer));
     memset(s_info_said, 0, sizeof(s_info_said));
     memset(&s_dialogue, 0, sizeof(s_dialogue));
+    s_dialogue_error[0] = '\0';
+    s_save_ready = false;
 }
 
 bool gameplay_load(const char* path)
@@ -487,6 +517,7 @@ bool gameplay_load(const char* path)
     }
     fclose(f);
     s_size = (size_t)size;
+    s_pack_fingerprint = pack_hash(s_pack, s_size);
     Reader r = { s_pack, s_size };
     s_string_count = s_form_count = s_unit_count = s_quest_count = 0;
     s_stage_used = s_objective_used = 0;
@@ -509,6 +540,7 @@ void gameplay_unload(void)
     s_size = 0;
     s_loaded = false;
     s_error[0] = '\0';
+    s_pack_fingerprint = 0;
     s_string_count = s_form_count = s_unit_count = s_quest_count = 0;
     s_stage_used = s_objective_used = 0;
 }
@@ -1615,7 +1647,14 @@ static void run_info_script(const GmpInfo* info, const GmpUnit* unit)
     GmpQuest* quest = quest_for(info->quest);
     GmpQuestState* state = state_for(info->quest);
     RunCtx ctx = { quest, state, s_dialogue.speaker_ref, s_depth };
-    run_unit(unit, &ctx, NULL);
+    if (!run_unit(unit, &ctx, NULL))
+    {
+        snprintf(s_dialogue_error, sizeof s_dialogue_error,
+                 "SCRIPT %.24s FAILED", unit->label ? unit->label : "INFO");
+        if (s_world && s_world->notify)
+            s_world->notify(s_world->user, "DialogueScriptFailed",
+                            s_dialogue.speaker_ref, unit->uid, 0);
+    }
 }
 
 static void play_info(const GmpInfo* info)
@@ -1633,6 +1672,7 @@ bool gameplay_dialogue_begin(uint32_t speaker_ref, uint32_t speaker_base,
                              uint32_t player_ref)
 {
     memset(&s_dialogue, 0, sizeof(s_dialogue));
+    s_dialogue_error[0] = '\0';
     if (!s_loaded || s_topic_count == 0) return false;
     s_dialogue.speaker_ref = speaker_ref;
     s_dialogue.speaker_base = speaker_base;
@@ -1654,6 +1694,26 @@ bool gameplay_dialogue_begin(uint32_t speaker_ref, uint32_t speaker_base,
 bool gameplay_dialogue_active(void) { return s_dialogue.active; }
 bool gameplay_dialogue_ended(void) { return s_dialogue.ended; }
 
+bool gameplay_has_dialogue_for(uint32_t base_form)
+{
+    if (base_form == 0) return false;
+    for (int i = 0; i < s_info_count; ++i)
+    {
+        const GmpInfo* info = &s_infos[i];
+        if (info->speaker == base_form) return true;
+        for (int c = 0; c < info->condition_count; ++c)
+        {
+            const uint8_t* raw = info->conditions + (size_t)c * 28u;
+            uint16_t function;
+            uint32_t p1;
+            memcpy(&function, raw + 8, 2);
+            memcpy(&p1, raw + 12, 4);
+            if (function == 72 && p1 == base_form) return true;
+        }
+    }
+    return false;
+}
+
 bool gameplay_dialogue_begin_at(uint32_t info_form, uint32_t speaker_ref,
                                 uint32_t speaker_base, uint32_t player_ref)
 {
@@ -1667,13 +1727,25 @@ bool gameplay_dialogue_begin_at(uint32_t info_form, uint32_t speaker_ref,
     play_info(info);
     s_dialogue.active = true;
     return true;
-}const char* gameplay_dialogue_line(void)
+}
+
+const char* gameplay_dialogue_line(void)
 {
     const GmpInfo* info = s_dialogue.info;
     if (!s_dialogue.active || !info) return "";
     if (s_dialogue.response < 0 || s_dialogue.response >= info->response_count)
         return "";
     return info->responses[s_dialogue.response];
+}
+
+uint32_t gameplay_dialogue_info_form(void)
+{
+    return s_dialogue.active && s_dialogue.info ? s_dialogue.info->form : 0;
+}
+
+int gameplay_dialogue_response_index(void)
+{
+    return s_dialogue.active && s_dialogue.info ? s_dialogue.response : -1;
 }
 
 static void build_choices_from(const GmpInfo* info)
@@ -1772,6 +1844,324 @@ void gameplay_dialogue_end(void)
     s_dialogue.ended = true;
     s_dialogue.info = NULL;
     s_dialogue.choice_count = 0;
+}
+
+const char* gameplay_dialogue_error(void)
+{
+    return s_dialogue_error[0] ? s_dialogue_error : NULL;
+}
+
+void gameplay_dialogue_clear_error(void)
+{
+    s_dialogue_error[0] = '\0';
+}
+
+/* --- persistent gameplay state ----------------------------------------- */
+
+uint32_t gameplay_pack_fingerprint(void) { return s_pack_fingerprint; }
+uint32_t gameplay_pack_size(void) { return (uint32_t)s_size; }
+
+typedef struct GmpBuf
+{
+    uint8_t* p;
+    uint32_t cap;
+    uint32_t len;
+    bool ok;
+} GmpBuf;
+
+static void gb_u8(GmpBuf* b, uint8_t v)
+{
+    if (!b->ok || b->len + 1 > b->cap) { b->ok = false; return; }
+    b->p[b->len++] = v;
+}
+
+static void gb_u16(GmpBuf* b, uint16_t v)
+{
+    gb_u8(b, (uint8_t)(v & 0xFF));
+    gb_u8(b, (uint8_t)(v >> 8));
+}
+
+static void gb_u32(GmpBuf* b, uint32_t v)
+{
+    gb_u16(b, (uint16_t)(v & 0xFFFF));
+    gb_u16(b, (uint16_t)(v >> 16));
+}
+
+static void gb_u64(GmpBuf* b, uint64_t v)
+{
+    gb_u32(b, (uint32_t)(v & 0xFFFFFFFFu));
+    gb_u32(b, (uint32_t)(v >> 32));
+}
+
+static void gb_f32(GmpBuf* b, float v)
+{
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    gb_u32(b, bits);
+}
+
+typedef struct GmpCursor
+{
+    const uint8_t* p;
+    uint32_t size;
+    uint32_t pos;
+    bool ok;
+} GmpCursor;
+
+static uint8_t gr_u8(GmpCursor* r)
+{
+    if (!r->ok || r->pos + 1 > r->size) { r->ok = false; return 0; }
+    return r->p[r->pos++];
+}
+
+static uint16_t gr_u16(GmpCursor* r)
+{
+    uint16_t lo = gr_u8(r);
+    uint16_t hi = gr_u8(r);
+    return (uint16_t)(lo | (hi << 8));
+}
+
+static uint32_t gr_u32(GmpCursor* r)
+{
+    uint32_t lo = gr_u16(r);
+    uint32_t hi = gr_u16(r);
+    return lo | (hi << 16);
+}
+
+static uint64_t gr_u64(GmpCursor* r)
+{
+    uint64_t lo = gr_u32(r);
+    uint64_t hi = gr_u32(r);
+    return lo | (hi << 32);
+}
+
+static float gr_f32(GmpCursor* r)
+{
+    uint32_t bits = gr_u32(r);
+    float v = 0.0f;
+    memcpy(&v, &bits, 4);
+    return v;
+}
+
+static bool state_fail(const char* message)
+{
+    snprintf(s_state_error, sizeof s_state_error, "%s",
+             message ? message : "gameplay state rejected");
+    s_save_ready = false;
+    return false;
+}
+
+const char* gameplay_state_error(void) { return s_state_error; }
+
+uint32_t gameplay_state_size(void)
+{
+    uint32_t size = 12u * 4u;   /* header fields below */
+    if (!s_loaded) return size;
+    for (int i = 0; i < s_quest_count; ++i)
+    {
+        size += 4 + 4 + 2 + 2 + 8 + 4 + 4 + 4;
+        size += (uint32_t)s_states[i].var_count * 5u;
+    }
+    for (int i = 0; i < s_info_count; ++i)
+        if (s_info_said[i >> 5] & (1u << (i & 31)))
+            size += 4u;
+    size += (uint32_t)s_reputation_count * 8u;
+    return size;
+}
+
+bool gameplay_state_write(uint8_t* out, uint32_t capacity, uint32_t* out_size)
+{
+    GmpBuf b;
+    int said = 0;
+    if (!out || !out_size) return false;
+    *out_size = 0;
+    if (!s_loaded) return state_fail("no gameplay pack loaded");
+    for (int i = 0; i < s_info_count; ++i)
+        if (s_info_said[i >> 5] & (1u << (i & 31))) ++said;
+    b.p = out;
+    b.cap = capacity;
+    b.len = 0;
+    b.ok = true;
+    gb_u32(&b, GMP_SAVE_VERSION);
+    gb_u32(&b, SCRIPT_IR_VERSION);
+    gb_u32(&b, s_pack_fingerprint);
+    gb_u32(&b, (uint32_t)s_size);
+    gb_u32(&b, (uint32_t)s_quest_count);
+    gb_u32(&b, (uint32_t)s_info_count);
+    gb_u32(&b, (uint32_t)s_topic_count);
+    gb_u32(&b, (uint32_t)said);
+    gb_u32(&b, (uint32_t)s_reputation_count);
+    gb_u32(&b, (uint32_t)s_xp);
+    gb_f32(&b, s_seconds_passed);
+    gb_f32(&b, s_game_hours);
+    for (int i = 0; i < s_quest_count; ++i)
+    {
+        const GmpQuestState* s = &s_states[i];
+        uint32_t flags = 0;
+        if (s->running) flags |= GMP_QUEST_STARTED;
+        if (s->completed) flags |= GMP_QUEST_COMPLETED;
+        if (s->failed) flags |= GMP_QUEST_FAILED;
+        gb_u32(&b, s_quests[i].form);
+        gb_u32(&b, flags);
+        gb_u16(&b, s->stage);
+        gb_u16(&b, s->var_count);
+        gb_u64(&b, s->stages_done);
+        gb_u32(&b, s->objectives_displayed);
+        gb_u32(&b, s->objectives_completed);
+        gb_u32(&b, s->objectives_failed);
+        for (int v = 0; v < s->var_count; ++v)
+        {
+            uint32_t raw = 0;
+            memcpy(&raw, &s->vars[v].u, 4);
+            gb_u8(&b, s->vars[v].type);
+            gb_u32(&b, raw);
+        }
+    }
+    for (int i = 0; i < s_info_count; ++i)
+        if (s_info_said[i >> 5] & (1u << (i & 31)))
+            gb_u32(&b, s_infos[i].form);
+    for (int i = 0; i < s_reputation_count; ++i)
+    {
+        gb_u32(&b, s_reputation[i].faction);
+        gb_u32(&b, (uint32_t)s_reputation[i].value);
+    }
+    if (!b.ok)
+    {
+        *out_size = 0;
+        return state_fail("gameplay state does not fit");
+    }
+    *out_size = b.len;
+    return true;
+}
+
+bool gameplay_state_prepare(const uint8_t* data, uint32_t size)
+{
+    GmpCursor r;
+    uint32_t version, ir, fingerprint, pack_size, quests, infos, topics;
+    uint32_t said, reps;
+    s_save_ready = false;
+    s_state_error[0] = '\0';
+    if (!s_loaded) return state_fail("no gameplay pack loaded");
+    if (!data || size < 12u * 4u) return state_fail("truncated gameplay state");
+    r.p = data;
+    r.size = size;
+    r.pos = 0;
+    r.ok = true;
+    version = gr_u32(&r);
+    ir = gr_u32(&r);
+    fingerprint = gr_u32(&r);
+    pack_size = gr_u32(&r);
+    quests = gr_u32(&r);
+    infos = gr_u32(&r);
+    topics = gr_u32(&r);
+    said = gr_u32(&r);
+    reps = gr_u32(&r);
+    s_save_xp = (uint32_t)gr_u32(&r);
+    s_save_seconds = gr_f32(&r);
+    s_save_hours = gr_f32(&r);
+    if (!r.ok) return state_fail("truncated gameplay state");
+    if (version != GMP_SAVE_VERSION) return state_fail("unsupported gameplay state version");
+    if (ir != SCRIPT_IR_VERSION) return state_fail("save was written for another script IR");
+    if (fingerprint != s_pack_fingerprint || pack_size != (uint32_t)s_size)
+        return state_fail("save belongs to a different gameplay pack");
+    if (quests != (uint32_t)s_quest_count)
+        return state_fail("save quest count does not match the pack");
+    if (infos != (uint32_t)s_info_count || topics != (uint32_t)s_topic_count)
+        return state_fail("save dialogue tables do not match the pack");
+    if (said > (uint32_t)s_info_count)
+        return state_fail("save has too many said-once flags");
+    if (reps > GMP_MAX_REPUTATION)
+        return state_fail("save has too many reputation entries");
+
+    memset(s_save_states, 0, sizeof s_save_states);
+    memset(s_save_said, 0, sizeof s_save_said);
+    memset(s_save_reputation, 0, sizeof s_save_reputation);
+    for (uint32_t qi = 0; qi < quests; ++qi)
+    {
+        GmpQuestState* s = &s_save_states[qi];
+        uint32_t form = gr_u32(&r);
+        uint32_t flags = gr_u32(&r);
+        uint16_t stage = gr_u16(&r);
+        uint16_t var_count = gr_u16(&r);
+        uint64_t stages_done = gr_u64(&r);
+        uint32_t displayed = gr_u32(&r);
+        uint32_t completed = gr_u32(&r);
+        uint32_t failed = gr_u32(&r);
+        if (!r.ok) return state_fail("truncated quest state");
+        if (qi >= (uint32_t)s_quest_count || form != s_quests[qi].form)
+            return state_fail("save quest order does not match the pack");
+        if (var_count > GMP_MAX_VARIABLES)
+            return state_fail("quest variable count exceeds the limit");
+        s->running = (flags & GMP_QUEST_STARTED) ? 1 : 0;
+        s->completed = (flags & GMP_QUEST_COMPLETED) ? 1 : 0;
+        s->failed = (flags & GMP_QUEST_FAILED) ? 1 : 0;
+        s->stage = stage;
+        s->stages_done = stages_done;
+        s->objectives_displayed = displayed;
+        s->objectives_completed = completed;
+        s->objectives_failed = failed;
+        s->var_count = (uint8_t)var_count;
+        for (uint16_t v = 0; v < var_count; ++v)
+        {
+            uint8_t type = gr_u8(&r);
+            uint32_t raw = gr_u32(&r);
+            if (!r.ok) return state_fail("truncated quest variable");
+            if (type > SCRIPT_VAL_STRING)
+                return state_fail("bad quest variable type");
+            s->vars[v].type = type;
+            s->vars[v].u.i = 0;
+            memcpy(&s->vars[v].u, &raw, 4);
+        }
+    }
+    for (uint32_t i = 0; i < said; ++i)
+    {
+        uint32_t form = gr_u32(&r);
+        const GmpInfo* info = find_info(form);
+        int index;
+        if (!r.ok) return state_fail("truncated said-once list");
+        if (!info) return state_fail("said-once reply is not in the pack");
+        index = info_ordinal(info);
+        s_save_said[index >> 5] |= 1u << (index & 31);
+    }
+    s_save_reputation_count = (int)reps;
+    for (uint32_t i = 0; i < reps; ++i)
+    {
+        s_save_reputation[i].faction = gr_u32(&r);
+        s_save_reputation[i].value = (int32_t)gr_u32(&r);
+    }
+    if (!r.ok || r.pos != size)
+        return state_fail("gameplay state size mismatch");
+    s_save_quest_count = (int)quests;
+    s_save_ready = true;
+    return true;
+}
+
+bool gameplay_state_apply(void)
+{
+    if (!s_save_ready) return state_fail("no validated gameplay state");
+    for (int i = 0; i < s_save_quest_count && i < s_quest_count; ++i)
+        s_states[i] = s_save_states[i];
+    memcpy(s_info_said, s_save_said, sizeof s_info_said);
+    memcpy(s_reputation, s_save_reputation, sizeof s_reputation);
+    s_reputation_count = s_save_reputation_count;
+    s_xp = (int32_t)s_save_xp;
+    s_seconds_passed = s_save_seconds;
+    s_game_hours = s_save_hours;
+    memset(s_quest_timer, 0, sizeof s_quest_timer);
+    s_save_ready = false;
+    return true;
+}
+
+void gameplay_state_discard(void)
+{
+    s_save_ready = false;
+    s_state_error[0] = '\0';
+}
+
+bool gameplay_state_read(const uint8_t* data, uint32_t size)
+{
+    if (!gameplay_state_prepare(data, size)) return false;
+    return gameplay_state_apply();
 }
 
 /* --- public quest mutation --------------------------------------------- */

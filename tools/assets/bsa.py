@@ -216,7 +216,7 @@ class Bsa:
         pat = normalize(pattern)
         return [e for e in self.entries if fnmatch.fnmatchcase(normalize(e.path), pat)]
 
-    def read(self, entry: Entry) -> bytes:
+    def read(self, entry: Entry, max_output_bytes: int | None = None) -> bytes:
         with open(self.path, "rb") as f:
             f.seek(entry.offset)
             remaining = entry.size
@@ -234,12 +234,31 @@ class Bsa:
                 f"{self.path}: truncated data for {entry.path!r} "
                 f"at {entry.offset} (want {remaining}, got {len(raw)})")
         if not entry.compressed:
+            if max_output_bytes is not None and len(raw) > max_output_bytes:
+                raise BsaError(
+                    f"{self.path}: {entry.path!r} exceeds the output limit")
             return raw
         if len(raw) < 4:
             raise BsaError(f"{self.path}: compressed entry {entry.path!r} is too short")
         uncompressed = struct.unpack_from("<I", raw, 0)[0]
+        if max_output_bytes is not None and uncompressed > max_output_bytes:
+            raise BsaError(
+                f"{self.path}: {entry.path!r} expands to {uncompressed} "
+                f"bytes (limit {max_output_bytes})")
         try:
-            data = zlib.decompress(raw[4:])
+            if max_output_bytes is None:
+                data = zlib.decompress(raw[4:])
+            else:
+                stream = zlib.decompressobj()
+                data = stream.decompress(
+                    raw[4:], max_output_bytes + 1)
+                if len(data) > max_output_bytes or stream.unconsumed_tail:
+                    raise BsaError(
+                        f"{self.path}: {entry.path!r} exceeds the output limit")
+                data += stream.flush()
+                if len(data) > max_output_bytes:
+                    raise BsaError(
+                        f"{self.path}: {entry.path!r} exceeds the output limit")
         except zlib.error as exc:
             raise BsaError(f"{self.path}: {entry.path!r}: {exc}") from exc
         if len(data) != uncompressed:

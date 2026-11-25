@@ -145,13 +145,15 @@ def region_manifest(esm: esm_mod.EsmFile, cells: list, vfs_files: list,
         cell_edid = cell.edid or f"0x{cell.form_id:08X}"
         for ref in esm.refs(cell):
             form = esm.form(ref.base_id)
-            if form is None or not form.model:
+            model = ((getattr(form, "render_model", None) or form.model)
+                     if form else None)
+            if not model:
                 continue
             edid = (form.edid or "").lower()
             if edid.startswith("marker") or "audiomarker" in edid:
                 continue
             role = "actor_model" if form.is_actor else "model"
-            reference(form.model, role, cell_edid, "model")
+            reference(model, role, cell_edid, "model")
         land = esm.land(cell)
         if land is not None:
             if land.texture:

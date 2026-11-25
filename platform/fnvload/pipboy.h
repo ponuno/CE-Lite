@@ -72,6 +72,20 @@ typedef struct PipBoyMetrics
     /* Rasterisation only; draw_us also covers the cache flush and the
      * bottom-screen buffer swap. */
     u32 raster_us;
+    /* The bottom screen is redrawn at most once a second, so draw_us is zero
+     * on most frames and the average hides the cost of the frames that do
+     * redraw.  These two carry the last redraw's cost and how many there have
+     * been, which is what a stutter investigation needs. */
+    u32 last_redraw_us;
+    u32 last_raster_us;
+    u32 redraws;
+    /* Why the redraws happened.  ``forced`` is the flicker/notification path
+     * that bypasses the throttle entirely; ``key`` is a snapshot change;
+     * ``due`` is the one-second floor.  A redraw count far above the frame
+     * rate divided by the floor means one of the first two is running hot. */
+    u32 redraw_forced;
+    u32 redraw_key;
+    u32 redraw_due;
     u32 text_glyphs;
     u32 draw_rects;
     u32 allocations;
@@ -100,6 +114,10 @@ void pipboy_update(void);
 void pipboy_update_input(u32 keys_down, u32 keys_held);
 /* Draw inside an active C3D frame (after the 3D pass). */
 void pipboy_draw(void);
+/* Force the next pipboy_draw() to repaint even when the content key is
+ * unchanged.  Used when something else (the dialogue screen) has taken over
+ * the bottom framebuffer. */
+void pipboy_invalidate(void);
 /* Frame assembly into a 240x320 BGR8 buffer.  Also used by the host preview;
  * the buffer is stored rotated, see pipboy_draw.c. */
 void pipboy_render_frame(u8* framebuffer);

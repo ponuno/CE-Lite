@@ -27,7 +27,7 @@ from .. import PROFILING_SCHEMA_VERSION, LOCATION_VERSION
 from ..util import (as_float, as_int, canonical_json, read_json, rounded,
                    sha256_json, sha256_text, write_json)
 
-SOURCES = ("hardware-offline", "azahar", "estimated", "live-dev")
+SOURCES = ("hardware-offline", "azahar", "estimated", "live-dev", "fixture")
 MODES = SOURCES
 ACCEPTANCE_SOURCES = ("hardware-offline",)
 
@@ -146,20 +146,27 @@ def snapshot_sha256(snapshot: dict) -> str:
 
 
 def acceptance_eligible(snapshot: dict) -> dict:
-    source = str((snapshot.get("identity") or {}).get("source") or "")
+    identity = snapshot.get("identity") or {}
+    source = str(identity.get("source") or "")
     status = (snapshot.get("validation") or {}).get("status")
     reasons = []
+    if identity.get("synthetic"):
+        reasons.append("synthetic snapshot is never hardware evidence")
     if source not in ACCEPTANCE_SOURCES:
         reasons.append(f"source {source!r} is not hardware-offline")
     if status != "passed":
         reasons.append("validation did not pass")
     measured = snapshot.get("measured") or {}
-    if as_int(measured.get("linear_free")) and \
-            as_int(measured.get("linear_free")) < 1_500_000:
-        reasons.append("linear_free below 1.5 MiB")
-    if as_int(measured.get("vram_free")) and \
-            as_int(measured.get("vram_free")) < 786_432:
-        reasons.append("vram_free below 768 KiB")
+    # Zero is a real measurement ("no free memory"), not a missing value.  The
+    # old truthiness checks skipped zero and let exhausted-memory snapshots
+    # through.
+    for key, floor, label in (
+            ("linear_free", 1_500_000, "1.5 MiB"),
+            ("vram_free", 786_432, "768 KiB")):
+        if key not in measured:
+            reasons.append(f"{key} was not measured")
+        elif as_int(measured.get(key)) < floor:
+            reasons.append(f"{key} below {label}")
     return {"eligible": not reasons, "reasons": reasons}
 
 
@@ -422,14 +429,18 @@ def import_text(text: str, *, source: str = "azahar",
 
 def synthetic_snapshot(*, location: str = "Goodsprings",
                        target_fps: int = 20,
-                       source: str = "hardware-offline") -> dict:
+                       source: str = "fixture") -> dict:
     budget = _default_budget(target_fps)
     frame_ms = 41.2 if target_fps == 20 else 31.4
+    identity = _default_identity(
+        location=location, source=source, build_id="fixture-build",
+        baseline_id="fixture-baseline")
+    # Machine-readable marker: even if a caller overrides ``source`` to
+    # hardware-offline, this snapshot is still not hardware evidence.
+    identity["synthetic"] = True
     snapshot = {
         "schema_version": PROFILING_SCHEMA_VERSION,
-        "identity": _default_identity(
-            location=location, source=source, build_id="fixture-build",
-            baseline_id="fixture-baseline"),
+        "identity": identity,
         "budget": budget,
         "measured": {
             "frame_ms": frame_ms,

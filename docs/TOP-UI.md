@@ -110,6 +110,33 @@ sdmc:/3ds/fnv/dialogue.txt
 When this file exists, `game.c` opens a two-node test dialogue at start-up.
 D-pad up/down moves the focus, A confirms, B closes.
 
+### Frame-rate readout
+
+`top_ui_fps.c` draws a single small number in the top-left corner (`6, 4`,
+scale 1) with a black drop shadow and no panel. It is a diagnostic overlay, not
+a vanilla HUD element, so it is always on and never enters the notification
+queue.
+
+The value is an exponential moving average of the real frame delta, fed from
+`top_ui_update(dt, frame)`:
+
+```text
+s_fps += (1/dt - s_fps) * 0.1
+```
+
+Weight `0.1` settles in about a third of a second at 30 fps: fast enough to
+show a real drop, slow enough not to flicker between adjacent integers. Two
+inputs are ignored so the readout stays honest:
+
+- `dt <= 0` — a paused frame, which would otherwise drag the average to zero;
+- `dt > 0.5 s` — a load hitch, which would otherwise pin the readout at 2 for a
+  second after every cell transition.
+
+`top_ui_fps_value()` returns the rounded integer that is actually drawn, and 0
+before the first sample, so nothing appears during the loading screens. The
+crouch indicator in `top_ui_status.c` starts at `TOP_UI_FPS_X + TOP_UI_FPS_W`
+so it never draws underneath the number.
+
 ### World markers
 
 `top_ui_markers.c` projects up to 24 markers with the active camera (55° vertical
@@ -194,6 +221,7 @@ stage-5 world does not have that VRAM budget.
 | `top_ui_status.h/.c` | compact HP/AP/ammo/radiation/effect status |
 | `top_ui_markers.h/.c` | marker projection, clamping and drawing |
 | `top_ui_dialogue.h/.c` | dialogue state, pause integration and overlay |
+| `top_ui_fps.h/.c` | smoothed frame-rate readout in the top-left corner |
 | `top_ui_assets.h/.c` | procedural icons (atlas fallback) |
 | `top_ui_assets.manifest` | converted-atlas slot contract and source names |
 
@@ -220,7 +248,7 @@ enables the top-screen debug panel.
 make -C platform/fnvload/tests run
 ```
 
-Results: **152 Pip-Boy checks + 146 top-UI checks, 0 failed**.
+Results: **154 Pip-Boy checks + 155 top-UI checks, 0 failed**.
 
 Top-UI coverage:
 
@@ -236,7 +264,9 @@ Top-UI coverage:
 - theme serialization round-trip and malformed input rejection;
 - snapshot string/interaction copying into UI-owned storage;
 - status colour thresholds;
-- fade clamp, draw paths, metrics and warning throttling.
+- fade clamp, draw paths, metrics and warning throttling;
+- frame-rate averaging: first sample, convergence, paused/hitch rejection,
+  and the two glyphs the readout adds to the draw batch.
 
 All top-UI modules and `game.c` were also compiled with devkitARM 15.2.0
 (`-Wall -Wextra`) without warnings.

@@ -19,10 +19,11 @@ from .model import Model, sha256_file  # noqa: E402
 class ValidationLimits:
     def __init__(self, max_silhouette_error: float = 0.03,
                  max_normal_error: float = 0.08,
-                 max_uv_error: float = 0.001,
+                 max_uv_error: float = 0.05,
                  max_material_changes: int = 0,
                  max_bbox_error: float = 0.005,
                  max_hole_edges: int = 0,
+                 max_new_uv_seams: int = 0,
                  min_triangle_reduction: float = 0.0):
         self.max_silhouette_error = max_silhouette_error
         self.max_normal_error = max_normal_error
@@ -30,6 +31,7 @@ class ValidationLimits:
         self.max_material_changes = max_material_changes
         self.max_bbox_error = max_bbox_error
         self.max_hole_edges = max_hole_edges
+        self.max_new_uv_seams = max_new_uv_seams
         self.min_triangle_reduction = min_triangle_reduction
 
     def to_dict(self) -> dict:
@@ -109,53 +111,95 @@ def nif_health(path: str) -> dict:
     return result
 
 
+_CORE_METRICS = (
+    "triangle_reduction",
+    "material_changes",
+    "texture_changes",
+    "uv_error",
+    "bounding_box_error",
+    "hole_edges_delta",
+)
+
+
 def validate(original: Model, optimized: Model, metrics: dict,
              limits: ValidationLimits | None = None,
              exported_path: str | None = None,
-             source_path: str | None = None) -> dict:
+             source_path: str | None = None,
+             require_render_metrics: bool = False) -> dict:
+    """Validate a candidate without inventing measurements.
+
+    Missing core metrics make the result ``not_checked``; they never become a
+    favourable zero.  Render-derived silhouette/normal checks form a separate
+    acceptance level: their absence is reported in ``not_checked`` and makes
+    the result geometry-only unless ``require_render_metrics`` is requested.
+    """
     limits = limits or ValidationLimits()
     checks: list[dict] = []
     warnings: list[str] = []
+    not_checked: list[str] = []
 
     def check(name: str, ok: bool, value=None, limit=None, message=""):
         checks.append({"name": name, "ok": bool(ok), "value": value,
                        "limit": limit, "message": message})
 
-    check("triangles_reduced",
-          metrics.get("triangle_reduction", 0.0) >= limits.min_triangle_reduction,
-          metrics.get("triangle_reduction"), limits.min_triangle_reduction)
-    check("material_changes",
-          metrics.get("material_changes", 0) <= limits.max_material_changes,
-          metrics.get("material_changes"), limits.max_material_changes,
-          "materials must not be reassigned")
-    check("texture_changes",
-          metrics.get("texture_changes", 0) == 0,
-          metrics.get("texture_changes"), 0,
-          "texture references must not change")
-    check("uv_seams",
-          metrics.get("uv_error", 0.0) <= limits.max_uv_error,
-          metrics.get("uv_error"), limits.max_uv_error,
-          "no new UV cracks allowed")
-    check("bounding_box",
-          metrics.get("bounding_box_error", 0.0) <= limits.max_bbox_error,
-          metrics.get("bounding_box_error"), limits.max_bbox_error)
-    check("no_holes",
-          metrics.get("hole_edges_delta", 0) <= limits.max_hole_edges,
-          metrics.get("hole_edges_delta"), limits.max_hole_edges)
-    check("no_degenerate_triangles",
-          all(m["degenerate_triangles"] == 0
-              for m in metrics.get("meshes", {}).get("after", [])),
-          sum(m["degenerate_triangles"]
-              for m in metrics.get("meshes", {}).get("after", [])), 0)
+    missing_core = [key for key in _CORE_METRICS if key not in metrics]
+    meshes_after = (metrics.get("meshes") or {}).get("after")
+    if not isinstance(meshes_after, list):
+        missing_core.append("meshes.after")
+    for key in missing_core:
+        not_checked.append(key)
 
-    if "silhouette_error" in metrics:
-        check("silhouette_error",
-              metrics["silhouette_error"] <= limits.max_silhouette_error,
-              metrics["silhouette_error"], limits.max_silhouette_error)
-    if "normal_error" in metrics:
-        check("normal_error",
-              metrics["normal_error"] <= limits.max_normal_error,
-              metrics["normal_error"], limits.max_normal_error)
+    if "triangle_reduction" in metrics:
+        check("triangles_reduced",
+              metrics["triangle_reduction"] >= limits.min_triangle_reduction,
+              metrics["triangle_reduction"], limits.min_triangle_reduction)
+    else:
+        not_checked.append("triangles_reduced")
+    if "material_changes" in metrics:
+        check("material_changes",
+              metrics["material_changes"] <= limits.max_material_changes,
+              metrics["material_changes"], limits.max_material_changes,
+              "materials must not be reassigned")
+    if "texture_changes" in metrics:
+        check("texture_changes",
+              metrics["texture_changes"] == 0,
+              metrics["texture_changes"], 0,
+              "texture references must not change")
+    if "uv_error" in metrics:
+        check("uv_distortion",
+              metrics["uv_error"] <= limits.max_uv_error,
+              metrics["uv_error"], limits.max_uv_error,
+              "texel density must not drift")
+    if "new_uv_seams" in metrics:
+        check("uv_seams",
+              metrics["new_uv_seams"] <= limits.max_new_uv_seams,
+              metrics["new_uv_seams"], limits.max_new_uv_seams,
+              "no new UV cracks allowed")
+    if "bounding_box_error" in metrics:
+        check("bounding_box",
+              metrics["bounding_box_error"] <= limits.max_bbox_error,
+              metrics["bounding_box_error"], limits.max_bbox_error)
+    if "hole_edges_delta" in metrics:
+        check("no_holes",
+              metrics["hole_edges_delta"] <= limits.max_hole_edges,
+              metrics["hole_edges_delta"], limits.max_hole_edges)
+    if isinstance(meshes_after, list):
+        degenerate = [m.get("degenerate_triangles") for m in meshes_after]
+        if all(isinstance(value, int) for value in degenerate):
+            check("no_degenerate_triangles",
+                  sum(degenerate) == 0, sum(degenerate), 0)
+        else:
+            not_checked.append("no_degenerate_triangles")
+
+    for name, key, limit in (
+            ("silhouette_error", "silhouette_error",
+             limits.max_silhouette_error),
+            ("normal_error", "normal_error", limits.max_normal_error)):
+        value = metrics.get(key)
+        if value is None:
+            not_checked.append(name)
+        else:
+            check(name, value <= limit, value, limit)
 
     if exported_path:
         health = nif_health(exported_path)
@@ -180,9 +224,25 @@ def validate(original: Model, optimized: Model, metrics: dict,
 
     failed = [c["name"] for c in checks if not c["ok"]]
     errors = _failed_errors(failed, checks)
+    if failed:
+        status = "failed"
+    elif missing_core or (require_render_metrics and any(
+            name in not_checked for name in ("silhouette_error",
+                                             "normal_error"))):
+        status = "not_checked"
+    else:
+        status = "passed"
+    render_measured = all(metrics.get(key) is not None for key in
+                          ("silhouette_error", "normal_error"))
+    if status == "passed":
+        acceptance_level = "full" if render_measured else "geometry-only"
+    else:
+        acceptance_level = "none"
     return {
-        "status": "passed" if not failed else "failed",
+        "status": status,
         "failed": failed,
+        "not_checked": sorted(set(not_checked)),
+        "acceptance_level": acceptance_level,
         "errors": errors,
         "checks": checks,
         "warnings": warnings,
@@ -212,9 +272,9 @@ def validate_exported(exported_path: str, optimized: Model,
                 "checks": [{"name": "nif_reimport", "ok": False,
                             "message": str(exc)}],
                 "warnings": health.get("warnings", [])}
-    def check(name, ok, value=None, limit=None):
+    def check(name, ok, value=None, limit=None, message=""):
         checks.append({"name": name, "ok": bool(ok), "value": value,
-                       "limit": limit})
+                       "limit": limit, "message": message})
     check("mesh_count", len(reloaded.meshes) == len(optimized.meshes),
           len(reloaded.meshes), len(optimized.meshes))
     check("triangle_count", reloaded.triangle_count == optimized.triangle_count,
@@ -258,6 +318,12 @@ def validate_exported(exported_path: str, optimized: Model,
     check("uv_preserved",
           all((a.uvs is None) == (b.uvs is None)
               for a, b in zip(optimized.meshes, reloaded.meshes)), True, True)
+    from .metrics import uv_distortion
+    uv = uv_distortion(optimized, reloaded)
+    if uv.get("uv_measured"):
+        check("uv_density_preserved", uv["uv_error"] <= 1e-3,
+              uv["uv_error"], 1e-3,
+              "exported UV density must match the optimized model")
     failed = [c["name"] for c in checks if not c["ok"]]
     return {"status": "passed" if not failed else "failed", "failed": failed,
             "errors": _failed_errors(failed, checks),

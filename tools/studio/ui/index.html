@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="studio-token" content="__STUDIO_TOKEN__">
+  <title>CELite Studio</title>
+  <link rel="stylesheet" href="/static/style.css?v=__STUDIO_VERSION__">
+  <link rel="stylesheet" href="/static/studio.css?v=__STUDIO_VERSION__">
+</head>
+<body class="studio">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">CE</span>
+      <div>
+        <h1>CELite Studio</h1>
+        <p>asset optimisation · offline-first</p>
+      </div>
+    </div>
+    <div id="project-chip" class="chip">no project open</div>
+    <select id="project-select" class="hidden" title="Switch open project"></select>
+    <div id="status-chips" class="chips"></div>
+    <div class="spacer"></div>
+    <button id="refresh" class="btn ghost" title="Refresh">Refresh</button>
+    <button id="open-project" class="btn ghost">Open project</button>
+    <button id="open-logs" class="btn ghost hidden">Logs</button>
+    <button id="new-project" class="btn ghost hidden">Another project</button>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="tab active">Overview</button>
+    <button data-tab="live" class="tab">Live</button>
+    <button data-tab="agent" class="tab">Agent</button>
+    <button data-tab="compare" class="tab">Compare</button>
+    <button data-tab="build" class="tab">Build</button>
+    <button data-tab="settings" class="tab">Settings</button>
+  </nav>
+
+  <main id="main">
+    <div id="error-banner" class="banner error hidden"></div>
+    <div id="notice" class="banner hidden"></div>
+
+    <section id="setup" class="panel hidden">
+      <h2>Open an existing project</h2>
+      <p class="muted">Open a project folder that already contains <code>project.json</code>. Opening a second project keeps the first one open; a project that is already used by another process is rejected.</p>
+      <div class="form-grid">
+        <label>Project folder
+          <span class="field-row"><input id="open-root" placeholder="D:\celite\my-project">
+            <button class="btn small ghost" data-pick-folder="open-root">Browse…</button></span>
+        </label>
+        <label>Recent projects
+          <select id="recent-projects"><option value="">—</option></select>
+        </label>
+      </div>
+      <button id="open-existing" class="btn">Open project</button>
+
+      <h2 class="section-gap">New project</h2>
+      <p class="muted">Single-asset NIF projects and file-layer asset packs (Data / mods / MO2). Game and mod files are never modified.</p>
+      <div class="form-grid">
+        <label>Project folder
+          <span class="field-row"><input id="setup-root" placeholder="D:\celite\my-project">
+            <button class="btn small ghost" data-pick-folder="setup-root">Browse…</button></span>
+        </label>
+        <label>Project type
+          <select id="setup-kind">
+            <option value="single_asset">Single asset</option>
+            <option value="asset_pack">Asset pack (Data / mods / MO2)</option>
+          </select>
+        </label>
+        <label id="single-source-field">NIF model
+          <span class="field-row"><input id="setup-source" placeholder="D:\mods\model.nif">
+            <button class="btn small ghost" data-pick-file="setup-source">Browse…</button></span>
+        </label>
+        <div id="pack-fields" class="form-grid hidden">
+          <label>Data folder
+            <span class="field-row"><input id="setup-data" placeholder="D:\Game\Data">
+              <button class="btn small ghost" data-pick-folder="setup-data">Browse…</button></span>
+          </label>
+          <label>Mod folders (one per line, later wins)
+            <span class="field-row"><textarea id="setup-mods" rows="3" placeholder="D:\mods\A&#10;D:\mods\B"></textarea>
+              <button class="btn small ghost" data-pick-folder="setup-mods">Add…</button></span>
+          </label>
+          <label>MO2 profile (optional)
+            <span class="field-row"><input id="setup-mo2" placeholder="D:\MO2\profiles\Default">
+              <button class="btn small ghost" data-pick-folder="setup-mo2">Browse…</button></span>
+          </label>
+          <label class="inline"><input id="setup-bsa" type="checkbox"> Include winning BSA entries</label>
+        </div>
+        <label>Name
+          <input id="setup-name" placeholder="e.g. Utility Pole">
+        </label>
+        <label>Profile
+          <select id="setup-profile">
+            <option value="static_prop">static_prop</option>
+            <option value="building">building</option>
+            <option value="clutter">clutter</option>
+            <option value="foliage">foliage</option>
+            <option value="interior">interior</option>
+            <option value="weapon">weapon</option>
+          </select>
+        </label>
+        <label>Policy
+          <select id="setup-policy">
+            <option value="safe">safe — review before export</option>
+            <option value="auto-safe">auto-safe — checked operations only</option>
+          </select>
+        </label>
+        <label>Workers
+          <input id="setup-workers" type="number" min="1" max="4" value="1">
+        </label>
+      </div>
+      <button id="create-project" class="btn primary">Create project</button>
+    </section>
+
+    <section id="tab-overview" class="panel active"></section>
+    <section id="tab-live" class="panel"></section>
+    <section id="tab-agent" class="panel"></section>
+    <section id="tab-compare" class="panel"></section>
+    <section id="tab-build" class="panel"></section>
+    <section id="tab-settings" class="panel"></section>
+  </main>
+
+  <footer class="footer">
+    <span>Metrics and checks are deterministic. AI may choose typed tools; it never confirms a metric, approves or exports.</span>
+    <span id="footer-meta"></span>
+  </footer>
+
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="modal-title">Details</strong>
+        <button id="modal-close" class="btn small ghost">close</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=__STUDIO_VERSION__"></script>
+</body>
+</html>

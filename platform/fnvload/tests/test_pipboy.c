@@ -149,6 +149,16 @@ static void test_pause_stack(void)
     CHECK(game_pause_reason() == PIPBOY_PAUSE_DEAD);
     game_pause_reset();
     CHECK(!game_is_paused());
+
+    /* A conversation must release only its own reason. */
+    game_push_pause(PIPBOY_PAUSE_INVENTORY);
+    game_push_pause(PIPBOY_PAUSE_DIALOGUE);
+    CHECK(game_pause_reason() == PIPBOY_PAUSE_DIALOGUE);
+    game_pop_pause(PIPBOY_PAUSE_DIALOGUE);
+    CHECK(game_is_paused());
+    CHECK(game_pause_reason() == PIPBOY_PAUSE_INVENTORY);
+    CHECK(game_pause_depth(PIPBOY_PAUSE_DIALOGUE) == 0);
+    game_pause_reset();
 }
 
 static void test_settings_roundtrip(void)

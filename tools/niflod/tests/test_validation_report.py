@@ -40,9 +40,34 @@ class ModelValidationReportTests(unittest.TestCase):
             limits=ValidationLimits(max_uv_error=-1.0),
             source_path=self.source)
         self.assertEqual(report["status"], "failed")
-        self.assertIn("uv_seams", report["failed"])
+        self.assertIn("uv_distortion", report["failed"])
         self.assertTrue(report["errors"], report)
-        self.assertTrue(any("uv_seams" in error for error in report["errors"]))
+        self.assertTrue(any("uv_distortion" in error for error in report["errors"]))
+
+    def test_missing_metrics_are_not_checked_not_passed(self):
+        report = validate(self.model, self.optimized, {})
+        self.assertEqual(report["status"], "not_checked")
+        self.assertNotEqual(report["status"], "passed")
+        self.assertIn("uv_error", report["not_checked"])
+        self.assertIn("meshes.after", report["not_checked"])
+        self.assertEqual(report["acceptance_level"], "none")
+
+    def test_scaled_uvs_are_a_uv_error(self):
+        broken = self.optimized.clone()
+        broken.meshes[0].uvs = broken.meshes[0].uvs * 100.0
+        metrics = metrics_report(self.model, broken)
+        self.assertGreater(metrics["uv_error"], 1.0)
+        report = validate(self.model, broken, metrics)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("uv_distortion", report["failed"])
+
+    def test_render_metrics_create_a_full_acceptance_level(self):
+        metrics = dict(self.metrics)
+        metrics["silhouette_error"] = 0.0
+        metrics["normal_error"] = 0.0
+        report = validate(self.model, self.optimized, metrics)
+        self.assertEqual(report["acceptance_level"], "full")
+        self.assertNotIn("silhouette_error", report["not_checked"])
 
     def test_passed_validation_has_no_errors(self):
         report = validate(

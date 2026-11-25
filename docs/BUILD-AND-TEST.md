@@ -45,6 +45,10 @@ py -3.13 -B -m unittest discover -s tools/niflod/tests
 py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
 py -3.13 -B -m unittest discover -s tools/converter/tests
 py -3.13 -B -m unittest discover -s tools/author/tests
+py -3.13 -B -m unittest discover -s tools/locopt/tests
+py -3.13 -B -m unittest discover -s tools/locopt/gui/tests
+py -3.13 -B -m unittest discover -s tools/studio/tests
+py -3 -B -m unittest discover -s tools/gameref
 git diff --check
 ```
 
@@ -52,17 +56,32 @@ Observed in the latest run:
 
 | Command | Result |
 |---|---|
-| `py -3.13 -B -m unittest discover -s tools/assets` | **171 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/assets` | **223 tests, OK** |
 | `py -3.13 -B -m unittest discover -s tools/niflod/tests` | **90 tests, OK** |
 | `py -3.13 -B -m unittest discover -s tools/niflod/texture/tests` | **19 tests, OK** |
 | `py -3.13 -B -m unittest discover -s tools/converter/tests` | **31 tests, OK** |
 | `py -3.13 -B -m unittest discover -s tools/author/tests` | **58 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/locopt/tests` | **86 tests, OK** |
+| `py -3.13 -B -m unittest discover -s tools/locopt/gui/tests` | **26 tests, OK** |
 | `git diff --check` | clean |
 
-Total: **369 tests, OK**.
+Total: **481 tests, OK**.
 
 The added cases cover validation errors, viewer report wording, the shared
 recipe schema and deterministic re-application.
+
+### Current counts (2026-11-13)
+
+The table above is the audit snapshot. Two suites were re-run against the
+current tree:
+
+| Command | Result |
+|---|---|
+| `py -3 -B -m unittest discover -s tools/assets` | **299 tests, OK** |
+| `py -3 -B -m unittest discover -s tools/gameref` | **110 tests, OK** |
+
+`tools/gameref` is new since the audit: the actor-value catalog, the `CTDA`
+condition core and leveled-list selection. See `docs/UPSTREAM-fnv_decomp.md`.
 
 Notes:
 
@@ -83,7 +102,13 @@ Select-String nl-tests.txt -Pattern '^Ran |^OK|^FAILED'
 | `tools/assets/test_assets.py` | ESM/NIF/BSA/DDS/F3M basics |
 | `tools/assets/test_cell.py` | Cell conversion |
 | `tools/assets/test_esm.py` | ESM parsing |
-| `tools/assets/test_game_data.py` | G5M round-trip, v2/v3 compatibility, dynamic records |
+| `tools/assets/test_game_data.py` | G5M round-trip, v2–v5 compatibility, dynamic records, items, containers, NPC inventories |
+| `tools/assets/test_npc_objects.py` | NPC records: flags, `FULL`/template/editor-ID name chain, capsule clamps, filtering |
+| `tools/assets/test_item_objects.py` | Item and container records: `LVLI` expansion (level bands, flags, chance-none), stack clamping, NPC inventories |
+| `tools/gameref/test_actor_values.py` | Actor-value catalog: 77 rows, sections, lookups |
+| `tools/gameref/test_conditions.py` | `CTDA` layout, operators, flags, AND/OR grouping, three-valued verdicts |
+| `tools/gameref/test_leveled.py` | Leveled-list bands, `LVLF` flags, chance-none, nesting, depth guard |
+| `tools/assets/test_item_index.py` | I5M1 catalog: display names, flags, collect, round-trip, bad magic, truncation |
 | `tools/assets/test_dynamic_objects.py` | Dynamic-object extraction: quaternions, box bodies, mass, materials, doors |
 | `tools/assets/test_terrain_bake.py` | Terrain compositing |
 | `tools/assets/test_trim_esm.py` | Test-ESM trimming |
@@ -93,6 +118,7 @@ Select-String nl-tests.txt -Pattern '^Ran |^OK|^FAILED'
 | `tools/niflod/texture/tests/` | Texture import, resize, mips, DDS, atlas, recipes, metrics |
 | `tools/converter/tests/` | VFS resolution, recipe packs, planning, build, validate/verify |
 | `tools/author/tests/` | Contracts, evidence, candidates, providers, sessions, recipes, engine, review, CLI, fixture suite |
+| `tools/locopt/tests/`, `tools/locopt/gui/tests/` | Location optimizer: scan, profile, candidates, validate, GUI models |
 | `platform/test/test_plat.c` | Platform layer (host, ASan/UBSan) |
 | `platform/fnvload/tools/test_*.py` | Trap/tool unit tests |
 | `tools/dataextract/test/run_test.sh` | Extraction fixture test (Linux shell) |
@@ -150,6 +176,14 @@ make
 
 `make data` reads the user's EXE locally and writes `fnv_data.o`. It does not
 copy game data out. `make` produces `fnvload.3dsx`.
+
+**Build provenance:** the Makefile is run from `platform/fnvload`, so its
+`build/%.o: platform/src/%.c` rule resolves to the gitignored local copy
+`platform/fnvload/platform/src/`, not the tracked `platform/src/`. After
+editing a tracked platform source, copy it into that local tree before `make`,
+or the change will not reach the binary. The two trees were identical on
+2026-11-13 apart from the save-directory fix, which was synced before the
+final build.
 
 Clean:
 
@@ -251,22 +285,31 @@ export PATH="/c/msys64/ucrt64/bin:$PATH"
 make -C platform/fnvload/tests run
 ```
 
-`make run` builds and runs all ten suites:
+`make run` builds and runs all seventeen suites:
 
 | Suite | Covers | Latest result |
 |---|---|---|
 | `test_pipboy` | Pip-Boy state, tabs, notifications, inventory | 154 checks, 0 failed |
-| `test_top_ui` | Top-screen HUD, crosshair, prompts, markers, dialogue | 147 checks, 0 failed |
+| `test_top_ui` | Top-screen HUD, crosshair, prompts, markers, dialogue, FPS readout | 155 checks, 0 failed |
 | `test_physics` | Shapes, quaternions, state machine, broadphase, solver, world step, sleep, interaction, projectiles, save, budget profiles, timing and peaks | 207 checks, 0 failed |
 | `test_save` | CES1 header/sections, CRC, truncation, slots, atomic replace, hooks, dynamic bridge | 167 checks, 0 failed |
-| `test_npc` | Actor spawn, capsule ray, damage/death, talk lines, wander, ground snap, NPCS section | 99 checks, 0 failed |
+| `test_npc` | Actor spawn, capsule ray, damage/death, talk lines, wander, ground snap, NPCS section | 143 checks, 0 failed |
 | `test_perf` | Frame ring, average/worst/1% low, memory trend, `perf:` line format | 96 checks, 0 failed |
 | `test_render_sort` | Material key, stable order, opaque vs transparent, transition counting | 66 checks, 0 failed |
 | `test_tex_budget` | VRAM/linear accounting, priority + LRU eviction, pinning, over-budget frames | 320 checks, 0 failed |
 | `test_lod_select` | Projected pixel size, level dead band, sub-pixel cull | 88 checks, 0 failed |
+| `test_cell_tier` | Full plus-shape, mid square ring, slack, mid/full exclusivity | 31 checks, 0 failed |
+| `test_occlusion` | Depth quantisation, occluder rasteriser, backface rule, max pyramid, conservative box test | 3,129 checks, 0 failed |
 | `test_combat` | Item catalog, weapon condition, fire/reload/melee, ammo reserve, Pip-Boy provider | 59 checks, 0 failed |
+| `test_loot` | Authored container contents, random fallback, corpse inventory | 110 checks, 0 failed |
+| `test_quest` | Quest stages, objectives, completion, save round-trip | 65 checks, 0 failed |
+| `test_effects` | Radiation, limb condition, chem effects, timers | 163 checks, 0 failed |
+| `test_audio` | Mixer voices, gain, pan, DSP buffer accounting | 162 checks, 0 failed |
+| `test_dialogue` | Dialogue tree, topics, conditions, bottom-screen layout | 53 checks, 0 failed |
+| `test_character` | C3M load/reject, bone roles, topological order, bind pose, arm drop, walk cycle | 78 checks, 0 failed |
+| `test_character_set` | CHR1 index, FormID lookup, LRU cache, eviction, pose through the cache | 81 checks, 0 failed |
 
-Total: **1,403 checks, 0 failed**. The optimization suites are pure host
+Total: **2,167 checks, 0 failed**. The optimization suites are pure host
 modules with no libctru dependency, so they run in CI as well as locally. See
 `docs/OPTIMIZATION-REPORT.md` and `docs/CHARACTER-CONTROLS.md`.
 
@@ -372,6 +415,11 @@ Options that matter for memory and determinism:
 - `--terrain-bake-size`, `--terrain-texture-size`, `--max-detail`;
 - `--max-texture`, `--max-normal`, `--max-cell-triangles`;
 - `--mesh-bin`, `--decimate`, `--lod-clip-near`;
+- `--character-mode preserve|experimental-cluster` (preserve is the default;
+  oversized source assets are an error, not silently clustered);
+- `--character-triangles` (only used by the experimental cluster mode);
+- `--no-mid-lod`, `--mid-drop-size` (the simplified `cell_<gx>_<gy>.mid`
+  entries the streaming mid ring uses; see `docs/formats/F3M.md` §2.3);
 - `--rebuild`, `--no-cache`.
 
 The world output is described in `docs/REPOSITORY-MAP.md` §4 and
@@ -514,6 +562,28 @@ Canonical contract: `docs/AUTHOR.md`. The fixture suite is the gate before any
 canary or base-game run. It generates synthetic NIF/DDS/PNG/BSA/MO2 fixtures
 and requires no game files.
 
+### 7.8 Studio application layer
+
+```powershell
+py -3.13 -B -m unittest discover -s tools/studio/tests
+py -3.13 -m tools.studio capabilities
+py -3.13 -m tools.studio init D:\celite\demo --source D:\mods\model.nif
+py -3.13 -m tools.studio run D:\celite\demo --wait
+py -3.13 -m tools.studio serve D:\celite\demo --port 8765
+py -3.13 -m tools.studio init D:\celite\pack --source D:\Game\Data `
+    --kind asset_pack --mod D:\mods\A --mod D:\mods\B
+py -3.13 -m tools.studio run D:\celite\pack --ratios 0.5 --limit 8 --wait
+py -3.13 -m tools.studio export-pack D:\celite\pack --run <run-id> --wait
+py -3.13 -m tools.studio provider set D:\celite\demo `
+    --model <model-id> --persist
+```
+
+The studio calls the same deterministic modules as the CLIs. Interactive UI
+state lives in SQLite; portable output is in `exports/<id>/`. Advisory AI is
+text-only, opt-in, budgeted and cannot approve. Contract, security model and
+current limitations: `docs/STUDIO.md`. Studio tests use synthetic fixtures and
+include real child-process, mock HTTP provider and two-mod-override cases.
+
 ---
 
 ## 8. CI
@@ -551,7 +621,7 @@ normal behavior. Do not remove or rename them during restructuring.
 | `auto.txt` | `main.cpp` | No button prompts |
 | `master.txt` | `main.cpp` | Master file name |
 | `spawn.txt` | game/world | Spawn override `x y z yaw [pitch]` |
-| `autoplay.txt` | game/world | Unattended input (`turn`, `look`, `pan`) |
+| `autoplay.txt` | game/world | Unattended input (`turn`, `look`, `combat`, `talk`, `still`) |
 | `maxframes.txt` | world | Stop after N frames |
 | `frametrace.txt` | world | Per-pass GPU sync/log (large timing distortion) |
 | `nosky.txt` | world | Skip sky |
@@ -590,6 +660,7 @@ normal behavior. Do not remove or rename them during restructuring.
 | `readdelay.txt` | diagnostics | `<ms> [<KiB>]` read delay. Bypasses `textures.pak` so the per-file cost is still simulated |
 | `readchunk.txt` | diagnostics | Chunked read mode |
 | `readtime.txt` | diagnostics | Log the open / size / read / close split for every read over 20 ms. This is what showed that 87% of the texture load time is `fopen`/`fclose`, not bytes |
+| `physdebug.txt` | physics | Log every resolved shot: candidate distances, selected body, state/type/shape/mass, hit point, impulse and velocity before/after. Off by default; never enable for a performance run |
 
 Before an A/B run, remove all debug files that are not part of the experiment.
 
@@ -668,6 +739,10 @@ py -3.13 -B -m unittest discover -s tools/niflod/tests
 py -3.13 -B -m unittest discover -s tools/niflod/texture/tests
 py -3.13 -B -m unittest discover -s tools/converter/tests
 py -3.13 -B -m unittest discover -s tools/author/tests
+py -3.13 -B -m unittest discover -s tools/locopt/tests
+py -3.13 -B -m unittest discover -s tools/locopt/gui/tests
+py -3.13 -B -m unittest discover -s tools/studio/tests
+py -3 -B -m unittest discover -s tools/gameref
 git diff --check
 ```
 

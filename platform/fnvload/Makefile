@@ -12,28 +12,36 @@ ARCH      := -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft
 PYTHON    ?= python
 EXE       ?= FalloutNV.exe
 UNITS     ?= units.json
-CFLAGS    := $(ARCH) -std=gnu11 -O2 -ffunction-sections -fdata-sections -Wall -Wno-unused-parameter -D__3DS__ -I$(CTRU)/include
+OPENDSP   := ../../third_party/opendsp
+CFLAGS    := $(ARCH) -std=gnu11 -O2 -ffunction-sections -fdata-sections -Wall -Wno-unused-parameter -D__3DS__ -I$(CTRU)/include -I$(OPENDSP)/include
 PLAT      := core sync thread timemem file misc msvcrt crt init shims os_3ds
 PLATOBJ   := $(PLAT:%=build/%.o)
 # imports.o is linked as an OBJECT, not from the archive: fnv_data.o defines every __fnv_imp_* as a weak trap,
 # which would keep an archive member from being loaded (and the weak trap would win).
 IMPOBJ    := build/imports.o
 BUILDID   := build/build_id.o
-GAMESRC   := render_f3m stream game_data collision player hud interact game render_test world world_run read_delay \
+GAMESRC   := render_f3m f3m_validate stream cell_tier game_data collision player hud interact game render_test world world_run read_delay \
              game_pause game_state save_format save_player save_inventory save_world \
              save_quests save_physics save_metadata save_npc save_game save_debug \
-             save_physics_bridge npc \
-             item combat inventory_runtime \
+             save_gameplay \
+             save_physics_bridge npc character character_set hitbox \
+             character_detail \
+             dialogue_metrics \
+             item item_catalog combat inventory_runtime loot quest effects audio audio_mix dialogue \
+             dialogue_camera \
+             gameplay script_vm script_host \
+             dialogue_voice \
              pipboy pipboy_theme pipboy_text pipboy_draw pipboy_assets \
              pipboy_input pipboy_state pipboy_notify pipboy_settings pipboy_inventory \
              pipboy_stat pipboy_items pipboy_data pipboy_map \
              top_ui top_ui_theme top_ui_draw top_ui_text top_ui_crosshair top_ui_prompt \
              top_ui_feedback top_ui_status top_ui_markers top_ui_dialogue top_ui_assets \
+             top_ui_fps \
              ui_textures ui_font_data ui_icon_data \
              physics_shapes physics_events physics_objects physics_broadphase \
              physics_solver physics physics_interaction physics_projectiles \
-             physics_save physics_debug event_log \
-             perf_report render_sort tex_budget lod_select tex_pack
+             physics_save physics_debug prop_render event_log \
+             perf_report render_sort tex_budget lod_select occlusion tex_pack
 UI_BIN    := build/ui_font_monofonto_t3x.o build/ui_font_fixedsys_t3x.o \
              build/ui_icons_t3x.o build/ui_compass_t3x.o
 GAMEOBJ   := $(GAMESRC:%=build/%.o) build/meshview_shbin.o \
@@ -166,7 +174,8 @@ tls_own.o: inputs/tls_own.txt tools/gen_tls_stubs.py
 # The libraries are given too, so that a real function from libc/libctru is never shadowed by a trap.
 LIBS = $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libc.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libm.a) \
        $(shell $(PREFIX)gcc $(ARCH) -print-libgcc-file-name) $(CTRU)/lib/libcitro3d.a $(CTRU)/lib/libctru.a \
-       $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libsysbase.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=3dsx_crt0.o)
+       $(shell $(PREFIX)gcc $(ARCH) -print-file-name=libsysbase.a) $(shell $(PREFIX)gcc $(ARCH) -print-file-name=3dsx_crt0.o) \
+       $(OPENDSP)/lib/libopendsp.a
 named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(GAMEOBJ) tools/gen_named_traps.py runtime.ld
 	$(PYTHON) tools/gen_named_traps.py --nm $(PREFIX)nm --tls inputs/tls_own.txt --provided inputs/aliases.ld fnv_data.ld data_alias.ld runtime.ld --out named_traps.s \
 	    @objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.a main.o $(BUILDID) $(GAMEOBJ) $(LIBS)
@@ -175,7 +184,7 @@ named_traps.o: data_alias.ld objs.txt fnv_data.o tls_own.o $(IMPOBJ) libfnvplat.
 fnvload.elf: main.o objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a $(BUILDID) $(GAMEOBJ) tools/verify_boot.py runtime.ld
 	$(PREFIX)g++ -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,--no-warn-mismatch -Wl,--wrap=free -Wl,--wrap=realloc -Wl,--wrap=__fnv_F_00401170 -Wl,--wrap=__fnv_F_008a1760 -Wl,--wrap=__fnv_F_00445a10 -Wl,--wrap=__fnv_F_00410020 -Wl,--wrap=__fnv_F_005f0b00 -Wl,-Map,fnvload.map \
 	    main.o $(BUILDID) $(GAMEOBJ) build/shims.o @objs.txt fnv_data.o tls_own.o $(IMPOBJ) named_traps.o libfnvplat.a fnv_data.ld data_alias.ld inputs/aliases.ld runtime.ld \
-	    -L$(CTRU)/lib -lcitro3d -lctru -lm -o $@
+	    -L$(CTRU)/lib -lcitro3d -lctru $(OPENDSP)/lib/libopendsp.a -lm -o $@
 	$(PYTHON) tools/verify_boot.py --nm $(PREFIX)nm --elf $@ --traps named_traps.o
 
 fnvload.3dsx: fnvload.elf

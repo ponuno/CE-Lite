@@ -1,0 +1,10 @@
+# Exact versions used for the verified CELite Studio 0.1.0 Windows x64 build.
+# Use this file for a reproducible release; requirements.txt stays the looser
+# developer/runtime range.
+fastapi==0.162.0
+uvicorn==0.54.0
+numpy==2.2.6
+Pillow==11.2.1
+pywebview==6.1
+pythonnet==3.0.5
+pyinstaller==6.16.0

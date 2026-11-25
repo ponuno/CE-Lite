@@ -13,12 +13,19 @@
 #include "save_physics.h"
 #include "save_player.h"
 #include "save_quests.h"
+#include "save_gameplay.h"
+
+static u8 s_gameplay_payload[SAVE_MAX_GAMEPLAY];
+static u32 s_gameplay_size;
+static bool s_gameplay_present;
+static bool s_gameplay_legacy;
 #include "save_world.h"
 #include "game_state.h"
 
 static char s_root[192] = SAVE_DIR_DEFAULT;
 static SaveGameHooks s_hooks;
 static u64 (*s_clock)(void);
+static SaveIoFaultFn s_io_fault;
 static u32 s_max_file_size = SAVE_MAX_FILE_SIZE;
 static bool s_verbose;
 
@@ -68,6 +75,16 @@ const SaveGameHooks* save_game_hooks(void)
 void save_game_set_clock(u64 (*clock)(void))
 {
     s_clock = clock;
+}
+
+void save_game_set_io_fault(SaveIoFaultFn fn)
+{
+    s_io_fault = fn;
+}
+
+static bool io_fault(SaveIoStep step, int slot, const char* path)
+{
+    return s_io_fault && s_io_fault(step, slot, path);
 }
 
 void save_game_set_max_file_size(u32 size)
@@ -263,12 +280,19 @@ static SaveResult atomic_write(int slot, const u8* data, u32 size, u32 crc,
         !save_game_slot_path(slot, SAVE_BAK_EXT, bak, sizeof bak))
         return SAVE_INTERNAL_ERROR;
 
+    if (io_fault(SAVE_IO_WRITE_TMP, slot, tmp))
+        return SAVE_IO_ERROR;
     result = write_file(tmp, data, size);
     if (result != SAVE_OK)
         return result;
 
     /* Do not report success before the bytes on disk have been read back and
      * their header, size and CRC checked. */
+    if (io_fault(SAVE_IO_VERIFY_TMP, slot, tmp))
+    {
+        remove(tmp);
+        return SAVE_IO_ERROR;
+    }
     result = verify_file(tmp, size, crc, world_id, timestamp);
     if (result != SAVE_OK)
     {
@@ -279,16 +303,24 @@ static SaveResult atomic_write(int slot, const u8* data, u32 size, u32 crc,
     had_previous = file_exists(sav);
     if (had_previous)
     {
+        if (io_fault(SAVE_IO_REMOVE_BAK, slot, bak))
+        {
+            remove(tmp);
+            return SAVE_IO_ERROR;
+        }
         remove(bak);
-        if (rename(sav, bak) != 0)
+        if (io_fault(SAVE_IO_RENAME_BAK, slot, bak) || rename(sav, bak) != 0)
         {
             remove(tmp);
             return SAVE_IO_ERROR;
         }
     }
-    if (rename(tmp, sav) != 0)
+    if (io_fault(SAVE_IO_RENAME_PUBLISH, slot, sav) || rename(tmp, sav) != 0)
     {
-        if (had_previous)
+        /* Put the previous slot back.  If even the rollback fails the old
+         * bytes still exist as slotN.bak; the caller sees a failure and the
+         * live state is never replaced by a partial file. */
+        if (had_previous && !io_fault(SAVE_IO_ROLLBACK, slot, sav))
             rename(bak, sav);
         remove(tmp);
         return SAVE_IO_ERROR;
@@ -334,6 +366,28 @@ static SaveResult write_sections(int slot, SaveWriter* w, GameState* gs)
     game_state_metadata_to_save(gs, &metadata);
     result = save_metadata_write(w, &metadata);
     if (result != SAVE_OK) return result;
+
+    /* Format 2 always carries the gameplay section, even when no pack is
+     * loaded (the payload is then empty).  That keeps "missing section" a
+     * corruption signal rather than a normal state. */
+    {
+        u32 size = 0;
+        if (s_hooks.collect_gameplay)
+        {
+            if (!s_hooks.collect_gameplay(s_hooks.user, NULL, 0, &size))
+                return SAVE_INTERNAL_ERROR;
+            if (size > SAVE_MAX_GAMEPLAY)
+                return SAVE_BAD_SECTION;
+            if (size > 0 &&
+                !s_hooks.collect_gameplay(s_hooks.user, s_gameplay_payload,
+                                          sizeof s_gameplay_payload, &size))
+                return SAVE_INTERNAL_ERROR;
+        }
+        result = save_gameplay_write(w, size > 0 ? s_gameplay_payload : NULL,
+                                     size);
+        if (result != SAVE_OK)
+            return result;
+    }
     return SAVE_OK;
 }
 
@@ -545,6 +599,33 @@ static SaveResult load_sections(const SaveFileView* view, const u8* data,
     if (state->world_id != 0 && view->header.world_id != 0 &&
         state->world_id != view->header.world_id)
         return SAVE_BAD_SECTION;
+
+    /* GAMEPLAY is opaque to this layer.  A version-1 file predates imported
+     * quest state, so its absence is a documented legacy migration, not a
+     * corrupt file; a version-2 file must carry the section. */
+    s_gameplay_present = false;
+    s_gameplay_legacy = false;
+    s_gameplay_size = 0;
+    section = save_format_find_section(view, SAVE_SECTION_GAMEPLAY);
+    if (section)
+    {
+        save_reader_init(&reader, data + section->payload_offset, section->size);
+        result = save_gameplay_read(&reader, section->version, section->size,
+                                    s_gameplay_payload,
+                                    sizeof s_gameplay_payload,
+                                    &s_gameplay_size);
+        if (result != SAVE_OK)
+            return result;
+        s_gameplay_present = true;
+    }
+    else if (view->header.format_version >= SAVE_FORMAT_VERSION)
+    {
+        return SAVE_BAD_SECTION;
+    }
+    else
+    {
+        s_gameplay_legacy = true;
+    }
     return SAVE_OK;
 }
 
@@ -586,6 +667,27 @@ SaveResult save_game_load_result(int slot)
     if (result != SAVE_OK)
         return finish_load_failure(slot, result, "section");
 
+    /* Validate the imported gameplay payload against the loaded pack before
+     * any live state changes.  A mismatch aborts the whole load. */
+    if (s_gameplay_present && s_hooks.prepare_gameplay)
+    {
+        char message[128];
+        message[0] = '\0';
+        if (!s_hooks.prepare_gameplay(s_hooks.user, s_gameplay_payload,
+                                      s_gameplay_size, message,
+                                      sizeof message))
+        {
+            save_debug_log("slot %d gameplay state rejected: %s", slot,
+                           message[0] ? message : "incompatible");
+            if (message[0])
+                notify(true, message);
+            return finish_load_failure(slot, SAVE_BAD_SECTION, "gameplay");
+        }
+    }
+    if (s_gameplay_legacy)
+        save_debug_log("slot %d legacy save: no imported gameplay state",
+                       slot);
+
     /* The destination world must be ready before any live state changes. */
     if (s_hooks.prepare_world &&
         !s_hooks.prepare_world(s_hooks.user, s_staged.world_id,
@@ -593,6 +695,10 @@ SaveResult save_game_load_result(int slot)
         return finish_load_failure(slot, SAVE_MISSING_WORLD, "world");
 
     game_state_commit(&s_staged);
+
+    if (s_gameplay_present && s_hooks.apply_gameplay)
+        s_hooks.apply_gameplay(s_hooks.user, s_gameplay_payload,
+                               s_gameplay_size);
 
     if (s_hooks.apply_player)
     {

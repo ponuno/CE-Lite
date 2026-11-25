@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "physics_solver.h"
+#include "physics_shapes.h"
 
 static float dot3(const float a[3], const float b[3])
 {
@@ -30,7 +31,10 @@ void physics_solver_config_default(PhysicsSolverConfig* config)
     config->iterations = 4;
     config->position_correction = 1.0f;
     config->position_bias = 0.0f;
-    config->penetration_slop = 0.5f;
+    /* Small slop: 0.5 left a visible half-unit gap/penetration cycle on a
+     * resting bottle (it read as a float).  The centre terrain contact is
+     * stable enough for 0.05. */
+    config->penetration_slop = 0.05f;
     config->max_linear_velocity = 2500.0f;
     config->max_angular_velocity = 12.0f;
     config->restitution_threshold = 60.0f;
@@ -76,27 +80,35 @@ bool physics_solver_add(PhysicsSolver* solver, int a, int b,
     return true;
 }
 
-/* Inverse mass and inertia of one side.  A static side (index < 0) has zero
- * inverse mass, which makes the impulse math fall out naturally. */
-static void side_mass(const PhysicsBodyPool* pool, int index, float* inv_mass,
-                      float* inv_inertia)
+/* Inverse mass of one side.  A static side (index < 0) has zero inverse
+ * mass, which makes the impulse math fall out naturally.  The angular part is
+ * handled by angular_term() with the body-local inertia tensor. */
+static float side_inv_mass(const PhysicsBodyPool* pool, int index)
 {
-    if (index < 0)
-    {
-        *inv_mass = 0.0f;
-        *inv_inertia = 0.0f;
-        return;
-    }
+    if (index < 0) return 0.0f;
     const PhysicsBody* body = &pool->bodies[index];
     const PhysicsBodyRuntime* rt = &pool->runtime[index];
-    if (body->type != PHYSICS_DYNAMIC || !body->enabled)
-    {
-        *inv_mass = 0.0f;
-        *inv_inertia = 0.0f;
-        return;
-    }
-    *inv_mass = rt->inv_mass;
-    *inv_inertia = rt->inv_inertia;
+    if (body->type != PHYSICS_DYNAMIC || !body->enabled) return 0.0f;
+    return rt->inv_mass;
+}
+
+/* r x n, transformed through the body-local principal inverse inertia and
+ * back to world space.  This is the angular part of the effective mass. */
+static float angular_term(const PhysicsBodyPool* pool, int index,
+                          const float r[3], const float n[3])
+{
+    if (index < 0) return 0.0f;
+    const PhysicsBody* body = &pool->bodies[index];
+    const PhysicsBodyRuntime* rt = &pool->runtime[index];
+    float rn[3], local[3], world[3];
+    if (body->type != PHYSICS_DYNAMIC || !body->enabled) return 0.0f;
+    cross3(r, n, rn);
+    physics_quat_rotate_inv(body->rotation, rn, local);
+    local[0] *= rt->inv_inertia_local[0];
+    local[1] *= rt->inv_inertia_local[1];
+    local[2] *= rt->inv_inertia_local[2];
+    physics_quat_rotate(body->rotation, local, world);
+    return dot3(rn, world);
 }
 
 static void apply_impulse(PhysicsBodyPool* pool, int index,
@@ -110,11 +122,16 @@ static void apply_impulse(PhysicsBodyPool* pool, int index,
     body->linear_velocity[0] += sign * impulse[0] * rt->inv_mass;
     body->linear_velocity[1] += sign * impulse[1] * rt->inv_mass;
     body->linear_velocity[2] += sign * impulse[2] * rt->inv_mass;
-    float torque[3];
+    float torque[3], local[3], world[3];
     cross3(r, impulse, torque);
-    body->angular_velocity[0] += sign * torque[0] * rt->inv_inertia;
-    body->angular_velocity[1] += sign * torque[1] * rt->inv_inertia;
-    body->angular_velocity[2] += sign * torque[2] * rt->inv_inertia;
+    physics_quat_rotate_inv(body->rotation, torque, local);
+    local[0] *= rt->inv_inertia_local[0];
+    local[1] *= rt->inv_inertia_local[1];
+    local[2] *= rt->inv_inertia_local[2];
+    physics_quat_rotate(body->rotation, local, world);
+    body->angular_velocity[0] += sign * world[0];
+    body->angular_velocity[1] += sign * world[1];
+    body->angular_velocity[2] += sign * world[2];
 }
 
 static void clamp_velocity(PhysicsBody* body, const PhysicsSolverConfig* cfg)
@@ -147,20 +164,17 @@ void physics_solver_solve(PhysicsSolver* solver, float dt)
     for (int i = 0; i < solver->count; ++i)
     {
         PhysicsContactPoint* c = &solver->contacts[i];
-        float inv_ma, inv_ia, inv_mb, inv_ib;
-        side_mass(pool, c->a, &inv_ma, &inv_ia);
-        side_mass(pool, c->b, &inv_mb, &inv_ib);
+        float inv_ma = side_inv_mass(pool, c->a);
+        float inv_mb = side_inv_mass(pool, c->b);
         float ra[3] = { 0.0f, 0.0f, 0.0f };
         float rb[3] = { 0.0f, 0.0f, 0.0f };
         if (c->a >= 0)
             sub3(c->point, pool->bodies[c->a].position, ra);
         if (c->b >= 0)
             sub3(c->point, pool->bodies[c->b].position, rb);
-        float rna[3], rnb[3];
-        cross3(ra, c->normal, rna);
-        cross3(rb, c->normal, rnb);
         float k = inv_ma + inv_mb +
-                  inv_ia * dot3(rna, rna) + inv_ib * dot3(rnb, rnb);
+                  angular_term(pool, c->a, ra, c->normal) +
+                  angular_term(pool, c->b, rb, c->normal);
         c->effective_mass = k > 1e-6f ? 1.0f / k : 0.0f;
     }
 
@@ -170,9 +184,8 @@ void physics_solver_solve(PhysicsSolver* solver, float dt)
         {
             PhysicsContactPoint* c = &solver->contacts[i];
             if (c->effective_mass <= 0.0f) continue;
-            float inv_ma, inv_ia, inv_mb, inv_ib;
-            side_mass(pool, c->a, &inv_ma, &inv_ia);
-            side_mass(pool, c->b, &inv_mb, &inv_ib);
+            float inv_ma = side_inv_mass(pool, c->a);
+            float inv_mb = side_inv_mass(pool, c->b);
             float ra[3] = { 0.0f, 0.0f, 0.0f };
             float rb[3] = { 0.0f, 0.0f, 0.0f };
             if (c->a >= 0)
@@ -242,12 +255,9 @@ void physics_solver_solve(PhysicsSolver* solver, float dt)
                     tangent[0] /= tlen;
                     tangent[1] /= tlen;
                     tangent[2] /= tlen;
-                    float rta[3], rtb[3];
-                    cross3(ra, tangent, rta);
-                    cross3(rb, tangent, rtb);
                     float kt = inv_ma + inv_mb +
-                               inv_ia * dot3(rta, rta) +
-                               inv_ib * dot3(rtb, rtb);
+                               angular_term(pool, c->a, ra, tangent) +
+                               angular_term(pool, c->b, rb, tangent);
                     if (kt > 1e-6f)
                     {
                         float jt = -tlen / kt;
@@ -275,9 +285,8 @@ void physics_solver_solve(PhysicsSolver* solver, float dt)
         PhysicsContactPoint* c = &solver->contacts[i];
         float depth = c->depth - cfg->penetration_slop;
         if (depth <= 0.0f) continue;
-        float inv_ma, inv_ia, inv_mb, inv_ib;
-        side_mass(pool, c->a, &inv_ma, &inv_ia);
-        side_mass(pool, c->b, &inv_mb, &inv_ib);
+        float inv_ma = side_inv_mass(pool, c->a);
+        float inv_mb = side_inv_mass(pool, c->b);
         float sum = inv_ma + inv_mb;
         if (sum <= 0.0f) continue;
         float correction = depth * cfg->position_correction / sum;

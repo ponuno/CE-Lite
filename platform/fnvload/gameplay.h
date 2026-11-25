@@ -1,5 +1,5 @@
-/* Shared gameplay state: quests, dialogue-less script execution, and the host
- * commands that connect the two.
+/* Shared gameplay state: quests, dialogue selection and the host commands that
+ * connect the two.
  *
  * This is the canonical state the gameplay plan asks for.  The pack
  * (`G6M1`, see docs/formats/G6M.md) carries the records; this module owns the
@@ -45,8 +45,14 @@ extern "C" {
 #define GMP_MAX_RESPONSES 4096
 #define GMP_MAX_LINKS 8192
 #define GMP_MAX_NEXT 8192
-#define GMP_DIALOGUE_CHOICES 8
+#define GMP_DIALOGUE_CHOICES 32
 #define GMP_QUEST_SCRIPT_INTERVAL 0.25f
+
+/* Persistent gameplay state.  Mutable quests (stage, flags, objective masks,
+ * variables), reputation, XP, the dialogue clock and the said-once flags are
+ * owned here; this module is also the only writer of their serialized form. */
+#define GMP_SAVE_VERSION 1u
+#define GMP_SAVE_MAX_BYTES 32768u
 
 #define GMP_QUEST_STARTED 0x01u
 #define GMP_QUEST_COMPLETED 0x02u
@@ -255,8 +261,14 @@ bool gameplay_dialogue_begin_at(uint32_t info_form, uint32_t speaker_ref,
                                 uint32_t speaker_base, uint32_t player_ref);
 bool gameplay_dialogue_active(void);
 bool gameplay_dialogue_ended(void);
+/* True when the pack has at least one reply for this base form.  Used to pick
+ * a conversation partner without guessing. */
+bool gameplay_has_dialogue_for(uint32_t base_form);
 /* Current NPC line, or "" when a choice is expected. */
 const char* gameplay_dialogue_line(void);
+/* INFO FormID and response index of the line currently shown, or 0/-1. */
+uint32_t gameplay_dialogue_info_form(void);
+int gameplay_dialogue_response_index(void);
 /* Advances to the next line of the same reply.  When the reply is over it
  * runs the end script, follows the next-info chain, and otherwise builds the
  * player's choices.  Returns false when the conversation ended. */
@@ -266,6 +278,32 @@ const char* gameplay_dialogue_choice(int index);
 /* Selects a choice; the topic's first passing reply starts playing. */
 bool gameplay_dialogue_choose(int index);
 void gameplay_dialogue_end(void);
+/* Last result-script failure in this conversation, or NULL.  The UI shows it
+ * instead of claiming the reply's effects ran. */
+const char* gameplay_dialogue_error(void);
+void gameplay_dialogue_clear_error(void);
+
+/* --- persistent state --------------------------------------------------- */
+
+/* Fingerprint/size identify the pack a save belongs to.  Both are computed
+ * once at load; a save made against another pack is rejected explicitly. */
+uint32_t gameplay_pack_fingerprint(void);
+uint32_t gameplay_pack_size(void);
+/* Bytes needed by gameplay_state_write for the current state. */
+uint32_t gameplay_state_size(void);
+/* Serialize into `out`.  The writer is bounded; a short buffer returns false
+ * instead of a truncated payload. */
+bool gameplay_state_write(uint8_t* out, uint32_t capacity, uint32_t* out_size);
+/* Parse and validate without touching the live state.  Returns false and sets
+ * gameplay_state_error() when the pack, version or a count does not match.
+ * gameplay_state_apply() commits a validated payload atomically and never
+ * re-runs stage, quest or INFO scripts. */
+bool gameplay_state_prepare(const uint8_t* data, uint32_t size);
+bool gameplay_state_apply(void);
+void gameplay_state_discard(void);
+const char* gameplay_state_error(void);
+/* Convenience for host tests: prepare + apply. */
+bool gameplay_state_read(const uint8_t* data, uint32_t size);
 int32_t gameplay_reputation(uint32_t faction);
 int32_t gameplay_xp(void);
 float gameplay_game_hour(void);

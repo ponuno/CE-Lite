@@ -19,13 +19,49 @@ class ValidationTests(unittest.TestCase):
         cls.candidate = selected_candidate(cls.graph, cls.report["budget"])
         cls.summary = fixture_summary(cls.graph, cls.candidate, cls.report)
 
-    def test_fixture_candidate_passes(self):
+    def test_fixture_candidate_needs_built_payload(self):
         result = validate_mod.validate_candidate(
             self.graph, self.report, self.candidate, summary=self.summary)
-        self.assertEqual(result["status"], "passed", result["failed"])
+        self.assertEqual(result["status"], "needs_review", result["failed"])
         self.assertIn("protected_refs_touched", result["passed"])
         self.assertIn("doors_present", result["passed"])
         self.assertIn("summary_reconcile", result["passed"])
+        self.assertIn("collision_payload", result["not_checked"])
+        self.assertFalse(result["accepted_for_apply"])
+
+    def test_built_payload_can_accept(self):
+        built = {
+            "collision_triangles":
+                self.candidate["after"]["collision_triangles"],
+        }
+        result = validate_mod.validate_candidate(
+            self.graph, self.report, self.candidate, summary=self.summary,
+            built=built)
+        self.assertEqual(result["status"], "passed", result["failed"])
+        self.assertTrue(result["accepted_for_apply"])
+        self.assertEqual(result["evidence_level"], "built")
+
+    def test_protected_cut_is_detected_even_with_empty_declared_list(self):
+        candidate = dict(self.candidate)
+        protected = self.graph.protected_ref_ids()[0]
+        candidate["protected_refs_touched"] = []
+        candidate["cuts"] = list(candidate["cuts"]) + [{
+            "cut_id": "cut-test-protected",
+            "operation": "cap_refs",
+            "scope": {"ref": protected},
+            "before": {"refs": 1},
+            "after": {"refs": 0},
+            "delta": {"refs": -1},
+            "reason": "test",
+            "evidence": ["test"],
+        }]
+        result = validate_mod.validate_candidate(
+            self.graph, self.report, candidate, summary=None)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("protected_refs_touched", result["failed"])
+        self.assertIn("derived", " ".join(
+            check["detail"] for check in result["checks"]
+            if check["id"] == "protected_refs_touched"))
 
     def test_removing_a_door_fails(self):
         candidate = dict(self.candidate)

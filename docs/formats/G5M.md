@@ -1,15 +1,16 @@
 # G5M1 game-data sidecar format
 
-Status: canonical contract for version 4.
+Status: canonical contract for version 5.
 
 - Producer/reader: `tools/assets/game_data.py`.
 - Runtime reader: `platform/fnvload/game_data.c`.
 - Purpose: data the renderer does not store: terrain heights, spawn, door
-  links, static collision shapes, dynamic physics objects and placed actors.
+  links, static collision shapes, dynamic physics objects, placed actors,
+  loose items, container contents and NPC inventories.
 - Endianness: little-endian.
 - Alignment: none; fields are written and read sequentially with no padding.
 - Variability: variable-length door/shape/dynamic arrays and terrain grids.
-- Strings: none in G5M1.
+- Strings: one fixed 32-byte ASCII name per NPC record (section 7).
 
 ---
 
@@ -18,7 +19,7 @@ Status: canonical contract for version 4.
 | Type | Field | Notes |
 |---|---|---|
 | `char[4]` | magic | `G5M1` |
-| `u32` | version | 4 when written; readers accept 2, 3 and 4 |
+| `u32` | version | 5 when written; readers accept 2, 3, 4 and 5 |
 | `u32` | scene_count | current reader limit: 64 |
 
 Then `scene_count` scene records.
@@ -73,8 +74,12 @@ After all cells:
 | shape records | | see section 5 |
 | `u32` | dynamic_count | **v3+ only**; current reader limit: 65536 |
 | dynamic records | | **v3+ only**; see section 6 |
-| `u32` | npc_count | **v4 only**; current reader limit: 65536 |
-| npc records | | **v4 only**; see section 7 |
+| `u32` | npc_count | **v4+ only**; current reader limit: 65536 |
+| npc records | | **v4+ only**; see section 7 |
+| `u32` | item_count | **v5 only**; current reader limit: 65536 |
+| item records | | **v5 only**; see section 8 |
+| `u32` | container_count | **v5 only**; current reader limit: 65536 |
+| container records | | **v5 only**; see section 9 |
 
 Terrain is always present. A cell without LAND data must still write the grid
 (the converter uses a flat/zero or fallback grid) and clear
@@ -83,7 +88,9 @@ Terrain is always present. A cell without LAND data must still write the grid
 The dynamic section is the only difference between v2 and v3. A v2 file ends
 the cell record after the last shape; a v3 file always writes `dynamic_count`,
 even when it is zero. The NPC section is the only difference between v3 and
-v4: a v4 file always writes `npc_count`, even when it is zero.
+v4: a v4 file always writes `npc_count`, even when it is zero. The item and
+container sections are the only difference between v4 and v5: a v5 file always
+writes both counts, even when they are zero.
 
 ### 3.1 Cell flags
 
@@ -246,9 +253,15 @@ is 4 or 5.
 | `f32` | height | interaction capsule height |
 | `char[32]` | name | NUL-padded ASCII display name |
 
-The capsule is vertical: feet at `pos[2]`, radius around the Z axis, height
-up. A record with a non-positive radius or height is repaired by the runtime
-to 16 / 72 and logged; the converter already clamps them.
+`pos[2]` is the actor's feet and `height` runs up from there to the top of
+the head. A record with a non-positive radius or height is repaired by the
+runtime to 16 / 128 and logged; the converter already clamps them.
+
+The runtime does not use `radius`/`height` as a single capsule. It lays out a
+set of body-part capsules -- head, torso, pelvis, two arms, two legs for a
+humanoid, body plus head for a quadruped -- scaled from `height`, so a shot
+reports which part it struck and the damage is scaled accordingly. See
+`platform/fnvload/hitbox.h`.
 
 ### 7.1 NPC flags
 
@@ -261,24 +274,111 @@ to 16 / 72 and logged; the converter already clamps them.
 | 0x0010 | `NPC_FLAG_TRADER` | trader greeting line |
 | 0x0020 | `NPC_FLAG_GUARD` | guard greeting line |
 | 0x0040 | `NPC_FLAG_PERSISTENT` | always streamed with the cell |
+| 0x0080 | `NPC_FLAG_HUMANOID` | biped: use the humanoid body-part layout, not the quadruped one |
 
 Flags are append-only and must stay in sync with `platform/fnvload/npc.h` and
 `platform/fnvload/game_data.h`.
 
+The `name` field is the record's `FULL` subrecord — the string the game shows
+in the dialogue box and the crosshair label ("Doc Mitchell", "Goodsprings
+Settler"). When a base object has no `FULL`, the converter follows its `TPLT`
+template chain and uses the first template that has one; a leveled actor such
+as `LvlGoodspringsPowderGanger` therefore still reads "Powder Ganger". Only
+when the whole chain is nameless does the converter fall back to the editor
+ID, and then it strips the template/spawner prefix and size qualifier
+(`VSpawnTier1CoyoteMed` -> "Coyote"). An editor ID that starts with an acronym
+run is kept verbatim, because splitting it reads worse than the ID itself.
+
 ---
 
-## 8. Error handling
+## 8. Item record (v5)
+
+`ITEM_RECORD`, `<III 3f 3f i i f`, 48 bytes.
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | form_id | REFR form ID; unique within the cell |
+| `u32` | base_form_id | the concrete item base object, after leveled-list expansion |
+| `u32` | flags | `G5M_FLAG_*` bits, see 8.1 |
+| `f32[3]` | pos | world position |
+| `f32[3]` | rot | Euler rotation, radians |
+| `i32` | count | stack size, 1..9999 |
+| `i32` | value | caps per unit, from the base object's `DATA` |
+| `f32` | weight | pounds per unit, from the base object's `DATA` |
+
+A loose item is a reference the player can pick up without opening a
+container. References that already became a dynamic physics body are not
+repeated here: those carry `G5M_FLAG_PICKUP` in the dynamic record instead.
+
+### 8.1 Item flags
+
+| Bit | Name | Meaning |
+|---:|---|---|
+| 0x0001 | `G5M_ITEM_WEAPON` | weapon |
+| 0x0002 | `G5M_ITEM_AID` | aid, food or chem |
+| 0x0004 | `G5M_ITEM_APPAREL` | armor or clothing |
+| 0x0008 | `G5M_ITEM_AMMO` | ammunition |
+
+The flags are a display hint for the Pip-Boy, not a behaviour switch.
+
+---
+
+## 9. Container record (v5)
+
+`CONTAINER_HEADER`, `<III`, 12 bytes, then `stack_count` item stacks.
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | form_id | REFR form ID |
+| `u32` | base_form_id | `CONT` base object |
+| `u32` | stack_count | 0..8; current reader limit: 8 |
+
+Each stack is `ITEM_ENTRY`, `<Ii`, 8 bytes:
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | base_form_id | concrete item base object |
+| `i32` | count | stack size, 1..9999 |
+
+The contents are the authored `CNTO` list with every `LVLI` expanded, so the
+runtime shows what the crate actually holds instead of rolling its own loot.
+An empty container is authoritative: the runtime must not substitute a random
+table. `stack_count` above 8 is a format error; the converter merges stacks of
+the same base object and drops the smallest until it fits.
+
+---
+
+## 10. NPC inventory (v5)
+
+Immediately after the NPC records, a v5 cell writes one inventory per NPC:
+
+`NPC_ITEMS_HEADER`, `<II`, 8 bytes, then `stack_count` `ITEM_ENTRY` records.
+
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | npc_form_id | the ACHR form ID from section 7 |
+| `u32` | stack_count | 0..8 |
+
+The runtime uses this for the "search the body" loot window. A missing header
+for an NPC means an empty inventory, not an error.
+
+---
+
+## 11. Error handling
 
 | Condition | Required behavior |
 |---|---|
 | Not `G5M1` | reject: "not a G5M1 file" |
-| Version not in {2, 3} | reject and name the version |
+| Version not in {2, 3, 4, 5} | reject and name the version |
 | `scene_count > 64` | reject |
 | `cell_count > 4096` | reject |
 | `door_count > 65536` | reject |
 | `shape_count > 65536` | reject |
 | `dynamic_count > 65536` | reject |
 | `npc_count > 65536` | reject |
+| `item_count > 65536` | reject |
+| `container_count > 65536` | reject |
+| `stack_count > 8` | reject |
 | Truncated fixed/array data | reject and report the offset |
 | `shape.vertex_count * 3` not matching bytes | reject |
 | Door destination index out of range | keep the door, mark the link unusable |
@@ -286,8 +386,10 @@ Flags are append-only and must stay in sync with `platform/fnvload/npc.h` and
 | Dynamic `shape_type` 4 or 5 | coerce to a box and set `FLAG_APPROXIMATED` |
 | Dynamic `body_type > 4` | coerce to `BODY_DYNAMIC` |
 | Dynamic `mass <= 0` on a `BODY_DYNAMIC` | clamp to 1.0 and warn |
-| NPC `radius` or `height` `<= 0` | use 16 / 72 and warn |
+| NPC `radius` or `height` `<= 0` | use 16 / 128 and warn |
 | NPC `health <= 0` | clamp to 1.0 |
+| Item `count <= 0` | clamp to 1 |
+| NPC inventory header with no matching NPC | ignore the block |
 
 The Python reader rejects invalid counts and truncation. The runtime reader
 must not read past the file buffer and must fail the scene load rather than
@@ -295,12 +397,15 @@ continuing with partially initialized arrays.
 
 ---
 
-## 9. Compatibility rules
+## 12. Compatibility rules
 
-- Writers always emit version 4. Readers accept 2, 3 and 4.
+- Writers always emit version 5. Readers accept 2, 3, 4 and 5.
 - A v2 file has no dynamic section; the runtime loads it with zero dynamic
   bodies and the cell behaves exactly as before.
 - A v3 file has no NPC section; the runtime loads it with zero actors.
+- A v4 file has no item or container section; the runtime loads it with zero
+  loose items and zero authored containers, and falls back to its own loot
+  tables.
 - v1 files are not silently upgraded; a migration must be explicit.
 - Adding a field requires a version bump.
 - Shape type values are append-only.
@@ -310,3 +415,5 @@ continuing with partially initialized arrays.
   `platform/fnvload/physics_interaction.h`.
 - NPC flags are append-only and must stay in sync with
   `platform/fnvload/npc.h` and `platform/fnvload/game_data.h`.
+- Item flags are append-only and must stay in sync with
+  `platform/fnvload/item_catalog.h` and `platform/fnvload/game_data.h`.

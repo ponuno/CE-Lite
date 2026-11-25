@@ -16,6 +16,7 @@ static char s_buffer[EVENT_BUFFER_SIZE];
 static size_t s_length;
 static uint64_t s_start_ticks;
 static uint64_t s_ticks_per_second;
+static uint64_t s_last_flush_ms;
 static uint32_t s_frame;
 static int s_ready;
 
@@ -46,6 +47,23 @@ void event_log_flush(void)
     fwrite(s_buffer, 1, s_length, s_file);
     fflush(s_file);
     s_length = 0;
+    if (s_ticks_per_second)
+        s_last_flush_ms = (os_ticks() - s_start_ticks) * 1000ULL /
+                          s_ticks_per_second;
+}
+
+/* Streaming and texture events are numerous (one per mesh/texture) and used
+ * to force an SD write each.  Keep them in RAM and flush on a short interval
+ * or when the buffer is nearly full; errors and saves still flush at once.
+ * A hard CPU abort can lose at most the last 200 ms of non-error events. */
+static int flush_due(EventCategory cat)
+{
+    if (cat == EVT_ERROR || cat == EVT_SAVE) return 1;
+    if (s_length >= sizeof s_buffer * 3 / 4) return 1;
+    if (!s_ticks_per_second) return 1;
+    uint64_t now = (os_ticks() - s_start_ticks) * 1000ULL /
+                   s_ticks_per_second;
+    return now - s_last_flush_ms >= 200ULL;
 }
 
 static void flush_if_needed(size_t added)
@@ -127,8 +145,7 @@ void event_log_write(EventCategory cat, const char* fmt, ...)
     s_length += (size_t)n;
     /* Errors, saves and streaming/GPU events are the ones most useful after a
      * crash; frame/memory chatter stays buffered until the next heartbeat. */
-    if (cat == EVT_ERROR || cat == EVT_SAVE || cat == EVT_STREAM ||
-        cat == EVT_GPU)
+    if (flush_due(cat))
         event_log_flush();
 }
 
@@ -168,11 +185,13 @@ void event_log_frame_stats(const EventFrameStats* st)
     event_log_write(EVT_PERF,
                     "event=frame fps=%.1f update_ms=%.2f draw_ms=%.2f "
                     "gpu_ms=%.2f draws=%d tris=%d meshes=%d culled=%d "
+                    "occl_culled=%d occl_tris=%d "
                     "cells=%d lod=%d textures=%d ui_quads=%d ui_glyphs=%d "
                     "bodies=%d awake=%d linear_free=%u vram_free=%u "
                     "heap_used=%llu heap_free=%llu app_free=%llu",
                     st->fps, st->update_ms, st->draw_ms, st->gpu_ms,
                     st->draws, st->triangles, st->meshes, st->culled,
+                    st->occl_culled, st->occl_tris,
                     st->resident_cells, st->resident_lod, st->textures,
                     st->ui_quads, st->ui_glyphs,
                     st->physics_bodies, st->physics_awake,

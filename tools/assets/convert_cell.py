@@ -30,28 +30,42 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(
     __file__.replace("\\", "/"))))
+_TOOLS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _TOOLS_ROOT not in sys.path:
+    sys.path.insert(0, _TOOLS_ROOT)
 
 import convert_textures
+import dynamic_objects
 import esm as esm_mod
 import f3m
 import nif as nif_mod
+import prop_models
+import ref_transform
 import terrain_bake
 from gamefs import GameFiles
 
 try:
     import numpy as np
-    import fast_simplification
-    from scipy.spatial import cKDTree
-    HAVE_DECIMATOR = True
-except Exception:      # converter still works without the optional packages
+    # The production decimator is the same attribute-aware optimizer used by
+    # niflod/ce-convert.  There is intentionally no geometry-only fallback.
+    from niflod.nif_adapter import simplify_nif_meshes
+    HAVE_NIFLOD = True
+except Exception:      # converter still runs without decimation
     np = None
-    fast_simplification = None
-    cKDTree = None
-    HAVE_DECIMATOR = False
+    simplify_nif_meshes = None
+    HAVE_NIFLOD = False
 
-MAX_F3M_BYTES = int(2.5 * 1024 * 1024)
-MAX_TEXTURE_BYTES = 4 * 1024 * 1024      # diffuse + normal maps together
-MAX_TOTAL_BYTES = 6 * 1024 * 1024        # 8 MiB linear heap, leave headroom
+HAVE_DECIMATOR = HAVE_NIFLOD
+
+# Report thresholds, not hard caps.  They describe what one resident cell may
+# cost the runtime linear heap (20 MiB) and VRAM pool (6 MiB) while the ring of
+# five cells plus textures is loaded.  The previous 2.5/4/6 MiB numbers predate
+# the v5 24-byte vertex and the 20 MiB heap, so every Goodsprings cell warned
+# "budget exceeded" on valid output.  A cell over these numbers is reported, not
+# trimmed: object budgets are 0 (unlimited) in the full-detail layer.
+MAX_F3M_BYTES = int(8 * 1024 * 1024)
+MAX_TEXTURE_BYTES = 8 * 1024 * 1024       # diffuse + normal maps together
+MAX_TOTAL_BYTES = 16 * 1024 * 1024        # one cell's share of 20 MiB linear
 
 
 def host_path(value: str | None) -> str | None:
@@ -63,35 +77,40 @@ def host_path(value: str | None) -> str | None:
 # ---- REFR transform ---------------------------------------------------------
 
 def _mat3_mul(a, b):
-    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
-            for i in range(3)]
+    return ref_transform.mat3_mul(a, b)
 
 
 def _euler_matrix(rx: float, ry: float, rz: float):
-    cx, sx = math.cos(rx), math.sin(rx)
-    cy, sy = math.cos(ry), math.sin(ry)
-    cz, sz = math.cos(rz), math.sin(rz)
-    rot_x = [[1.0, 0.0, 0.0],
-             [0.0, cx, -sx],
-             [0.0, sx, cx]]
-    rot_y = [[cy, 0.0, sy],
-             [0.0, 1.0, 0.0],
-             [-sy, 0.0, cy]]
-    rot_z = [[cz, -sz, 0.0],
-             [sz, cz, 0.0],
-             [0.0, 0.0, 1.0]]
-    return _mat3_mul(rot_z, _mat3_mul(rot_y, rot_x))
+    """Accepted engine rotation ``Rx(-x) * Ry(-y) * Rz(-z)``.
+
+    Kept as a named helper because the old converter exposed it; the versioned
+    resolver and all candidates live in :mod:`ref_transform`.
+    """
+    return ref_transform.rotation_matrix((rx, ry, rz))
 
 
 def ref_matrix(ref) -> list[list[float]]:
-    """Gamebryo REFR placement: T * Rz * Ry * Rx * S (Z is up)."""
-    m = nif_mod.identity()
-    rot = _euler_matrix(ref.rx, ref.ry, ref.rz)
-    scale = ref.scale if ref.scale else 1.0
-    for i in range(3):
-        for j in range(3):
-            m[i][j] = rot[i][j] * scale
-    m[0][3], m[1][3], m[2][3] = ref.x, ref.y, ref.z
+    """Engine REFR placement: ``T * Rx(-x) * Ry(-y) * Rz(-z) * S``.
+
+    Column vectors, Z up.  The reference replaces the model root transform;
+    the caller must pass meshes read with ``NifFile.scene(strip_root=True)``.
+    """
+    return ref_transform.ref_matrix(ref)
+
+
+def ref_matrix_candidate(ref, candidate_name: str) -> list[list[float]]:
+    """One of the 12 candidate conventions, for the audit lab and tests."""
+    candidate = next((c for c in ref_transform.ALL
+                      if c.name() == candidate_name), None)
+    if candidate is None:
+        raise ValueError(f"unknown Euler candidate {candidate_name!r}")
+    rotation = ref_transform.euler_matrix(
+        candidate, (ref.rx, ref.ry, ref.rz))
+    scale = float(ref.scale) if getattr(ref, "scale", None) else 1.0
+    m = [[rotation[i][j] * scale for j in range(3)] + [0.0]
+         for i in range(3)]
+    m.append([0.0, 0.0, 0.0, 1.0])
+    m[0][3], m[1][3], m[2][3] = float(ref.x), float(ref.y), float(ref.z)
     return m
 
 
@@ -466,70 +485,78 @@ def split_batches(meshes, bin_size: float) -> list[nif_mod.Mesh]:
     return out
 
 
-def decimate_batches(meshes, keep: float) -> list[nif_mod.Mesh]:
-    """Quadric-decimate each material batch to ``keep`` of its triangles.
+def decimate_batches(meshes, keep: float, *,
+                     stats: dict | None = None,
+                     max_triangles: int = 0) -> list[nif_mod.Mesh]:
+    """Simplify each material batch with the niflod attribute-aware optimizer.
 
-    The 3DS is triangle-bound: the full Goodsprings catalog has 1.7M triangles
-    region-wide.  The game's own NIFs carry no usable secondary LOD for most
-    statics, so simplify offline with fast_simplification (a quadric edge
-    collapse).  New vertices inherit UV/normal from the nearest original
-    vertex; at 240p this keeps texture islands and hard edges intact.
-    Terrain/water are left alone (their edges are stitched to neighbours).
+    ``keep`` is the fraction of triangles to retain.  This is the production
+    path used by the cell/area/world converters: it is the same QEM optimizer
+    as ``tools/niflod``, so UV seams, hard edges and material boundaries are
+    part of the error metric instead of being reconstructed from the nearest
+    source vertex later.
+
+    Terrain/water batches and batches below the detail threshold are preserved.
+    A requested decimation fails loudly when numpy/niflod is unavailable rather
+    than silently producing full-resolution geometry or switching algorithms.
     """
-    if not keep or keep >= 0.999 or not HAVE_DECIMATOR:
+    if not keep or keep >= 0.999:
+        if stats is not None:
+            stats.update({
+                "decimator": "none",
+                "requested_ratio": float(keep or 0.0),
+                "batches": len(meshes),
+                "decimated": 0,
+                "skipped": len(meshes),
+                "triangles_before": sum(len(m.indices) // 3 for m in meshes),
+                "triangles_after": sum(len(m.indices) // 3 for m in meshes),
+            })
         return meshes
-    keep = max(0.1, min(0.99, float(keep)))
-    out: list[nif_mod.Mesh] = []
-    for mesh in meshes:
-        triangles = len(mesh.indices) // 3
-        if (triangles < 64 or getattr(mesh, "terrain", False)
-                or getattr(mesh, "water", False)):
-            out.append(mesh)
-            continue
-        try:
-            points = np.asarray(mesh.vertices, dtype=np.float64)
-            faces = np.asarray(mesh.indices, dtype=np.int64).reshape(-1, 3)
-            new_points, new_faces = fast_simplification.simplify(
-                points, faces, target_reduction=1.0 - keep)
-            if len(new_points) < 3 or len(new_faces) < 1:
+    if not HAVE_NIFLOD or simplify_nif_meshes is None:
+        raise CellConversionError(
+            "--decimate requires numpy and the niflod optimizer; "
+            "the converter will not substitute a geometry-only decimator")
+    if max_triangles and max_triangles > 0:
+        # Per-batch ceiling for distant variants.  One material batch can be a
+        # whole maize field; ratio-only decimation still leaves tens of
+        # thousands of transparent triangles in a single ring mesh.  Small
+        # props keep the requested ratio, oversized batches get the stricter
+        # of ratio and ceiling.
+        out = []
+        before = after = 0
+        decimated = skipped = 0
+        for mesh in meshes:
+            triangles = len(mesh.indices) // 3
+            before += triangles
+            if (triangles < 64 or getattr(mesh, "terrain", False)
+                    or getattr(mesh, "water", False)):
                 out.append(mesh)
+                after += triangles
+                skipped += 1
                 continue
-            # fast_simplification only carries geometry; attach the closest
-            # original vertex's texture/normal to every new vertex.
-            _, nearest = cKDTree(points).query(new_points)
-            sub = nif_mod.Mesh()
-            sub.name = mesh.name
-            sub.texture = mesh.texture
-            sub.normal_texture = mesh.normal_texture
-            sub.detail_texture = getattr(mesh, "detail_texture", None)
-            sub.detail = getattr(mesh, "detail", False)
-            sub.material_alpha = mesh.material_alpha
-            sub.material_color = mesh.material_color
-            sub.material_emissive = getattr(mesh, "material_emissive",
-                                             (0.0, 0.0, 0.0))
-            sub.alpha_blend = mesh.alpha_blend
-            sub.alpha_test = mesh.alpha_test
-            sub.alpha_threshold = mesh.alpha_threshold
-            sub.alpha_func = mesh.alpha_func
-            sub.blend_src = mesh.blend_src
-            sub.blend_dst = mesh.blend_dst
-            sub.two_sided = mesh.two_sided
-            sub.unlit = mesh.unlit
-            sub.terrain = getattr(mesh, "terrain", False)
-            sub.water = getattr(mesh, "water", False)
-            sub.lod = getattr(mesh, "lod", False)
-            sub.vertices = [tuple(float(v) for v in p) for p in new_points]
-            sub.normals = [
-                mesh.normals[int(i)] if int(i) < len(mesh.normals)
-                else (0.0, 0.0, 1.0) for i in nearest]
-            sub.uvs = [
-                mesh.uvs[int(i)] if int(i) < len(mesh.uvs) else (0.0, 0.0)
-                for i in nearest]
-            sub.indices = [int(i) for i in new_faces.reshape(-1)]
-            out.append(sub)
-        except Exception:
-            # Never fail a cell because one mesh could not be simplified.
-            out.append(mesh)
+            ratio = float(keep)
+            if triangles > max_triangles:
+                ratio = min(ratio, max_triangles / float(triangles))
+            ratio = max(0.02, min(0.99, ratio))
+            result, _report = simplify_nif_meshes([mesh], ratio)
+            out.extend(result)
+            after += sum(len(item.indices) // 3 for item in result)
+            decimated += 1
+        if stats is not None:
+            stats.update({
+                "decimator": "niflod+ceiling",
+                "requested_ratio": float(keep),
+                "max_batch_triangles": int(max_triangles),
+                "batches": len(meshes),
+                "decimated": decimated,
+                "skipped": skipped,
+                "triangles_before": before,
+                "triangles_after": after,
+            })
+        return out
+    out, report = simplify_nif_meshes(meshes, keep)
+    if stats is not None:
+        stats.update(report)
     return out
 
 
@@ -634,6 +661,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--decimate", type=float, default=0.0,
                     help="keep this fraction of each prop's triangles "
                          "(0 = off, 0.45 = 55%% reduction)")
+    ap.add_argument("--use-lod", action="store_true",
+                    help="convert the authored _lod.nif variant of each model "
+                         "instead of the full one (mid/far cell tiers)")
     ap.add_argument("--lod-drop-size", type=float, default=96.0,
                     help="skip props smaller than this (world units) when "
                          "converting an authored LOD cell")
@@ -644,8 +674,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-bake-terrain", dest="bake_terrain",
                     action="store_false",
                     help="use only the first base texture, tiled")
-    ap.add_argument("--terrain-bake-size", type=int, default=512,
-                    help="baked terrain texture side in pixels (default 512)")
+    ap.add_argument("--terrain-bake-size", type=int, default=128,
+                    help="baked terrain texture side in pixels (default 128; "
+                         "512 costs 170 KiB per cell and misses the "
+                         "slow-texture budget on hardware)")
     ap.add_argument("--terrain-tiling", type=float, default=2.0,
                     help="texture repeats per cell quadrant (default 2.0, "
                          "matches Fallout.ini fLandTextureTilingMult)")
@@ -670,6 +702,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="do not convert or reference normal maps")
     ap.add_argument("--no-textures", action="store_true",
                     help="write the mesh without converting textures")
+    ap.add_argument("--dynamic-visuals", action="store_true",
+                    help="write props/<base>.f3m for dynamic references and "
+                         "keep them out of the static batch (requires "
+                         "--game-data at the area/world level)")
+    ap.add_argument("--prop-dir", default=None,
+                    help="asset root for props/ and textures/ (default: --out)")
     ap.add_argument("--no-flip-v", action="store_true",
                     help="keep NIF texture V coordinates (debugging; V is "
                          "flipped by default)")
@@ -715,6 +753,16 @@ class CellConversionError(ValueError):
     """One cell cannot be converted (no geometry, bad option, ...)."""
 
 
+def is_tree_model(model: str | None) -> bool:
+    """True for SpeedTree billboards and the static tree/plant models.
+
+    Trees define the Mojave silhouette at any distance, so the LOD and horizon
+    variants never drop them for a bottle cap even when they are small.
+    """
+    path = (model or "").lower().replace("\\", "/")
+    return path.endswith(".spt") or "/trees/" in path or path.startswith("trees/")
+
+
 class CellConversion:
     """Meshes and report returned by convert_cell_core()."""
 
@@ -739,12 +787,24 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         signatures = {s.strip().upper() for s in args.signatures.split(",")
                       if s.strip()}
 
-    refs = esm.refs(cell)
+    refs = getattr(args, "refs_override", None)
+    if refs is None:
+        refs = esm.refs(cell)
     skipped = {"missing form": 0, "actor": 0, "marker": 0, "no model": 0,
                "outside radius": 0, "limit": 0, "signature": 0,
-               "model budget": 0, "cell budget": 0, "lod small": 0}
+               "model budget": 0, "cell budget": 0, "lod small": 0,
+               "deleted": 0, "primitive": 0, "no renderable mesh": 0}
     candidates = []
     for ref in refs:
+        if getattr(ref, "deleted", False):
+            skipped["deleted"] += 1
+            continue
+        # A REFR with XPRM is a primitive (trigger volume, room/portal or an
+        # invisible CollisionMarker).  The game never draws its base model,
+        # even for the trigger activators that kept a copied model.
+        if getattr(ref, "primitive", None) is not None:
+            skipped["primitive"] += 1
+            continue
         form = esm.form(ref.base_id)
         if form is None:
             skipped["missing form"] += 1
@@ -759,11 +819,12 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         if edid.startswith("marker") or "audiomarker" in edid:
             skipped["marker"] += 1
             continue
-        if not form.model:
+        render_model = getattr(form, "render_model", None) or form.model
+        if not render_model:
             skipped["no model"] += 1
             continue
         if (use_lod and lod_drop_size > 0 and
-                not (form.model or "").lower().endswith(".spt") and
+                not is_tree_model(render_model) and
                 form.bounds):
             x0, y0, z0, x1, y1, z1 = form.bounds
             size = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 +
@@ -826,14 +887,25 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                     continue
             elif ref.cell_id != cell.form_id:
                 continue
+            if getattr(ref, "primitive", None) is not None:
+                continue
             form = esm.form(ref.base_id)
-            if form is None or not form.model or form.is_actor:
+            if (form is None or form.is_actor or
+                    not (getattr(form, "render_model", None) or form.model)):
                 continue
             candidates.append((ref, form))
             have.add(ref.form_id)
 
     if not candidates and not (args.include_land or args.include_water):
         raise CellConversionError("no renderable references after filtering")
+
+    # A dynamic reference must not also be baked into the static batch: the
+    # runtime draws it from props/<base>.f3m at the body transform.  LOD/far
+    # cells keep the static copy because no body is simulated there.
+    dynamic_visuals = (bool(getattr(args, "dynamic_visuals", False))
+                       and not use_lod)
+    prop_root = getattr(args, "prop_dir", None) or out_dir
+    prop_stats = getattr(args, "prop_stats", None)
 
     # Load each NIF once.  convert_world.py shares this dict between cells
     # and bounds it so a whole-world conversion cannot grow without limit.
@@ -842,8 +914,14 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         model_cache = {}
 
     def model_for(form) -> str:
-        """Authored ``_lod.nif`` variant for far-cell conversion."""
-        raw = form.model or ""
+        """Authored ``_lod.nif`` variant for far-cell conversion.
+
+        ``form.render_model`` is MODL for most records, ARMO MOD2 / WEAP MOD4
+        for loose items: the game draws the ground model for an item lying in
+        the world, not the worn or in-hand model.
+        """
+        raw = (getattr(form, "render_model", None) or
+               getattr(form, "world_model", None) or form.model or "")
         if use_lod and not raw.lower().endswith(".spt"):
             lod = game.lod_model(raw)
             if lod:
@@ -862,9 +940,13 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             continue
         try:
             data, archive, resolved = game.read_model(model_for(form))
-            niche = nif_mod.NifFile(data).scene()
+            nif = nif_mod.NifFile(data)
+            # A placed reference replaces the model's root transform.
+            niche = nif.scene(strip_root=True)
             model_cache[key] = {"scene": niche, "archive": archive,
-                                "resolved": resolved}
+                                "resolved": resolved,
+                                "shapes": (nif.collision_shapes(strip_root=True)
+                                           if dynamic_visuals else None)}
             for name, count in niche.unsupported_properties.items():
                 unsupported[name] = unsupported.get(name, 0) + count
         except Exception as exc:
@@ -872,7 +954,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             errors.append(f"{model_for(form)}: {model_cache[key]['error']}")
 
     def model_triangles(form) -> int:
-        if (form.model or "").lower().endswith(".spt"):
+        if model_for(form).lower().endswith(".spt"):
             return 4            # two crossed quads
         info = model_cache.get(model_for(form).replace("\\", "/").lower())
         scene = (info or {}).get("scene")
@@ -938,18 +1020,29 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
                     "unlit without texture": 0}
     for ref, form in candidates:
         matrix = ref_matrix(ref)
-        if (form.model or "").lower().endswith(".spt"):
+        if dynamic_visuals and not model_for(form).lower().endswith(".spt"):
+            info = model_cache.get(
+                model_for(form).replace("\\", "/").lower())
+            shapes = (info or {}).get("shapes")
+            if shapes is not None and dynamic_objects.is_dynamic_form(form,
+                                                                      shapes):
+                prop_models.ensure_prop(game, form, shapes, prop_root, args,
+                                        prop_stats)
+                # The body owns the only visible copy now.
+                continue
+        if model_for(form).lower().endswith(".spt"):
             billboard = tree_billboard_mesh(form, ref)
             if billboard is None or game.read_texture_source(
                     billboard.texture) is None:
                 skipped_mesh["tree billboard"] = \
                     skipped_mesh.get("tree billboard", 0) + 1
+                skipped["no renderable mesh"] += 1
                 continue
             transformed.append(transform_mesh(billboard, matrix))
             used_refs += 1
             item = model_counts.setdefault(
-                form.model, {"model": form.model, "refs": 0, "meshes": 0,
-                             "triangles": 0})
+                model_for(form), {"model": model_for(form), "refs": 0,
+                                  "meshes": 0, "triangles": 0})
             item["refs"] += 1
             item["meshes"] += 1
             item["triangles"] += 4
@@ -957,6 +1050,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
         resolved_model = model_for(form)
         info = model_cache.get(resolved_model.replace("\\", "/").lower())
         if not info or "scene" not in info:
+            skipped["no renderable mesh"] += 1
             continue
         used = 0
         for mesh in info["scene"].meshes:
@@ -991,6 +1085,10 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             item["meshes"] += used
             item["triangles"] += sum(len(m.indices) // 3
                                      for m in info["scene"].meshes)
+        else:
+            # The model exists but every mesh was empty, skipped or unlit
+            # without a texture: the reference has no visual representation.
+            skipped["no renderable mesh"] += 1
 
     baked_textures = getattr(args, "baked_textures", None)
     if baked_textures is None:
@@ -1083,7 +1181,11 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     batches = group_meshes(transformed)
     # Triangle budget: simplify merged material batches before the spatial
     # split, so bins share identical simplified vertices at their borders.
-    batches = decimate_batches(batches, float(getattr(args, "decimate", 0) or 0))
+    decimation: dict = {}
+    batches = decimate_batches(
+        batches, float(getattr(args, "decimate", 0) or 0),
+        stats=decimation,
+        max_triangles=int(getattr(args, "max_batch_triangles", 0) or 0))
     # Merged batches span the cell; spatial bins let the runtime reject
     # meshes outside the camera frustum (per-mesh culling).
     batches = split_batches(batches, float(getattr(args, "mesh_bin", 0) or 0))
@@ -1093,6 +1195,11 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     stats = scene_stats(batches)
     print(f"refs: {len(refs)}, used: {used_refs}, batches: {stats['batches']}, "
           f"vertices: {stats['vertices']}, triangles: {stats['triangles']}")
+    if decimation.get("decimated"):
+        print(f"  decimation: {decimation.get('decimator')} "
+              f"{decimation.get('triangles_before')} -> "
+              f"{decimation.get('triangles_after')} triangles "
+              f"({decimation.get('decimated')} batches)")
     for name, count in sorted(skipped.items()):
         if count:
             print(f"  skipped {name}: {count}")
@@ -1260,7 +1367,8 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
     if not args.dry_run and getattr(args, "write_scene", True) and f3m_path:
         os.makedirs(os.path.dirname(os.path.abspath(f3m_path)), exist_ok=True)
         f3m.write_f3m(f3m_path, batches, flip_v=not args.no_flip_v,
-                      transparent_last=True)
+                      transparent_last=True,
+                      atomic=bool(getattr(args, "atomic_writes", False)))
         f3m_size = os.path.getsize(f3m_path)
         camera_path = getattr(args, "camera_path", None)
         if camera_path:
@@ -1319,6 +1427,7 @@ def convert_cell_core(esm, game, cell, out_dir: str, esm_path: str, args):
             for m in batches
         ],
         "scene": stats,
+        "decimation": decimation,
         "land": land_report,
         "water": water_report,
         "bounds_min": bounds_min,

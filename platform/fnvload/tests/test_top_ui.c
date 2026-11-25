@@ -12,6 +12,7 @@
 #include "top_ui_crosshair.h"
 #include "top_ui_dialogue.h"
 #include "top_ui_feedback.h"
+#include "top_ui_fps.h"
 #include "top_ui_markers.h"
 #include "top_ui_prompt.h"
 #include "top_ui_status.h"
@@ -404,6 +405,56 @@ static void test_draw_and_fade(void)
     top_ui_shutdown();
 }
 
+static void test_fps_readout(void)
+{
+    int i;
+    top_ui_fps_reset();
+    CHECK(top_ui_fps_value() == 0);         /* nothing drawn before a sample */
+
+    top_ui_fps_sample(1.0f / 30.0f);
+    CHECK(top_ui_fps_value() == 30);
+
+    /* A steady 60 Hz stream converges on 60 and stays there. */
+    for (i = 0; i < 200; ++i)
+        top_ui_fps_sample(1.0f / 60.0f);
+    CHECK(top_ui_fps_value() == 60);
+
+    /* Paused frames and load hitches must not move the average. */
+    top_ui_fps_sample(0.0f);
+    top_ui_fps_sample(-1.0f);
+    top_ui_fps_sample(2.0f);
+    CHECK(top_ui_fps_value() == 60);
+
+    /* A real drop is visible within a few frames and settles on the new rate. */
+    for (i = 0; i < 20; ++i)
+        top_ui_fps_sample(1.0f / 20.0f);
+    CHECK(top_ui_fps_value() < 30);         /* already well below 60 */
+    for (i = 0; i < 40; ++i)
+        top_ui_fps_sample(1.0f / 20.0f);
+    CHECK(top_ui_fps_value() == 20);
+
+    /* top_ui_update feeds the sampler, so the HUD needs no extra plumbing. */
+    top_ui_init();
+    top_ui_update(1.0f / 25.0f, 1);
+    CHECK(top_ui_fps_value() == 25);
+    top_ui_shutdown();
+}
+
+static void test_fps_draws_digits(void)
+{
+    u32 base, with_fps;
+    top_ui_init();
+    top_ui_draw();
+    base = top_ui_metrics()->text_glyphs;
+    top_ui_update(1.0f / 25.0f, 1);
+    top_ui_draw();
+    with_fps = top_ui_metrics()->text_glyphs;
+    /* "25" is two glyphs, drawn twice for the drop shadow.  Nothing else
+     * changed between the two frames. */
+    CHECK(with_fps == base + 4);
+    top_ui_shutdown();
+}
+
 static void test_warning_queue(void)
 {
     TopUiSnapshot s;
@@ -443,6 +494,8 @@ int main(void)
     test_snapshot_copy();
     test_status_helpers();
     test_draw_and_fade();
+    test_fps_readout();
+    test_fps_draws_digits();
     test_warning_queue();
     printf("%d checks, %d failed\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
